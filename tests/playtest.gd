@@ -127,6 +127,7 @@ func _run() -> void:
 	_test_chart_train_live_265()
 	_test_warlord_standalone_266()
 	_test_warlord_editor_266p2()
+	_test_editor_perf_267()
 	_test_reveal_rts_retire_230()
 	_test_world_204()
 	_test_scatter_207()
@@ -10211,6 +10212,11 @@ func _test_warlord_editor_266p2() -> void:
 			n.free()
 	var editor: Node = load("res://scenes/rts/warlord_editor.tscn").instantiate()
 	root.add_child(editor)
+	# #267: the editor rebuilds on a worker thread; flush lands the
+	# pending terrain before height-reading asserts (guarded so the
+	# pre-#267 base tree runs this section unchanged).
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
 	_assert(editor.get("_terrain") != null,
 		"266p2: the editor composes with a terrain")
 	_assert(editor.get("_camera") != null,
@@ -10223,10 +10229,14 @@ func _test_warlord_editor_266p2() -> void:
 		"266p2(i): a +3 tier places")
 	_assert(bool(editor.call("place_zone", Vector2(30, 0), 6, 12.0)),
 		"266p2(i): a +6 tier places on the +3")
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
 	_assert(bool(editor.call("place_zone", Vector2(30, 0), 9, 6.0)),
 		"266p2(i): a +9 tier places on the +6 (staircase)")
 	_assert(not bool(editor.call("place_zone", Vector2(-60, -40), 9, 6.0)),
 		"266p2(i): a +9 tier off a +6 is refused by the tool")
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
 	_assert(bool(editor.call("place_ramp", Vector2(56, 0), Vector2(-1, 0),
 		8.0, 9.0)), "266p2(i): a 0->3 ramp places")
 	_assert(bool(editor.call("place_ramp", Vector2(48, 0), Vector2(-1, 0),
@@ -10259,6 +10269,8 @@ func _test_warlord_editor_266p2() -> void:
 			node_amounts_ok = false
 	_assert(node_amounts_ok and (emap.get("nodes", []) as Array).size() == 4,
 		"266p2(i): nodes carry the shipped amounts")
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
 	_assert(str(editor.call("validation_error")) == "",
 		"266p2(i): the built map validates (editor readout)")
 	_assert(str(editor.call("save_map", "p2_roundtrip", true)) == "",
@@ -10313,6 +10325,8 @@ func _test_warlord_editor_266p2() -> void:
 	# projection misplaces off it (the red-before defect).
 	editor.call("new_map", 160)
 	editor.call("place_zone", Vector2(50, 0), 6, 6.0)
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
 	var ecam: Node = editor.get("_camera")
 	var screen_pos: Vector2 = ecam.call("unproject_position",
 		Vector3(50, 6, 0))
@@ -10420,6 +10434,84 @@ func _test_warlord_editor_266p2() -> void:
 	nm.set("is_host", saved_host)
 	nm.set("active_run_mode", saved_mode)
 	print("[Playtest] Warlord level editor (issue #266 P2) done.")
+
+
+## Issue #267: the editor's per-click freeze (double terrain build,
+## ~13 s/click in the VM on Standard). The fix: validate against the
+## just-built terrain, a culled/precomputed heightfield pass
+## (bit-identical — heights-hash probe), and a threaded editor
+## rebuild with swap-on-completion. Pins: the prebuilt-terrain
+## verdict path is honest; the async rebuild lands the current map
+## through flush_rebuild; an empty flush is a no-op.
+func _test_editor_perf_267() -> void:
+	print("[Playtest] Editor placement freeze (issue #267)...")
+	var map_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_map.gd")
+	var editor_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_editor.gd")
+	var has_prebuilt := map_src.contains("prebuilt")
+	_assert(has_prebuilt,
+		"267: validate takes an optional prebuilt terrain")
+	_assert(editor_src.contains("WorkerThreadPool"),
+		"267: the editor rebuilds on a worker thread")
+	_assert(editor_src.contains("flush_rebuild"),
+		"267: the editor exposes flush_rebuild")
+	if has_prebuilt:
+		# The prebuilt path returns the same verdicts as the
+		# internal-build path, on a valid and an invalid map. The
+		# 2-arg call goes through .call() so this file still parses
+		# on the pre-#267 base tree (1-arg validate) for red-before.
+		var wm = load("res://scripts/rts/warlord_map.gd")
+		var std: Dictionary = WarlordMap.standard_map()
+		var t: Node = WarlordMap.build_terrain(std)
+		t.call("compute_heightfield")
+		var v_std: String = str(wm.call("validate", std, t))
+		_assert(v_std == WarlordMap.validate(std) and v_std == "",
+			"267: prebuilt-terrain verdict matches on a valid map")
+		t.free()
+		var bad: Dictionary = std.duplicate(true)
+		(bad["starts"] as Array).resize(1)
+		var tb: Node = WarlordMap.build_terrain(bad)
+		tb.call("compute_heightfield")
+		var v_pre: String = str(wm.call("validate", bad, tb))
+		_assert(v_pre != "" and v_pre == WarlordMap.validate(bad),
+			"267: prebuilt-terrain verdict matches on an invalid map")
+		tb.free()
+	# The async rebuild lands the current map through flush_rebuild.
+	var nm: Node = root.get_node("NetworkManager")
+	var saved_stash: Dictionary = nm.get("warlord_editor_map") as Dictionary
+	nm.set("warlord_editor_map", {})
+	var editor: Node = load("res://scenes/rts/warlord_editor.tscn").instantiate()
+	root.add_child(editor)
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
+	editor.call("new_map", 160)
+	editor.call("place_zone", Vector2(20, 0), 3, 16.0)
+	editor.call("place_node", "wood", Vector2(-40, -20))
+	editor.call("place_node", "food", Vector2(-40, 20))
+	editor.call("place_node", "gold", Vector2(-20, -30))
+	editor.call("place_node", "stone", Vector2(50, -30))
+	editor.call("place_start", Vector2(-50, 0))
+	editor.call("place_start", Vector2(-50, 30))
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
+	_assert(str(editor.call("validation_error")) == "",
+		"267: after flush the readout validates the current map")
+	var et: Node = editor.get("_terrain")
+	_assert(et != null
+		and absf(float(et.call("get_ground_height",
+			Vector3(20, 0, 0))) - 3.0) < 0.6,
+		"267: after flush the terrain carries the placed tier")
+	# An empty flush changes nothing (same terrain instance).
+	var before_id: int = et.get_instance_id() if et != null else -1
+	if editor.has_method("flush_rebuild"):
+		editor.call("flush_rebuild")
+	var et2: Node = editor.get("_terrain")
+	_assert(et2 != null and et2.get_instance_id() == before_id,
+		"267: an empty flush is a no-op")
+	editor.free()
+	nm.set("warlord_editor_map", saved_stash)
+	print("[Playtest] Editor placement freeze (issue #267) done.")
 
 
 func _test_scatter_207() -> void:

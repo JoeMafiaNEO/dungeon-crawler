@@ -69,11 +69,30 @@ func _zone_band(zn: Dictionary, wx: float, wz: float) -> float:
 	return r - sqrt(dx * dx + dz * dz)
 
 
+## True when the zone's edge band can reach (wx, wz) — the culling
+## pre-check for the per-vertex loops (#267). The outline wobble
+## w ∈ [0.74, 1.26], so beyond 1.26 * r_max * (1 + edge_falloff / r_min)
+## the band is guaranteed ≤ −edge_falloff: the zone's smoothstep is
+## exactly 0 and its roughness band factor is exactly 0. Skipping
+## those zones is bit-identical; the check is a squared distance
+## against a squared bound (no sqrt, no trig).
+func _zone_reaches(zn: Dictionary, wx: float, wz: float) -> bool:
+	var c: Vector2 = zn["center"]
+	var dx := wx - c.x
+	var dz := wz - c.y
+	var r := float(zn["radius"])
+	var rz := float(zn.get("radius_z", r))
+	var bound := 1.26 * maxf(r, rz) * (1.0 + edge_falloff / minf(r, rz))
+	return dx * dx + dz * dz <= bound * bound
+
+
 ## Zone-only height at a world position (no base noise). Used by the
 ## generate pass and by the test driver for flatness proofs.
 func zone_height_at(wx: float, wz: float) -> float:
 	var best := 0.0
 	for zn in zones:
+		if not _zone_reaches(zn, wx, wz):
+			continue
 		var t := smoothstep(-edge_falloff, edge_falloff,
 			_zone_band(zn, wx, wz))
 		best = maxf(best, float(zn["height"]) * t)
@@ -108,6 +127,8 @@ func zone_height_at(wx: float, wz: float) -> float:
 func _rough_scale(wx: float, wz: float) -> float:
 	var scale := 1.0
 	for zn in zones:
+		if not _zone_reaches(zn, wx, wz):
+			continue
 		var t := clampf((_zone_band(zn, wx, wz) + edge_falloff)
 			/ (2.0 * edge_falloff), 0.0, 1.0)
 		var band := 4.0 * t * (1.0 - t)
@@ -140,11 +161,18 @@ func _rough_at(wx: float, wz: float) -> float:
 
 
 func generate() -> void:
-	# Mirrors HeightmapTerrain.generate() (the parent has no
-	# mid-generation hook): gentle base noise first, relaxed while the
-	# field is still zone-free so plateau edges stay crisp, then the
-	# zone heights + flat roughness are added on top, then ponds are
-	# carved.
+	compute_heightfield()
+	build_visuals()
+
+
+## The data half of generate(): heights only, no scene nodes — safe
+## to run on a worker thread (#267: the editor rebuilds off the main
+## thread and commits visuals on swap). Mirrors
+## HeightmapTerrain.generate() (the parent has no mid-generation
+## hook): gentle base noise first, relaxed while the field is still
+## zone-free so plateau edges stay crisp, then the zone heights +
+## flat roughness are added on top, then ponds are carved.
+func compute_heightfield() -> void:
 	_noise.seed = terrain_seed
 	_noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	_noise.frequency = noise_frequency
@@ -162,16 +190,125 @@ func generate() -> void:
 			_heights[z * map_points + x] = n * amplitude - amplitude * 0.5
 	for i in smooth_passes:
 		_relax()
-	for z in map_points:
-		for x in map_points:
-			var wx := (float(x) - float(map_points - 1) * 0.5) * cell_size
-			var wz := (float(z) - float(map_points - 1) * 0.5) * cell_size
-			_heights[z * map_points + x] += zone_height_at(wx, wz) \
-				+ _rough_at(wx, wz)
+	_zone_rough_pass()
 	_carve_ponds()
 	_min_height = _heights[0]
 	for h in _heights:
 		_min_height = minf(_min_height, h)
+
+
+## The zone + roughness height pass (#267 fast path): the same math
+## as zone_height_at() + _rough_at(), in the same order, but with the
+## per-zone/ramp data precomputed into flat arrays once and the band
+## computation inlined behind a squared-distance cull. The reference
+## functions above stay the readable spec (the test driver calls
+## zone_height_at directly); this pass must stay bit-identical to
+## them — the #267 heights-hash probe covers Standard, the editor
+## test map, and ellipse/ramp terrains.
+func _zone_rough_pass() -> void:
+	var zcx: Array = []
+	var zcz: Array = []
+	var zr: Array = []
+	var zrz: Array = []
+	var zmin_r: Array = []
+	var zh: Array = []
+	var zp1: Array = []
+	var zp2: Array = []
+	var zbound_sq: Array = []
+	var zhas_rz: Array = []
+	for zn in zones:
+		var c: Vector2 = zn["center"]
+		var r := float(zn["radius"])
+		var rz := float(zn.get("radius_z", r))
+		zcx.append(c.x)
+		zcz.append(c.y)
+		zr.append(r)
+		zrz.append(rz)
+		zmin_r.append(minf(r, rz))
+		zh.append(float(zn["height"]))
+		zp1.append(float(zn["phase1"]))
+		zp2.append(float(zn["phase2"]))
+		var bound := 1.26 * maxf(r, rz) * (1.0 + edge_falloff / minf(r, rz))
+		zbound_sq.append(bound * bound)
+		zhas_rz.append(zn.has("radius_z"))
+	var rbx: Array = []
+	var rbz: Array = []
+	var rdx: Array = []
+	var rdz: Array = []
+	var rlen: Array = []
+	var rhalf_w: Array = []
+	var rh0: Array = []
+	var rh1: Array = []
+	for rp in ramps:
+		var b: Vector2 = rp["base"]
+		var d: Vector2 = rp["dir"]
+		rbx.append(b.x)
+		rbz.append(b.y)
+		rdx.append(d.x)
+		rdz.append(d.y)
+		rlen.append(float(rp["length"]))
+		rhalf_w.append(float(rp["width"]) * 0.5)
+		rh0.append(float(rp["h0"]))
+		rh1.append(float(rp["h1"]))
+	var ef := edge_falloff
+	var nz := zcx.size()
+	var nr := rbx.size()
+	for z in map_points:
+		for x in map_points:
+			var wx := (float(x) - float(map_points - 1) * 0.5) * cell_size
+			var wz := (float(z) - float(map_points - 1) * 0.5) * cell_size
+			var best := 0.0
+			var scale := 1.0
+			for zi in nz:
+				var dx := wx - float(zcx[zi])
+				var dz := wz - float(zcz[zi])
+				if dx * dx + dz * dz > float(zbound_sq[zi]):
+					continue
+				var ang := atan2(dz, dx)
+				var w := 1.0 \
+					+ 0.16 * sin(3.0 * ang + float(zp1[zi])) \
+					+ 0.10 * sin(5.0 * ang + float(zp2[zi]))
+				var band: float
+				if bool(zhas_rz[zi]):
+					var rx := float(zr[zi]) * w
+					var rz := float(zrz[zi]) * w
+					var q := sqrt((dx / rx) * (dx / rx) \
+						+ (dz / rz) * (dz / rz))
+					band = (1.0 - q) * float(zmin_r[zi])
+				else:
+					band = float(zr[zi]) * w - sqrt(dx * dx + dz * dz)
+				best = maxf(best, float(zh[zi]) \
+					* smoothstep(-ef, ef, band))
+				var t := clampf((band + ef) / (2.0 * ef), 0.0, 1.0)
+				scale = minf(scale, 1.0 - 0.8 * (4.0 * t * (1.0 - t)))
+			for ri in nr:
+				var rx2 := wx - float(rbx[ri])
+				var rz2 := wz - float(rbz[ri])
+				var s := rx2 * float(rdx[ri]) + rz2 * float(rdz[ri])
+				var lat := rx2 * -float(rdz[ri]) + rz2 * float(rdx[ri])
+				var len := float(rlen[ri])
+				if s < -1.5 or s > len + 1.5:
+					continue
+				var m_lat := 1.0 - smoothstep(float(rhalf_w[ri]) - 1.0,
+					float(rhalf_w[ri]) + 1.0, absf(lat))
+				if m_lat <= 0.0:
+					continue
+				var m_end := smoothstep(-1.5, 1.5, s) \
+					* (1.0 - smoothstep(len - 1.5, len + 1.5, s))
+				var u := clampf(s / len, 0.0, 1.0)
+				var rh := lerpf(float(rh0[ri]), float(rh1[ri]),
+					u * u * (3.0 - 2.0 * u))
+				best = lerpf(best, rh, m_lat * m_end)
+				scale = minf(scale, 1.0 - 0.9 * m_lat * m_end)
+			_heights[z * map_points + x] += best \
+				+ _rough_noise.get_noise_2d(wx, wz) * rough_amplitude * scale
+
+
+## The scene half of generate(): mesh, collision, water. Main thread
+## only (creates nodes). The editor's threaded rebuild calls
+## _compute_mesh_arrays() on the worker and commits via
+## _commit_mesh_arrays() here on swap (#267).
+func build_visuals() -> void:
 	_build_mesh()
 	_build_collision()
 	_build_water()

@@ -259,9 +259,11 @@ func _vertex_color(h: float, slope: float) -> Color:
 	return c
 
 
-func _build_mesh() -> void:
-	if _mesh_instance != null:
-		_mesh_instance.queue_free()
+## The pure half of _build_mesh: fill the vertex arrays (reads
+## _heights only — safe on a worker thread, #267). The editor's
+## threaded rebuild computes these off the main thread and commits
+## them on swap via _commit_mesh_arrays().
+func _compute_mesh_arrays() -> Array:
 	# Plain ArrayMesh path (no SurfaceTool): verts, normals from central
 	# differences, uvs, vertex colors. Two triangles per quad: (0,1,2),(1,3,2).
 	var verts := PackedVector3Array()
@@ -269,16 +271,33 @@ func _build_mesh() -> void:
 	var uvs := PackedVector2Array()
 	var colors := PackedColorArray()
 	var debug_red := OS.get_cmdline_user_args().has("--debug-red")
+	# Per-grid-vertex precompute (#267): each grid vertex feeds up to
+	# six triangle corners; computing its vert/normal/color once
+	# instead of per corner is bit-identical (pure functions of
+	# _heights) and ~5x faster on the fill.
+	var gverts := PackedVector3Array()
+	var gnormals := PackedVector3Array()
+	var gcolors := PackedColorArray()
+	gverts.resize(map_points * map_points)
+	gnormals.resize(map_points * map_points)
+	gcolors.resize(map_points * map_points)
+	for z in map_points:
+		for x in map_points:
+			var gi := z * map_points + x
+			gverts[gi] = _grid_vert(x, z)
+			gnormals[gi] = _grid_normal(x, z)
+			gcolors[gi] = Color(1, 0, 0) if debug_red else _vertex_color(_sample_grid(x, z), _slope_at(x, z))
 	for z in range(map_points - 1):
 		for x in range(map_points - 1):
 			var quad := [Vector2i(x, z), Vector2i(x + 1, z), Vector2i(x, z + 1), Vector2i(x + 1, z + 1)]
 			for tri in [[0, 1, 2], [1, 3, 2]]:
 				for k in tri:
 					var q: Vector2i = quad[k]
-					verts.append(_grid_vert(q.x, q.y))
-					normals.append(_grid_normal(q.x, q.y))
+					var gi := q.y * map_points + q.x
+					verts.append(gverts[gi])
+					normals.append(gnormals[gi])
 					uvs.append(Vector2(float(q.x) / float(map_points - 1), float(q.y) / float(map_points - 1)))
-					colors.append(Color(1, 0, 0) if debug_red else _vertex_color(_sample_grid(q.x, q.y), _slope_at(q.x, q.y)))
+					colors.append(gcolors[gi])
 	# [QA] #124: perimeter skirt — appended AFTER the grid arrays, so
 	# every grid vertex/normal/uv/color above stays bit-identical.
 	_append_skirt(verts, normals, uvs, colors, debug_red)
@@ -288,10 +307,18 @@ func _build_mesh() -> void:
 	arrays[Mesh.ARRAY_NORMAL] = normals
 	arrays[Mesh.ARRAY_TEX_UV] = uvs
 	arrays[Mesh.ARRAY_COLOR] = colors
+	return arrays
+
+
+## The scene half of _build_mesh: commit computed arrays to an
+## ArrayMesh + MeshInstance3D. Main thread only.
+func _commit_mesh_arrays(arrays: Array) -> void:
+	if _mesh_instance != null:
+		_mesh_instance.queue_free()
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	var mat := StandardMaterial3D.new()
-	if not debug_red:
+	if not OS.get_cmdline_user_args().has("--debug-red"):
 		mat.vertex_color_use_as_albedo = true
 	mat.roughness = 1.0
 	mesh.surface_set_material(0, mat)
@@ -299,6 +326,10 @@ func _build_mesh() -> void:
 	_mesh_instance.mesh = mesh
 	_mesh_instance.name = "TerrainMesh"
 	add_child(_mesh_instance)
+
+
+func _build_mesh() -> void:
+	_commit_mesh_arrays(_compute_mesh_arrays())
 
 
 ## [QA] #124: append a vertical skirt band around the sheet perimeter.

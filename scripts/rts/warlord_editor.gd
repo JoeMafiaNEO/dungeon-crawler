@@ -12,9 +12,10 @@ extends Node3D
 ## never touches the dungeon loop.
 ##
 ## The working map is a plain §5 Dictionary. Every tool mutates it,
-## then the terrain rebuilds (`WarlordMap.build_terrain` + generate),
-## markers reposition, and the validator re-runs — on committed edits
-## (clicks), never per mouse-motion (a validate call builds a terrain).
+## then the terrain rebuilds on a worker thread (#267: heightfield +
+## mesh arrays + the validator's verdict against the just-built
+## terrain) and swaps in when ready — on committed edits (clicks),
+## never per mouse-motion.
 
 const EDITOR_SEED := 5505
 const ERASE_RADIUS := 6.0
@@ -47,6 +48,14 @@ var _validation := ""
 var _name_edit: LineEdit = null
 var _readout: Label = null
 var _tool_label: Label = null
+## Threaded rebuild state (#267): the visible terrain stays up while
+## a worker computes the next heightfield + mesh arrays + validation
+## verdict into _pending_box; _process swaps on completion. Edits
+## during a job coalesce via _rebuild_dirty.
+var _pending_terrain: ZonesTerrain = null
+var _pending_box: Dictionary = {}
+var _task_id := -1
+var _rebuild_dirty := false
 
 
 func _ready() -> void:
@@ -332,21 +341,103 @@ func launch_playtest() -> String:
 
 ## After every committed edit: rebuild the terrain, reposition the
 ## markers, re-validate, refresh the readout.
+## Every committed edit lands here. The rebuild runs on a worker
+## thread (#267 — a synchronous rebuild froze the editor for seconds
+## per click): the visible terrain stays up, the worker computes the
+## next heightfield + mesh arrays + validation verdict from a map
+## snapshot, and _process swaps when it lands. Edits during a job
+## coalesce — the swap redispatches for the latest map.
 func _after_edit() -> void:
+	if _task_id != -1:
+		_rebuild_dirty = true
+		return
+	_dispatch_rebuild()
+
+
+func _dispatch_rebuild() -> void:
+	_rebuild_dirty = false
+	_pending_terrain = WarlordMap.build_terrain(_map)
+	_pending_box = {}
+	if _pending_terrain == null:
+		# Broken map shape: no terrain to build; the validator names it.
+		_validation = WarlordMap.validate(_map)
+		_update_readout()
+		return
+	var snapshot := _map.duplicate(true)
+	_task_id = WorkerThreadPool.add_task(
+		WarlordEditor._run_rebuild.bind(_pending_terrain, snapshot,
+			_pending_box))
+
+
+## The worker job (static — no editor-instance access from the
+## thread). Fills the terrain's heightfield + mesh arrays and the
+## validation verdict (against the terrain it just built) into the
+## result box; the main thread reads the box only after observing
+## task completion.
+static func _run_rebuild(terrain: ZonesTerrain, snapshot: Dictionary,
+		box: Dictionary) -> void:
+	terrain.compute_heightfield()
+	box["arrays"] = terrain._compute_mesh_arrays()
+	box["validation"] = WarlordMap.validate(snapshot, terrain)
+
+
+func _process(_delta: float) -> void:
+	if _task_id == -1:
+		return
+	if not WorkerThreadPool.is_task_completed(_task_id):
+		return
+	WorkerThreadPool.wait_for_task_completion(_task_id)
+	_task_id = -1
+	_swap_pending()
+	if _rebuild_dirty:
+		_dispatch_rebuild()
+
+
+## Commit the finished rebuild: visuals on the new terrain, swap it
+## in, reposition markers, publish the validation verdict.
+func _swap_pending() -> void:
 	if _terrain != null and is_instance_valid(_terrain):
 		remove_child(_terrain)
 		_terrain.free()
-	_terrain = WarlordMap.build_terrain(_map)
+	_terrain = _pending_terrain
+	_pending_terrain = null
 	if _terrain != null:
 		add_child(_terrain)
-		_terrain.generate()
+		_terrain._commit_mesh_arrays(_pending_box.get("arrays", []))
+		_terrain._build_collision()
+		_terrain._build_water()
 	if _camera != null:
 		_camera.set_terrain(_terrain)
 		if not _camera.active:
 			_camera.setup_editor(_terrain)
+	_validation = str(_pending_box.get("validation", ""))
+	_pending_box = {}
 	_rebuild_markers()
-	_validation = WarlordMap.validate(_map)
 	_update_readout()
+
+
+## Block until the visible terrain + validation reflect the current
+## map (the suite drives the real threaded path deterministically
+## through this; production never calls it).
+func flush_rebuild() -> void:
+	while _task_id != -1:
+		if WorkerThreadPool.is_task_completed(_task_id):
+			WorkerThreadPool.wait_for_task_completion(_task_id)
+			_task_id = -1
+			_swap_pending()
+			if _rebuild_dirty:
+				_dispatch_rebuild()
+		else:
+			OS.delay_msec(1)
+
+
+func _exit_tree() -> void:
+	if _task_id != -1:
+		WorkerThreadPool.wait_for_task_completion(_task_id)
+		_task_id = -1
+	if _pending_terrain != null and is_instance_valid(_pending_terrain):
+		_pending_terrain.free()
+		_pending_terrain = null
 
 
 func _rebuild_markers() -> void:

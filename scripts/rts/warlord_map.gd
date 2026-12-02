@@ -238,8 +238,13 @@ static func list_user_maps() -> Array:
 
 ## Validate a parsed map dict. "" = valid; otherwise the FIRST failing
 ## rule's message, in §5.4 order. Builds the terrain once for the
-## height-sampling rules (d), (e), (h).
-static func validate(map_data: Dictionary) -> String:
+## height-sampling rules (d), (e), (h) — or reuses `prebuilt` when the
+## caller already built one from this map (#267: the editor validates
+## against the terrain it just built instead of building a second).
+## The internal build computes heights only (the proofs sample
+## heights; the mesh was never needed).
+static func validate(map_data: Dictionary,
+		prebuilt: ZonesTerrain = null) -> String:
 	if map_data.is_empty():
 		return "map is empty"
 	var ver := int(map_data.get("format_version", -1))
@@ -334,12 +339,17 @@ static func validate(map_data: Dictionary) -> String:
 		if absf(b.x) > half or absf(b.y) > half:
 			return "ramp base is outside the map"
 	# Height-sampling rules (d), (e), (h) run on the built terrain.
-	var terrain := build_terrain(map_data)
+	var terrain := prebuilt
+	var own_terrain := false
 	if terrain == null:
-		return "could not build terrain from map"
-	terrain.generate()
+		terrain = build_terrain(map_data)
+		if terrain == null:
+			return "could not build terrain from map"
+		own_terrain = true
+		terrain.compute_heightfield()
 	var err := _validate_heights(map_data, terrain)
-	terrain.free()
+	if own_terrain:
+		terrain.free()
 	return err
 
 
