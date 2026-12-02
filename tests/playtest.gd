@@ -128,6 +128,7 @@ func _run() -> void:
 	_test_warlord_standalone_266()
 	_test_warlord_editor_266p2()
 	_test_editor_perf_267()
+	_test_splash_268()
 	_test_reveal_rts_retire_230()
 	_test_world_204()
 	_test_scatter_207()
@@ -10512,6 +10513,32 @@ func _test_editor_perf_267() -> void:
 	editor.free()
 	nm.set("warlord_editor_map", saved_stash)
 	print("[Playtest] Editor placement freeze (issue #267) done.")
+
+
+## Issue #268: the engine boot splash cover-scales its image to
+## the window (measured: a 200x100 test pattern drew at ~7.2x,
+## cropped) — so logo.png (1280x171, aspect 7.5) blew up to a
+## giant cropped banner at 1280x720. The splash now uses a
+## dedicated 1280x720 canvas (logo_splash.png: black, the
+## wordmark centered at 640x86); logo.png itself is untouched
+## (the boot scene and main menu still use it). Pin: the splash
+## image's aspect matches the 1280x720 viewport, so the
+## cover-scale shows it whole with margin.
+func _test_splash_268() -> void:
+	print("[Playtest] Splash logo fits on screen (issue #268)...")
+	var path: String = str(ProjectSettings.get_setting(
+		"application/boot_splash/image", ""))
+	_assert(path != "" and ResourceLoader.exists(path),
+		"268: the boot splash image is set and exists")
+	var tex: Texture2D = null
+	if ResourceLoader.exists(path):
+		tex = load(path) as Texture2D
+	_assert(tex != null, "268: the boot splash image loads as a texture")
+	if tex != null:
+		var sz := tex.get_size()
+		_assert(absf(sz.x / sz.y - 1280.0 / 720.0) < 0.02,
+			"268: the splash image matches the viewport aspect (no cover-crop)")
+	print("[Playtest] Splash logo fits on screen (issue #268) done.")
 
 
 func _test_scatter_207() -> void:
@@ -37180,8 +37207,10 @@ func _test_boot_icon_245() -> void:
 	print("[Playtest] Boot splash + app icon (issue #245)...")
 	var pg := FileAccess.get_file_as_string(
 		"res://project.godot")
+	# #268: the splash uses the scaled-down wordmark asset
+	# (logo_splash.png) so it fits on screen; same wordmark.
 	_assert(pg.contains(
-			"boot_splash/image=\"res://assets/sprites/ui/logo.png\""),
+			"boot_splash/image=\"res://assets/sprites/ui/logo_splash.png\""),
 		"245: the boot splash is the hintergald wordmark")
 	_assert(pg.contains("boot_splash/bg_color=Color(0, 0, 0, 1)"),
 		"245: the boot splash background is black")
