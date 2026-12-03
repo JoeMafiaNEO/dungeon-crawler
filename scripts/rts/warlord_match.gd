@@ -53,6 +53,14 @@ var _peer_classes: Dictionary = {}
 var _human_factions: Array[int] = []
 var _match_started := false
 var _results_shown := false
+## Issue #271: "Take a Break" vote + freeze state (server-owned).
+var _pause_menu: WarlordPause = null
+var _break_active := false
+var _break_caller := 0
+var _vote_open := false
+var _vote_caller := 0
+var _vote_yes: Dictionary = {}
+var _vote_no: Dictionary = {}
 
 
 func _ready() -> void:
@@ -258,6 +266,13 @@ func _setup_local_presentation(local_faction: int) -> void:
 	_hud.show_guide()
 	if _season_manager != null:
 		_hud.set_season_manager(_season_manager)
+	# Issue #271: the pause menu layer (Esc). PROCESS_MODE_ALWAYS
+	# inside the layer keeps it interactive while the match tree
+	# is frozen on a break.
+	_pause_menu = WarlordPause.new()
+	_pause_menu.name = "WarlordPause"
+	add_child(_pause_menu)
+	_pause_menu.setup(self)
 
 
 # --- Host surface (mirror of the dungeon's, scoped to the match) ---
@@ -550,6 +565,9 @@ func sync_warlord_state(target_peer: int) -> void:
 		rpc_id(target_peer, "spawn_rts_node",
 			str(n.get("resource_type")), n.global_position,
 			int(n.get("node_id")), amt)
+	# Issue #271: a late joiner into a frozen match freezes too.
+	if _break_active:
+		rpc_id(target_peer, "client_set_break", true, _break_caller)
 
 
 @rpc("any_peer", "call_local")
@@ -564,6 +582,184 @@ func client_sync_warlord_faction(faction_id: int, peer_id: int, civ_id: String, 
 	f["resources"] = {"wood": wood, "food": food, "gold": gold, "stone": stone}
 	f["age"] = age
 	_rts_manager.resources_changed.emit(faction_id)
+
+
+# --- Issue #271: pause menu, "Take a Break" vote, freeze ---
+## Multiplayer: any human may call a break vote; a strict majority
+## of the HUMAN players (AI factions never vote) freezes the match
+## for everyone via get_tree().paused, broadcast by the server so
+## every peer freezes together. Only the vote-caller ends the
+## break (Jesse's ruling); if the caller disconnects, the server
+## ends it so nobody is stranded in a frozen match. Singleplayer
+## (one human, AI fill or not) pauses/unpauses freely, no vote.
+
+func is_match_live() -> bool:
+	return _match_started and not _results_shown
+
+
+func _human_peers() -> Array[int]:
+	var out: Array[int] = []
+	if _rts_manager == null:
+		return out
+	for fid in _rts_manager.faction_peers:
+		var peer := int(_rts_manager.faction_peers[fid])
+		if peer > 0 and not out.has(peer):
+			out.append(peer)
+	return out
+
+
+func is_singleplayer_match() -> bool:
+	return _human_peers().size() <= 1
+
+
+## Vote resolution: 1 = pass, -1 = fail, 0 = still open.
+## Majority = floor(humans/2) + 1 yes votes.
+func _break_vote_outcome(yes: int, no: int, humans: int) -> int:
+	var needed := humans / 2 + 1
+	if yes >= needed:
+		return 1
+	if no >= humans - needed + 1:
+		return -1
+	return 0
+
+
+## Only the player who called the break ends it (Jesse's ruling).
+func _can_end_break(sender: int) -> bool:
+	return _break_active and sender == _break_caller
+
+
+## Local entry (the pause menu's Take a Break / Pause Game button).
+func request_break() -> void:
+	if _break_active or _vote_open or not is_match_live():
+		return
+	if is_singleplayer_match():
+		client_set_break(true, multiplayer.get_unique_id())
+		return
+	if multiplayer.is_server():
+		_open_break_vote(multiplayer.get_unique_id())
+	else:
+		rpc_id(NetworkManager.server_peer_id, "rpc_request_break")
+
+
+@rpc("any_peer")
+func rpc_request_break() -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender <= 0 or not _human_peers().has(sender):
+		return
+	if _break_active or _vote_open or not is_match_live():
+		return
+	_open_break_vote(sender)
+
+
+func _open_break_vote(caller: int) -> void:
+	_vote_open = true
+	_vote_caller = caller
+	_vote_yes = {caller: true}
+	_vote_no = {}
+	var humans := _human_peers().size()
+	var needed := humans / 2 + 1
+	rpc("client_break_vote_open", caller, 1, needed, humans)
+	_check_break_vote()
+
+
+## Local entry (the vote banner's Yes/No buttons).
+func cast_break_vote(yes: bool) -> void:
+	if multiplayer.is_server():
+		_cast_break_vote(multiplayer.get_unique_id(), yes)
+	else:
+		rpc_id(NetworkManager.server_peer_id, "rpc_cast_break_vote", yes)
+
+
+@rpc("any_peer")
+func rpc_cast_break_vote(yes: bool) -> void:
+	if not multiplayer.is_server():
+		return
+	_cast_break_vote(multiplayer.get_remote_sender_id(), yes)
+
+
+func _cast_break_vote(voter: int, yes: bool) -> void:
+	if not _vote_open or voter <= 0 or not _human_peers().has(voter):
+		return
+	if yes:
+		_vote_yes[voter] = true
+		_vote_no.erase(voter)
+	else:
+		_vote_no[voter] = true
+		_vote_yes.erase(voter)
+	_check_break_vote()
+
+
+func _check_break_vote() -> void:
+	if not _vote_open:
+		return
+	var humans := _human_peers().size()
+	var needed := humans / 2 + 1
+	var outcome := _break_vote_outcome(
+		_vote_yes.size(), _vote_no.size(), humans)
+	if outcome == 1:
+		var caller := _vote_caller
+		_vote_open = false
+		rpc("client_break_vote_closed", true)
+		rpc("client_set_break", true, caller)
+	elif outcome == -1:
+		_vote_open = false
+		rpc("client_break_vote_closed", false)
+	else:
+		rpc("client_break_vote_update",
+			_vote_yes.size(), _vote_no.size(), needed, humans)
+
+
+## Local entry (the pause menu's End Break / Resume Game button).
+func request_end_break() -> void:
+	if not _break_active:
+		return
+	if is_singleplayer_match():
+		client_set_break(false, 0)
+		return
+	if multiplayer.is_server():
+		if multiplayer.get_unique_id() == _break_caller:
+			rpc("client_set_break", false, 0)
+	else:
+		rpc_id(NetworkManager.server_peer_id, "rpc_end_break")
+
+
+@rpc("any_peer")
+func rpc_end_break() -> void:
+	if not multiplayer.is_server():
+		return
+	if not _can_end_break(multiplayer.get_remote_sender_id()):
+		return
+	rpc("client_set_break", false, 0)
+
+
+@rpc("any_peer", "call_local")
+func client_set_break(active: bool, caller: int) -> void:
+	_break_active = active
+	_break_caller = caller if active else 0
+	get_tree().paused = active
+	if _pause_menu != null:
+		_pause_menu.set_frozen(active,
+			active and caller == multiplayer.get_unique_id())
+
+
+@rpc("any_peer", "call_local")
+func client_break_vote_open(caller: int, yes: int, needed: int, humans: int) -> void:
+	if _pause_menu != null:
+		_pause_menu.show_vote(caller, yes, needed, humans)
+
+
+@rpc("any_peer", "call_local")
+func client_break_vote_update(yes: int, no: int, needed: int, humans: int) -> void:
+	if _pause_menu != null:
+		_pause_menu.update_vote(yes, no, needed, humans)
+
+
+@rpc("any_peer", "call_local")
+func client_break_vote_closed(passed: bool) -> void:
+	if _pause_menu != null:
+		_pause_menu.hide_vote()
 
 
 # --- End of match + teardown ---
@@ -591,6 +787,10 @@ func client_show_results(results: Dictionary) -> void:
 	if _results_shown:
 		return
 	_results_shown = true
+	# Issue #271: never leave the tree frozen under the results.
+	get_tree().paused = false
+	_break_active = false
+	_break_caller = 0
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	if _results_screen != null and is_instance_valid(_results_screen):
 		return
@@ -601,6 +801,8 @@ func client_show_results(results: Dictionary) -> void:
 
 
 func return_to_lobby() -> void:
+	# Issue #271: never carry a frozen tree into the next scene.
+	get_tree().paused = false
 	if _playtest:
 		_return_to_editor()
 		return
@@ -611,6 +813,7 @@ func return_to_lobby() -> void:
 
 
 func quit_to_menu() -> void:
+	get_tree().paused = false
 	if _playtest:
 		_return_to_editor()
 		return
@@ -641,3 +844,15 @@ func _on_peer_disconnected(peer_id: int) -> void:
 	for fid in _rts_manager.factions:
 		if int(_rts_manager.faction_peers.get(fid, -2)) == peer_id:
 			_rts_manager.faction_peers[fid] = -1
+	# Issue #271: a departed vote-caller must not strand the match —
+	# an open vote cancels (or re-checks without them); an active
+	# break ends so the frozen game always has a way out.
+	if _vote_open and peer_id == _vote_caller:
+		_vote_open = false
+		rpc("client_break_vote_closed", false)
+	elif _vote_open:
+		_vote_yes.erase(peer_id)
+		_vote_no.erase(peer_id)
+		_check_break_vote()
+	if _break_active and peer_id == _break_caller:
+		rpc("client_set_break", false, 0)

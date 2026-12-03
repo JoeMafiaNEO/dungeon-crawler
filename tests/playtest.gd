@@ -131,6 +131,7 @@ func _run() -> void:
 	_test_splash_268()
 	_test_results_fit_269()
 	_test_ready_button_270()
+	_test_pause_break_271()
 	_test_reveal_rts_retire_230()
 	_test_world_204()
 	_test_scatter_207()
@@ -10669,6 +10670,108 @@ func _test_ready_button_270() -> void:
 			"270: settled reads solid (modulate reset)")
 	mm.free()
 	print("[Playtest] Lobby Ready button size + pulse (issue #270) done.")
+
+
+## Issue #271: standalone Warlord pause menu — "Take a Break"
+## majority vote freezes the match for everyone; only the
+## vote-caller ends it (their disconnect ends it too);
+## singleplayer pauses/unpauses freely.
+func _test_pause_break_271() -> void:
+	print("[Playtest] Warlord pause menu / Take a Break vote (issue #271)...")
+	var msrc := FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_match.gd")
+	_assert(_bughunt_body(msrc, "client_set_break").contains("get_tree().paused"),
+		"271: the break freeze is the tree pause (every peer together)")
+	_assert(FileAccess.file_exists("res://scripts/rts/warlord_pause.gd"),
+		"271: the pause menu layer exists")
+	var psrc := FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_pause.gd")
+	_assert(psrc.contains("PROCESS_MODE_ALWAYS"),
+		"271: the pause menu stays interactive while frozen")
+	var match_scene := load(
+		"res://scenes/rts/warlord_match.tscn") as PackedScene
+	var wmatch: Node = match_scene.instantiate()
+	root.add_child(wmatch)
+	if wmatch.has_method("_break_vote_outcome"):
+		_assert(int(wmatch.call("_break_vote_outcome", 1, 0, 2)) == 0,
+			"271: 1 of 2 yes is not a majority")
+		_assert(int(wmatch.call("_break_vote_outcome", 2, 0, 2)) == 1,
+			"271: 2 of 2 yes passes")
+		_assert(int(wmatch.call("_break_vote_outcome", 1, 1, 2)) == -1,
+			"271: 1 yes 1 no of 2 fails (majority impossible)")
+		_assert(int(wmatch.call("_break_vote_outcome", 2, 0, 3)) == 1,
+			"271: 2 of 3 yes passes")
+		_assert(int(wmatch.call("_break_vote_outcome", 1, 1, 3)) == 0,
+			"271: 1 yes 1 no of 3 is still open")
+		_assert(int(wmatch.call("_break_vote_outcome", 1, 2, 3)) == -1,
+			"271: 1 yes 2 no of 3 fails")
+	# Compose the match (offline: host + AI fill = singleplayer).
+	wmatch.call("_do_faction_setup")
+	var mgr = wmatch.get("_rts_manager")
+	_assert(wmatch.get("_pause_menu") != null,
+		"271: the match builds its pause menu")
+	if wmatch.has_method("is_singleplayer_match"):
+		_assert(bool(wmatch.call("is_singleplayer_match")),
+			"271: one human (AI fill) reads as singleplayer")
+	if wmatch.has_method("request_break"):
+		wmatch.call("request_break")
+	_assert(paused,
+		"271: singleplayer pause freezes immediately (no vote)")
+	_assert(wmatch.get("_break_active") == true,
+		"271: the break state is active")
+	if wmatch.has_method("request_end_break"):
+		wmatch.call("request_end_break")
+	_assert(not paused,
+		"271: singleplayer unpause is free")
+	# Multiplayer shape: hand an AI faction to a second human peer.
+	var ai_fid := -1
+	for fid in mgr.faction_peers:
+		if int(mgr.faction_peers[fid]) == -1:
+			ai_fid = int(fid)
+			break
+	_assert(ai_fid >= 0, "271: an AI faction exists to hand over")
+	if ai_fid >= 0:
+		mgr.faction_peers[ai_fid] = 2
+	if wmatch.has_method("is_singleplayer_match"):
+		_assert(not bool(wmatch.call("is_singleplayer_match")),
+			"271: two humans read as multiplayer")
+	# Vote pass freezes; only the caller ends it.
+	if wmatch.has_method("_open_break_vote"):
+		wmatch.call("_open_break_vote", 2)
+	_assert(wmatch.get("_vote_open") == true,
+		"271: the vote opens")
+	_assert(not paused,
+		"271: an open vote does not freeze yet")
+	if wmatch.has_method("_cast_break_vote"):
+		wmatch.call("_cast_break_vote", 1, true)
+	_assert(paused,
+		"271: a passed vote freezes the match")
+	var bc = wmatch.get("_break_caller")
+	_assert(bc != null and int(bc) == 2,
+		"271: the caller is recorded")
+	if wmatch.has_method("_can_end_break"):
+		_assert(not bool(wmatch.call("_can_end_break", 1)),
+			"271: a non-caller cannot end the break")
+		_assert(bool(wmatch.call("_can_end_break", 2)),
+			"271: the caller can end the break")
+	# Caller disconnect ends the break.
+	wmatch.call("_on_peer_disconnected", 2)
+	_assert(not paused,
+		"271: the caller's disconnect ends the break (no stranded freeze)")
+	# Vote fail does not freeze.
+	if ai_fid >= 0:
+		mgr.faction_peers[ai_fid] = 2
+	if wmatch.has_method("_open_break_vote"):
+		wmatch.call("_open_break_vote", 1)
+	if wmatch.has_method("_cast_break_vote"):
+		wmatch.call("_cast_break_vote", 2, false)
+	_assert(not paused,
+		"271: a failed vote does not freeze")
+	_assert(wmatch.get("_vote_open") == false,
+		"271: a failed vote closes")
+	paused = false
+	wmatch.free()
+	print("[Playtest] Warlord pause menu / Take a Break vote (issue #271) done.")
 
 
 func _test_scatter_207() -> void:
