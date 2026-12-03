@@ -112,6 +112,7 @@ func _run() -> void:
 	_test_reveal_ring_203()
 	_test_vista_follow_250()
 	_test_vista_rail_252()
+	_test_reveal_async_273()
 	_test_cache_warmer_253()
 	_test_gps_chart_fixes_254()
 	_test_door_panels_260()
@@ -7150,6 +7151,16 @@ func _test_vista_rail_252() -> void:
 	d.set("theme", warlord)
 	root.add_child(d)
 	d.call("_build_reveal_vista")
+	# Issue #273: the dressing applies asynchronously —
+	# drive the publish hook until it lands (the worker
+	# derives meanwhile). On the pre-#273 tree the hook
+	# does not exist and the dressing is already applied.
+	if d.has_method("_pump_vista_track"):
+		var dl1 := Time.get_ticks_msec() + 90000
+		while d.get("_vista_track_pending") == true \
+				and Time.get_ticks_msec() < dl1:
+			d.call("_pump_vista_track")
+			OS.delay_msec(25)
 	var st = d.get("_vista_streamer")
 	_assert(st != null, "252: the vista builds")
 	var exp_ring: Array = TrainRes.initial_ring(
@@ -7223,6 +7234,12 @@ func _test_vista_rail_252() -> void:
 	d2.set("theme", warlord)
 	root.add_child(d2)
 	d2.call("_build_reveal_vista")
+	if d2.has_method("_pump_vista_track"):
+		var dl2 := Time.get_ticks_msec() + 90000
+		while d2.get("_vista_track_pending") == true \
+				and Time.get_ticks_msec() < dl2:
+			d2.call("_pump_vista_track")
+			OS.delay_msec(25)
 	var st2 = d2.get("_vista_streamer")
 	_assert((st2.get("track_discovered") as Array) == grown,
 		"252(iv): a populated discovered set is handed over verbatim")
@@ -7246,6 +7263,140 @@ func _test_vista_rail_252() -> void:
 		"load_radius")
 	SM.call("save_settings")
 	print("[Playtest] Vista railway (issue #252) done.")
+
+
+# Issue #273 (Jesse, 2026-12-03): the reveal's vista build
+# must not pay the ~16 s synchronous train-bundle derivation
+# on the main thread (measured cold: station_points alone
+# 16,226 ms in the VM — the first getter pays the whole
+# bundle). The derivation runs on the worker pool (the #264
+# pattern); the dressing + consist apply when the record
+# publishes. The 48 m anchor shares the 96 m anchor point
+# but has a different doorstep, so its bundle sig is cold
+# even after the #252 section derived the 96 m one — the
+# timing pin is honest on both trees.
+func _test_reveal_async_273() -> void:
+	print("[Playtest] Reveal vista async derivation (issue #273)...")
+	var DungeonScript := load("res://scripts/dungeon/dungeon.gd")
+	var src: String = FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	var vista_body := _bughunt_body(src, "_build_reveal_vista")
+	_assert(vista_body.contains("request_bundle"),
+		"273: the vista build kicks the async derivation")
+	_assert(not vista_body.contains("call(\"set_track_network\""),
+		"273: the vista build does not derive synchronously")
+	var pump_body := _bughunt_body(src, "_pump_vista_track")
+	_assert(pump_body.contains("pump_bundle") \
+			and pump_body.contains("bundle_ready") \
+			and pump_body.contains("set_track_network"),
+		"273: the publish hook reaps, gates, and dresses")
+	# Jesse's amendment: the build window sits behind a
+	# loading screen — shown before the vista build,
+	# lifted before the sky swap (sequence order kept).
+	var play_body := _bughunt_body(src, "_play_reveal")
+	var show_at := play_body.find("_show_reveal_loading")
+	var build_at := play_body.find("_build_reveal_vista")
+	var hide_at := play_body.find("_hide_reveal_loading")
+	var swap_at := play_body.find("_swap_reveal_sky")
+	_assert(show_at >= 0 and build_at > show_at,
+		"273: the loading screen shows before the vista build")
+	_assert(hide_at >= 0 and swap_at > hide_at,
+		"273: the loading screen lifts before the sky swap")
+	var load_body := _bughunt_body(src, "_show_reveal_loading")
+	_assert(load_body.contains("REVEAL_TOAST") \
+			and load_body.contains("ProgressBar"),
+		"273: the loading screen headlines the toast with a progress bar")
+	# The streamer's pool waits are bounded: a generation
+	# queued behind the derivation on a saturated pool
+	# must not freeze the main thread (the reveal's first
+	# streaming step paid ~16 s to the unbounded form).
+	var ssrc: String = FileAccess.get_file_as_string(
+		"res://scripts/world/world_streamer.gd")
+	_assert(ssrc.contains("func _wait_task_bounded"),
+		"273: the streamer has a bounded task wait")
+	_assert(_bughunt_body(ssrc, "update_streaming") \
+			.contains("_wait_task_bounded"),
+		"273: the catch-up wait is bounded")
+	_assert(_bughunt_body(ssrc, "_force_build_chunk") \
+			.contains("_wait_task_bounded"),
+		"273: the edge-force wait is bounded")
+	var SM = root.get_node("SaveManager")
+	var saved_anchor: Dictionary = (DungeonScript.get("home_anchor") as Dictionary).duplicate()
+	var saved_cities: Array = (DungeonScript.get("act2_train_cities") as Array).duplicate()
+	SM.call("set_setting", "world", "load_radius", 1)
+	var cache_dir := "user://world_cache"
+	var cache_snap := {}
+	var cda := DirAccess.open(cache_dir)
+	if cda != null:
+		for fn in cda.get_files():
+			var rp := cache_dir + "/" + fn
+			var rf := FileAccess.open(rp, FileAccess.READ)
+			cache_snap[fn] = rf.get_buffer(rf.get_length())
+			rf.close()
+	var a48: Dictionary = DungeonScript.compute_home_anchor(48.0)
+	DungeonScript.set("home_anchor", a48)
+	DungeonScript.set("act2_train_cities", [])
+	var home: Dictionary = DungeonScript.home_building()
+	_assert(not home.is_empty(),
+		"273: fixture home building derives from the 48 m anchor")
+	var warlord: Resource = load("res://data/levels/theme_warlord.tres")
+	var d = DungeonScript.new()
+	d.set("theme", warlord)
+	root.add_child(d)
+	var t0 := Time.get_ticks_msec()
+	d.call("_build_reveal_vista")
+	var build_ms := Time.get_ticks_msec() - t0
+	_assert(build_ms < 2000,
+		"273: the vista build returns without the derivation block (%d ms)" % build_ms)
+	var st = d.get("_vista_streamer")
+	_assert(st != null, "273: the vista builds")
+	if st != null:
+		_assert((st.get("track_discovered") as Array).is_empty(),
+			"273: the dressing is not applied synchronously")
+	# The loading screen drives: show, fraction, hide.
+	if d.has_method("_show_reveal_loading"):
+		d.call("_show_reveal_loading")
+	_assert(d.get("_reveal_loading") != null,
+		"273: the loading screen builds")
+	if d.has_method("_reveal_loading_fraction"):
+		var frac := float(d.call("_reveal_loading_fraction"))
+		_assert(frac >= 0.0 and frac <= 1.0,
+			"273: the loading fraction is a fraction (%s)" % str(frac))
+	if d.has_method("_hide_reveal_loading"):
+		d.call("_hide_reveal_loading")
+	_assert(d.get("_reveal_loading") == null,
+		"273: the loading screen lifts")
+	# Drive the publish hook until the dressing lands.
+	if d.has_method("_pump_vista_track"):
+		var dl := Time.get_ticks_msec() + 120000
+		while d.get("_vista_track_pending") == true \
+				and Time.get_ticks_msec() < dl:
+			d.call("_pump_vista_track")
+			OS.delay_msec(25)
+	_assert(d.get("_vista_track_pending") == false,
+		"273: the async dressing publishes")
+	if st != null:
+		_assert(not (st.get("track_discovered") as Array).is_empty(),
+			"273: the vista ends up dressed (track network applied)")
+		_assert(st.get_node_or_null("VistaConsist") != null,
+			"273: the visual consist is set on publish")
+	d.free()
+	var cda2 := DirAccess.open(cache_dir)
+	if cda2 != null:
+		for fn in cda2.get_files():
+			if not cache_snap.has(fn):
+				cda2.remove(fn)
+		for fn in cache_snap.keys():
+			var wf := FileAccess.open(cache_dir + "/" + fn,
+				FileAccess.WRITE)
+			wf.store_buffer(cache_snap[fn])
+			wf.close()
+	DungeonScript.set("home_anchor", saved_anchor)
+	DungeonScript.set("act2_train_cities", saved_cities)
+	(SM.get("_settings") as ConfigFile).erase_section_key("world",
+		"load_radius")
+	SM.call("save_settings")
+	print("[Playtest] Reveal vista async derivation (issue #273) done.")
 
 
 # Issue #253 (Act 1 cache warming, Jesse's ruling

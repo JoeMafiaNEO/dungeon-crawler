@@ -56,6 +56,7 @@ const BUILDING_RADIUS := 3
 const BUILDING_DESPAWN_MSEC := 5000 ## tuning placeholder (#198)
 const EDGE_FORCE_DIST := 16.0 ## Issue #231 (Jesse's ruling): a player this close to the border of an unbuilt neighbor chunk should not wait on the async pipeline - the chunk generates IN FRAME (data + terrain assembly; detail stays staged). A feel number - Jesse's staging test judges it.
 const EDGE_FORCE_PER_STEP := 1 ## The #231 bound: at most one forced in-frame generation per streaming step (worst case one ~50-70 ms sync build); a corner's remaining neighbors force on the following steps.
+const TASK_WAIT_BUDGET_MSEC := 100 ## Issue #273: the ceiling on any main-thread wait for a pool generation. The unbounded form froze the reveal's first streaming step for the whole train-bundle derivation (~16 s VM) when a generation queued behind it on a saturated pool; past the budget the caller falls back to the synchronous path (bounded ~62 ms).
 const WATCHDOG_BOUND_MSEC := 5000 ## Issue #240: a desired chunk unhealthy continuously for longer than this is wedged by definition (a generation is ~62 ms of pure math; the slowest legitimate ring fill observed anywhere is <3 s). Tuning placeholder — Jesse's feel call.
 const WATCHDOG_BACKOFF_CAP_MSEC := 60000 ## Issue #240: the recovery backoff's ceiling — a permanently poisoned coordinate degrades to one recovery attempt per minute, never a per-step storm.
 const WATCHDOG_PER_STEP := 1 ## Issue #240: at most one watchdog recovery per streaming step (the EDGE_FORCE_PER_STEP idiom; a sync recovery is a ~50-70 ms worst case and one per step bounds the hitch).
@@ -688,6 +689,21 @@ func _edge_force_candidates(tcx: int, tcz: int) -> Array:
 	return out
 
 
+## Issue #273: a bounded wait on a pool task — spin at
+## most the budget, then report not-completed so the
+## caller can fall back to the synchronous path instead
+## of freezing behind a saturated pool.
+func _wait_task_bounded(task: int, budget_msec: int) -> bool:
+	if WorkerThreadPool.is_task_completed(task):
+		return true
+	var deadline := Time.get_ticks_msec() + budget_msec
+	while Time.get_ticks_msec() < deadline:
+		OS.delay_msec(1)
+		if WorkerThreadPool.is_task_completed(task):
+			return true
+	return WorkerThreadPool.is_task_completed(task)
+
+
 ## Issue #231: build one chunk NOW, on this thread - a
 ## pending pool task is landed (never duplicated), ready
 ## data is assembled, anything else generates through
@@ -701,13 +717,23 @@ func _force_build_chunk(cx: int, cz: int) -> void:
 		return
 	if _pending.has(k):
 		var slot: Dictionary = _pending[k]
-		WorkerThreadPool.wait_for_task_completion(
-			int(slot["task"]))
+		if _wait_task_bounded(int(slot["task"]),
+				TASK_WAIT_BUDGET_MSEC):
+			WorkerThreadPool.wait_for_task_completion(
+				int(slot["task"]))
+			_pending.erase(k)
+			var pdata: RefCounted = slot["data"]
+			if pdata != null:
+				_cache_write(pdata)
+				_assemble_chunk(cx, cz, pdata)
+			return
+		# Issue #273: the generation is queued behind a
+		# saturated pool — abandon the slot WITHOUT
+		# waiting (the watchdog's discipline: the
+		# orphaned lambda writes into a slot dictionary
+		# nobody reads) and generate synchronously.
 		_pending.erase(k)
-		var pdata: RefCounted = slot["data"]
-		if pdata != null:
-			_cache_write(pdata)
-			_assemble_chunk(cx, cz, pdata)
+		_build_chunk(cx, cz)
 		return
 	if _ready_data.has(k):
 		var rdata: RefCounted = _ready_data[k]
@@ -1032,13 +1058,19 @@ func update_streaming(now_msec: int = -1) -> void:
 			var k := _key(c.x, c.y)
 			if _pending.has(k):
 				var slot: Dictionary = _pending[k]
-				WorkerThreadPool.wait_for_task_completion(
-					int(slot["task"]))
-				_pending.erase(k)
-				var wdata: RefCounted = slot["data"]
-				if wdata != null:
-					_cache_write(wdata)
-					_assemble_chunk(c.x, c.y, wdata)
+				# Issue #273: bounded — a generation queued
+				# behind a saturated pool (the train-bundle
+				# derivation) must not freeze this thread;
+				# the harvest lands it on a later step.
+				if _wait_task_bounded(int(slot["task"]),
+						TASK_WAIT_BUDGET_MSEC):
+					WorkerThreadPool.wait_for_task_completion(
+						int(slot["task"]))
+					_pending.erase(k)
+					var wdata: RefCounted = slot["data"]
+					if wdata != null:
+						_cache_write(wdata)
+						_assemble_chunk(c.x, c.y, wdata)
 				break
 	# Issue #240: the desired-chunk watchdog pass runs
 	# LAST — after the pipeline, harvest, assembly and

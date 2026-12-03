@@ -2186,6 +2186,10 @@ func _process(delta: float) -> void:
 	# Issue #250: the reveal vista follows the local player
 	# once the reveal completes (a no-op until then).
 	_update_vista_follow()
+	# Issue #273: publish the vista's train dressing when
+	# the async bundle derivation lands (a no-op until
+	# the reveal kicks it).
+	_pump_vista_track()
 	# Issue #257: leaving the home building on foot after
 	# the reveal is a world entry where the player lands.
 	_update_walkoff_entry()
@@ -4133,6 +4137,21 @@ var _vista_streamer: Node3D = null
 ## from then on the vista follows the local player (the
 ## living edge) instead of sitting on the anchor island.
 var _vista_follow := false
+## Issue #273: the vista's train-network dressing is applied
+## asynchronously (the #264 pattern) — the bundle derivation
+## runs on the worker pool and _pump_vista_track publishes
+## the dressing + consist when the record lands.
+var _vista_track_pending := false
+var _vista_track_discovered: Array = []
+var _vista_track_hc := Vector2.ZERO
+var _vista_track_hs := Vector2.ZERO
+## Issue #273 (Jesse's amendment): the vista build window
+## sits behind a loading screen with visible progress (the
+## boot screen's presentation, reveal-scoped). Shown for
+## the ring wait; lifted before the sky swap so the beats
+## after it stay visible and in order.
+var _reveal_loading: CanvasLayer = null
+var _reveal_loading_bar: ProgressBar = null
 ## Issue #257: latched when this peer's walk-off world
 ## entry fires — it fires exactly once per departure.
 var _walkoff_fired := false
@@ -4400,14 +4419,21 @@ func _retire_rts_for_reveal() -> void:
 func _play_reveal() -> void:
 	_retire_rts_for_reveal()
 	announce(REVEAL_TOAST)
+	# Issue #273: the build window runs behind a loading
+	# screen with visible progress (Jesse's amendment);
+	# the toast text headlines it, and it lifts before
+	# the sky swap so the remaining beats play in view.
+	_show_reveal_loading()
 	_build_reveal_vista()
 	_fade_reveal_clutter()
 	var t0 := Time.get_ticks_msec()
 	while not _reveal_ring_ready() \
 			and Time.get_ticks_msec() - t0 < int(REVEAL_RING_BOUND_S * 1000.0):
+		_update_reveal_loading()
 		await get_tree().process_frame
 		if not is_inside_tree():
 			return
+	_hide_reveal_loading()
 	_swap_reveal_sky()
 	var sink := _sink_reveal_walls()
 	if sink != null:
@@ -4459,11 +4485,137 @@ func _build_reveal_vista() -> void:
 		if discovered.is_empty():
 			discovered = TrainNetwork.initial_ring(
 				RevealWorldGen.WORLD_SEED, hc)
-		streamer.call("set_track_network", discovered, hc, hs)
-		_build_vista_consist(streamer, discovered, hc, hs)
+		# Issue #273: the bundle derivation behind
+		# set_track_network is ~16 s of synchronous math
+		# cold (measured) — it must not run inside the
+		# reveal. Kick the #264 async derivation;
+		# _pump_vista_track applies the dressing and the
+		# consist when the record publishes (the
+		# WorldRoot._setup_streamer mirror, async). The
+		# reveal sequence never waits on it: the ring
+		# wait is already bounded, and the streamer
+		# re-dresses built chunks on publication.
+		_vista_track_pending = true
+		_vista_track_discovered = discovered.duplicate()
+		_vista_track_hc = hc
+		_vista_track_hs = hs
+		TrainNetwork.request_bundle(
+			RevealWorldGen.WORLD_SEED, discovered, hc, hs)
 	streamer.call("set_target_position", Vector3(ax, 0.0, az))
 	_vista_streamer = streamer
 	_build_reveal_shaft()
+
+
+## Issue #273: the reveal loading screen (the boot
+## screen's presentation, reveal-scoped): a dim, the
+## toast text as headline, and a progress bar fed by the
+## ring fill and the bundle derivation. One-shot: built
+## at the reveal, freed when the ring wait ends.
+func _show_reveal_loading() -> void:
+	if _reveal_loading != null:
+		return
+	_reveal_loading = CanvasLayer.new()
+	_reveal_loading.name = "RevealLoading"
+	_reveal_loading.layer = 30
+	add_child(_reveal_loading)
+	var dim := ColorRect.new()
+	dim.color = Color(0, 0, 0, 0.85)
+	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_reveal_loading.add_child(dim)
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_reveal_loading.add_child(center)
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 14)
+	center.add_child(vbox)
+	var headline := Label.new()
+	headline.text = REVEAL_TOAST
+	headline.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	headline.add_theme_font_size_override("font_size", 24)
+	vbox.add_child(headline)
+	var status := Label.new()
+	status.text = "Building the world…"
+	status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	status.add_theme_font_size_override("font_size", 16)
+	vbox.add_child(status)
+	_reveal_loading_bar = ProgressBar.new()
+	_reveal_loading_bar.custom_minimum_size = Vector2(420, 22)
+	_reveal_loading_bar.min_value = 0.0
+	_reveal_loading_bar.max_value = 1.0
+	_reveal_loading_bar.value = 0.0
+	_reveal_loading_bar.show_percentage = false
+	vbox.add_child(_reveal_loading_bar)
+
+
+func _update_reveal_loading() -> void:
+	if _reveal_loading_bar != null:
+		_reveal_loading_bar.value = _reveal_loading_fraction()
+
+
+func _hide_reveal_loading() -> void:
+	if _reveal_loading != null:
+		_reveal_loading.queue_free()
+		_reveal_loading = null
+		_reveal_loading_bar = null
+
+
+## Loading progress: the mean of the vista ring's fill
+## fraction and the train-bundle derivation's fraction
+## (1.0 when nothing is pending). Pure reads — the bar
+## never drives the sequence, the bounded ring wait does.
+func _reveal_loading_fraction() -> float:
+	var ring_frac := 1.0
+	if _vista_streamer != null:
+		var acx := int(floor(float(home_anchor.get("anchor_x", 0.0)) \
+			/ RevealWorldGen.CHUNK_SIZE))
+		var acz := int(floor(float(home_anchor.get("anchor_z", 0.0)) \
+			/ RevealWorldGen.CHUNK_SIZE))
+		var r := maxi(1, int(_vista_streamer.get("load_radius")))
+		var need := (2 * r + 1) * (2 * r + 1)
+		var active: Array = _vista_streamer.call("active_chunks")
+		var have := 0
+		for dx in range(-r, r + 1):
+			for dz in range(-r, r + 1):
+				if active.has(Vector2i(acx + dx, acz + dz)):
+					have += 1
+		ring_frac = clampf(float(have) / float(maxi(need, 1)), 0.0, 1.0)
+	var bundle_frac := 1.0
+	if _vista_track_pending:
+		var pr := TrainNetwork.bundle_progress()
+		if int(pr[1]) > 0:
+			bundle_frac = clampf(
+				float(int(pr[0])) / float(int(pr[1])), 0.0, 1.0)
+		else:
+			bundle_frac = 0.0
+	return (ring_frac + bundle_frac) * 0.5
+
+
+## Issue #273: per-frame publish hook for the vista's
+## train dressing (the WorldRoot _process mirror). Reaps
+## the async derivation; when the record for the vista's
+## set is published, hands it to the streamer (which
+## re-dresses any already-built chunks) and sets the
+## visual consist. Until then the vista dresses a
+## trackless world — exactly the world scene's behavior
+## while its derivation runs.
+func _pump_vista_track() -> void:
+	if not _vista_track_pending:
+		return
+	TrainNetwork.pump_bundle()
+	if _vista_streamer == null \
+			or not is_instance_valid(_vista_streamer):
+		return
+	if not TrainNetwork.bundle_ready(
+			RevealWorldGen.WORLD_SEED, _vista_track_discovered,
+			_vista_track_hc, _vista_track_hs):
+		return
+	_vista_track_pending = false
+	_vista_streamer.call("set_track_network",
+		_vista_track_discovered, _vista_track_hc,
+		_vista_track_hs)
+	_build_vista_consist(_vista_streamer,
+		_vista_track_discovered, _vista_track_hc,
+		_vista_track_hs)
 
 
 ## Issue #252: the vista's visual train — the network's
