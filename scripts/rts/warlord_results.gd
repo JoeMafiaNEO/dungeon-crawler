@@ -5,10 +5,25 @@ extends CanvasLayer
 ## Built by the match controller from the host's match_results
 ## payload: per-faction stats table (winner first, then elimination
 ## order) + chronological match timeline. Fit-to-screen by design —
-## no scrolling unless Jesse approves it. Buttons hand teardown to
-## the controller (Return to Lobby / Quit to Menu).
+## no scrolling unless Jesse approves it: when the content (a full
+## 12-faction table + long timeline) exceeds the viewport, the
+## panel scales down uniformly so everything — stats, timeline,
+## and the teardown buttons — stays on screen (issue #269).
+## Buttons hand teardown to the controller (Return to Lobby /
+## Quit to Menu).
 
 var _controller: Node = null
+var _panel: PanelContainer = null
+var _center: CenterContainer = null
+## The uniform scale applied by _fit_to_screen (1.0 = native size).
+var _fit_scale := 1.0
+
+
+func _ready() -> void:
+	# Refit if the window changes size while the results are up.
+	var vp := get_viewport()
+	if vp != null and not vp.size_changed.is_connected(_fit_to_screen):
+		vp.size_changed.connect(_fit_to_screen)
 ## Issue #266 P2: set by the match controller for an editor playtest —
 ## the exit reads "Return to Editor" and the menu button hides (both
 ## controller exits return to the editor in that mode).
@@ -28,6 +43,7 @@ func setup(payload: Dictionary, controller: Node) -> void:
 	# staying centred. The container centres the finished panel.
 	var center := CenterContainer.new()
 	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_center = center
 	add_child(center)
 	var panel := PanelContainer.new()
 	var style := StyleBoxFlat.new()
@@ -40,6 +56,7 @@ func setup(payload: Dictionary, controller: Node) -> void:
 	style.content_margin_top = 12
 	style.content_margin_bottom = 12
 	panel.add_theme_stylebox_override("panel", style)
+	_panel = panel
 	center.add_child(panel)
 	var vbox := VBoxContainer.new()
 	vbox.add_theme_constant_override("separation", 8)
@@ -81,6 +98,46 @@ func setup(payload: Dictionary, controller: Node) -> void:
 	to_menu.pressed.connect(_on_quit_to_menu)
 	to_menu.visible = not playtest_mode
 	buttons.add_child(to_menu)
+	# Fit after the first layout pass (the panel's real size is only
+	# known once the container has run); the suite calls
+	# _fit_to_screen directly for a synchronous measurement.
+	call_deferred("_fit_to_screen")
+
+
+## Issue #269: scale the panel down uniformly when its content
+## exceeds the viewport, so a full 12-faction table + long timeline
+## (and the buttons under them) stays on screen. No scrolling —
+## the results screen is not an approved scroll surface.
+## target_size ZERO (the default) fits the live viewport; the
+## suite passes the project's 1280x720 explicitly (the headless
+## viewport is not 1280x720).
+func _fit_to_screen(target_size: Vector2 = Vector2.ZERO) -> void:
+	if _panel == null or not is_inside_tree():
+		return
+	var vp := target_size
+	if vp == Vector2.ZERO:
+		vp = get_viewport().get_visible_rect().size
+	var need := _panel.get_combined_minimum_size()
+	if need.x <= 0.0 or need.y <= 0.0:
+		return
+	var margin := 16.0
+	var s := minf(1.0, minf((vp.x - margin) / need.x,
+		(vp.y - margin) / need.y))
+	s = maxf(s, 0.2)
+	_fit_scale = s
+	# Scale the CenterContainer, NOT the panel: a Container resets
+	# its children's scale on layout, so a scaled panel snaps back
+	# to native size (measured). The CenterContainer is a direct
+	# child of this CanvasLayer — nothing manages its transform.
+	# Pivot on the panel's own centre and shift the container so
+	# that centre lands mid-screen: the container's size is clamped
+	# to its content (1242 tall for a 12-faction screen), so the
+	# panel top-aligns rather than centring when it overflows.
+	if _center != null:
+		var panel_center := _panel.position + need / 2.0
+		_center.pivot_offset = panel_center
+		_center.scale = Vector2(s, s)
+		_center.position = vp / 2.0 - panel_center
 
 
 func _build_stats_table(payload: Dictionary) -> GridContainer:

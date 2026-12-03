@@ -129,6 +129,7 @@ func _run() -> void:
 	_test_warlord_editor_266p2()
 	_test_editor_perf_267()
 	_test_splash_268()
+	_test_results_fit_269()
 	_test_reveal_rts_retire_230()
 	_test_world_204()
 	_test_scatter_207()
@@ -10539,6 +10540,98 @@ func _test_splash_268() -> void:
 		_assert(absf(sz.x / sz.y - 1280.0 / 720.0) < 0.02,
 			"268: the splash image matches the viewport aspect (no cover-crop)")
 	print("[Playtest] Splash logo fits on screen (issue #268) done.")
+
+
+## Issue #269: the results (stat) screen overflowed at 12 factions
+## with a long timeline — fixed font sizes centered at minimum
+## size, so the panel ran off the bottom of 1280x720 and the
+## teardown buttons were unreachable. The panel now scales down
+## uniformly to fit (no scrolling — not an approved surface).
+func _test_results_fit_269() -> void:
+	print("[Playtest] Results screen fits on screen (issue #269)...")
+	var src := FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_results.gd")
+	_assert(src.contains("_fit_to_screen"),
+		"269: the results screen fits itself to the viewport")
+	var ResScript = load("res://scripts/rts/warlord_results.gd")
+	# The project's viewport is 1280x720; the headless suite window
+	# is not, so the fit is driven against the explicit target.
+	var vp := Vector2(1280, 720)
+	# A full 12-faction payload with a long timeline (Jesse's
+	# 33-minute match shape).
+	var placements: Array = []
+	var stats: Dictionary = {}
+	for i in 12:
+		placements.append({"faction": i, "placement": i + 1})
+		stats[i] = {
+			"units_trained": {"villager": 13, "archer": 40, "spearman": 30},
+			"units_killed": 50, "units_lost": 80,
+			"buildings_built": 3, "buildings_destroyed": 4,
+			"buildings_lost": 3,
+			"resources_gathered": {"wood": 20000, "food": 15000,
+				"gold": 10000, "stone": 8000},
+			"ages": [{"age": 1, "t": 100.0}, {"age": 2, "t": 200.0}],
+			"peak_population": 45, "peak_military": 30,
+		}
+	var timeline: Array = [{"t": 0.0, "event": "match_start",
+		"factions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]}]
+	for i in 28:
+		timeline.append({"t": 60.0 + i * 30.0,
+			"event": "town_hall_destroyed", "faction": i % 12,
+			"by": (i + 1) % 12})
+	timeline.append({"t": 1996.0, "event": "match_end", "winner": 2})
+	var payload := {"winner": 2, "duration_sec": 1996.0,
+		"placements": placements, "stats": stats, "timeline": timeline}
+	var res: Node = ResScript.new()
+	res.call("setup", payload, null)
+	root.add_child(res)
+	if res.has_method("_fit_to_screen"):
+		res.call("_fit_to_screen", vp)
+	var panels: Array = res.find_children("*", "PanelContainer", true, false)
+	_assert(panels.size() == 1, "269: the results screen builds one panel")
+	var need := Vector2.ZERO
+	if panels.size() == 1:
+		need = (panels[0] as PanelContainer).get_combined_minimum_size()
+	var fs = res.get("_fit_scale")
+	var scale: float = 1.0
+	if fs != null:
+		scale = float(fs)
+	_assert(need.y > vp.y,
+		"269: the 12-faction content is taller than the viewport (the defect)")
+	_assert(scale < 1.0,
+		"269: the oversized panel scales down")
+	_assert(need.y * scale <= vp.y and need.x * scale <= vp.x,
+		"269: the fitted panel fits the viewport (buttons reachable)")
+	var centers: Array = res.find_children("*", "CenterContainer", true, false)
+	var center_scale := 1.0
+	if centers.size() == 1:
+		center_scale = (centers[0] as CenterContainer).scale.x
+	# Tolerance: Vector2 stores float32, _fit_scale is a double —
+	# exact equality can never hold for a non-round scale.
+	_assert(absf(center_scale - scale) < 0.001,
+		"269: the fit scale rides the CenterContainer (a container resets child scale)")
+	res.free()
+	# A small match fits natively — no scaling.
+	var small := {"winner": 0, "duration_sec": 300.0,
+		"placements": [{"faction": 0, "placement": 1},
+			{"faction": 1, "placement": 2}],
+		"stats": {0: stats[0], 1: stats[1]},
+		"timeline": [{"t": 0.0, "event": "match_start",
+			"factions": [0, 1]},
+			{"t": 300.0, "event": "match_end", "winner": 0}]}
+	var res2: Node = ResScript.new()
+	res2.call("setup", small, null)
+	root.add_child(res2)
+	if res2.has_method("_fit_to_screen"):
+		res2.call("_fit_to_screen", vp)
+	var fs2 = res2.get("_fit_scale")
+	var scale2: float = 1.0
+	if fs2 != null:
+		scale2 = float(fs2)
+	_assert(scale2 == 1.0,
+		"269: a small match renders at native size")
+	res2.free()
+	print("[Playtest] Results screen fits on screen (issue #269) done.")
 
 
 func _test_scatter_207() -> void:
