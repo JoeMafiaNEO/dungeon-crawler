@@ -3,6 +3,9 @@ extends Control
 
 var _lobbies: Array = []
 var _in_lobby := false
+## Issue #270: the Ready button's attention pulse (runs while the
+## local player is un-readied; settled solid once readied).
+var _ready_pulse: Tween = null
 var _phases: Array = []
 ## Issue #4 Phase 5: which MP slot a fresh host targets (set by the slot
 ## cards / Host Game button before HostPhase is shown).
@@ -650,9 +653,35 @@ func _build_lobby_ready_button() -> void:
 	b.text = "Ready"
 	b.toggle_mode = true
 	b.custom_minimum_size = Vector2(160, 48)
+	# Issue #270: match Start/Leave — without SHRINK_CENTER the
+	# full-screen VBox stretches this button into a giant bar.
+	b.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	b.toggled.connect(_on_lobby_ready_toggled)
 	_style_one_button(b)
 	%LobbyPanel.add_child(b)
+	# Starts un-readied: pulse for attention (issue #270).
+	_set_ready_pulse(true)
+
+
+## Issue #270: pulse the Ready button's tint while the local
+## player is un-readied; settled solid once readied. Cheap: one
+## bound Tween loop, no per-frame work.
+func _set_ready_pulse(active: bool) -> void:
+	if _ready_pulse != null and _ready_pulse.is_valid():
+		_ready_pulse.kill()
+	_ready_pulse = null
+	var b := %LobbyPanel.get_node_or_null("ReadyButton") as Button
+	if b == null:
+		return
+	b.modulate = Color.WHITE
+	if not active:
+		return
+	_ready_pulse = create_tween().bind_node(b)
+	_ready_pulse.set_loops()
+	_ready_pulse.tween_property(b, "modulate",
+		Color(0.72, 0.62, 0.38), 0.7).set_trans(Tween.TRANS_SINE)
+	_ready_pulse.tween_property(b, "modulate",
+		Color.WHITE, 0.7).set_trans(Tween.TRANS_SINE)
 
 
 func _on_lobby_ready_toggled(pressed: bool) -> void:
@@ -666,6 +695,8 @@ func _on_lobby_ready_toggled(pressed: bool) -> void:
 		# Sync to host via RPC (host relays to everyone).
 		NetworkManager.rpc_id(NetworkManager.server_peer_id, "sync_ready_state", my_id, pressed)
 	_refresh_lobby_start()
+	# Issue #270: readied reads solid; un-readied pulses.
+	_set_ready_pulse(not pressed)
 
 
 ## The local player's ID as it appears in NetworkManager.lobby_members:

@@ -130,6 +130,7 @@ func _run() -> void:
 	_test_editor_perf_267()
 	_test_splash_268()
 	_test_results_fit_269()
+	_test_ready_button_270()
 	_test_reveal_rts_retire_230()
 	_test_world_204()
 	_test_scatter_207()
@@ -10632,6 +10633,42 @@ func _test_results_fit_269() -> void:
 		"269: a small match renders at native size")
 	res2.free()
 	print("[Playtest] Results screen fits on screen (issue #269) done.")
+
+
+## Issue #270: the lobby Ready button stretched into a giant bar
+## (code-built without size_flags_horizontal) — now SHRINK_CENTER
+## like Start/Leave, and pulses while un-readied.
+func _test_ready_button_270() -> void:
+	print("[Playtest] Lobby Ready button size + pulse (issue #270)...")
+	var msrc := FileAccess.get_file_as_string(
+		"res://scripts/ui/main_menu.gd")
+	_assert(_bughunt_body(msrc, "_build_lobby_ready_button").contains(
+			"SIZE_SHRINK_CENTER"),
+		"270: the Ready button shrinks to centre like Start/Leave")
+	_assert(_bughunt_body(msrc, "_on_lobby_ready_toggled").contains(
+			"_set_ready_pulse"),
+		"270: toggling Ready settles/starts the pulse")
+	var mm = load("res://scenes/ui/main_menu.tscn").instantiate()
+	root.add_child(mm)
+	mm.call("_build_lobby_ready_button")
+	var panel = mm.get_node("%LobbyPanel")
+	var b = panel.get_node_or_null("ReadyButton") if panel != null else null
+	_assert(b != null, "270: the Ready button builds")
+	if b != null:
+		_assert(int((b as Control).size_flags_horizontal)
+				== Control.SIZE_SHRINK_CENTER,
+			"270: the Ready button is SHRINK_CENTER (button-sized, not a bar)")
+		var pulse = mm.get("_ready_pulse")
+		_assert(pulse != null and (pulse as Tween).is_valid(),
+			"270: the pulse runs while un-readied")
+		if mm.has_method("_set_ready_pulse"):
+			mm.call("_set_ready_pulse", false)
+		_assert(mm.get("_ready_pulse") == null,
+			"270: readied settles the pulse")
+		_assert((b as Control).modulate == Color.WHITE,
+			"270: settled reads solid (modulate reset)")
+	mm.free()
+	print("[Playtest] Lobby Ready button size + pulse (issue #270) done.")
 
 
 func _test_scatter_207() -> void:
