@@ -1298,6 +1298,11 @@ static func request_bundle(seed: int, discovered: Array,
 	_async_task = WorkerThreadPool.add_task(
 		Callable(d, "work"), false,
 		"train network derivation")
+	# Issue #274: name the heavy derivation phase in the
+	# breadcrumb log (a crash mid-derivation leaves this
+	# as its last line).
+	CrashLog.breadcrumb("bundle derivation kicked",
+		"sig=%s" % _async_sig.substr(0, 8))
 
 
 ## Reap and publish a finished derivation (main thread
@@ -1332,6 +1337,8 @@ static func pump_bundle() -> void:
 		if _bundle_cache.size() >= BUNDLE_KEEP:
 			_bundle_cache.clear()
 		_bundle_cache[_async_sig] = bundle
+		CrashLog.breadcrumb("bundle published",
+			"sig=%s" % _async_sig.substr(0, 8))
 		# Seed the graph memo for the published set.
 		if _graph_cache.size() >= BUNDLE_KEEP:
 			_graph_cache.clear()

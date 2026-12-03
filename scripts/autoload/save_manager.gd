@@ -1056,6 +1056,9 @@ func save_run(run: Dictionary, mode: String, slot: int, keep_saved_at := false) 
 	var path := _slot_path(mode, slot)
 	if path == "":
 		return false
+	# Issue #274: a crash mid-write names the save here.
+	CrashLog.breadcrumb("save write",
+		"mode=%s slot=%d" % [mode, slot])
 	var runs_base := _test_runs_dir if _test_runs_dir != "" else RUNS_DIR
 	DirAccess.make_dir_recursive_absolute(runs_base)
 	# Issue #243 (design §2): the slot's current on-disk save_seq is

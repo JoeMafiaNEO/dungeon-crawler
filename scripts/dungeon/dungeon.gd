@@ -1316,6 +1316,10 @@ var _continued_pull_tries := 0
 
 func _ready() -> void:
 	add_to_group("dungeon")
+	# Issue #274: level-enter breadcrumb (crash-catch log).
+	CrashLog.breadcrumb("level enter",
+		"theme=%s level=%d" % [next_theme_id,
+			next_level_number])
 	# Issue #140: capture this session's roster before anyone can register.
 	if multiplayer.is_server():
 		_session_roster = capture_session_roster(NetworkManager.continued_session_roster, continued_roster)
@@ -2395,6 +2399,9 @@ func _warlord_assign_late_joiners() -> void:
 
 func _setup_warlord() -> void:
 	print("[Warlord] Setting up RTS mode...")
+	# Issue #274: the playtester crash logs all end at
+	# this phase — bracket it in the breadcrumb log.
+	CrashLog.begin_op("warlord setup")
 	_rts_manager = RTSManager.new()
 	_rts_manager.name = "RTSManager"
 	# Issue #266: the RTS stack resolves its host through match_host —
@@ -2540,6 +2547,7 @@ func _setup_warlord() -> void:
 	add_child(_season_manager)
 	_season_manager.setup(_rts_manager, self)
 	_season_manager.start()
+	CrashLog.end_op("warlord setup")
 
 
 ## Client-side RTS bootstrap: create local manager, camera, and HUD.
@@ -4417,6 +4425,7 @@ func _retire_rts_for_reveal() -> void:
 
 
 func _play_reveal() -> void:
+	CrashLog.begin_op("reveal")
 	_retire_rts_for_reveal()
 	announce(REVEAL_TOAST)
 	# Issue #273: the build window runs behind a loading
@@ -4442,6 +4451,7 @@ func _play_reveal() -> void:
 			return
 	_create_rooftop_door()
 	_begin_vista_follow()
+	CrashLog.end_op("reveal")
 
 
 ## The vista: the world streamer rooted so the anchor lands on
@@ -4501,6 +4511,7 @@ func _build_reveal_vista() -> void:
 		_vista_track_hs = hs
 		TrainNetwork.request_bundle(
 			RevealWorldGen.WORLD_SEED, discovered, hc, hs)
+		CrashLog.breadcrumb("vista derivation kicked")
 	streamer.call("set_target_position", Vector3(ax, 0.0, az))
 	_vista_streamer = streamer
 	_build_reveal_shaft()
@@ -4616,6 +4627,7 @@ func _pump_vista_track() -> void:
 	_build_vista_consist(_vista_streamer,
 		_vista_track_discovered, _vista_track_hc,
 		_vista_track_hs)
+	CrashLog.breadcrumb("vista dressed")
 
 
 ## Issue #252: the vista's visual train — the network's
@@ -4986,6 +4998,7 @@ func _adopt_baked_arena() -> bool:
 
 
 func _build_arena_from_layout() -> void:
+	CrashLog.begin_op("level build")
 	for holder_name in ["Players", "Mobs", "Pickups", "Projectiles", "RTS"]:
 		var holder := Node3D.new()
 		holder.name = holder_name
@@ -5034,6 +5047,7 @@ func _build_arena_from_layout() -> void:
 	if spawn_in_annex:
 		spawn_in_annex = false
 		spawn_points = _annex_spawn_spots()
+	CrashLog.end_op("level build")
 
 
 ## Station annex content (issue #2 Phase 2): the station lives inside the

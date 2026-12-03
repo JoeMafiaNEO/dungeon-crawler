@@ -275,6 +275,7 @@ boot_splash/image="res://assets/sprites/ui/logo_splash.png"
 
 [autoload]
 
+CrashLog="*res://scripts/autoload/crash_log.gd"
 SteamManager="*res://scripts/autoload/steam_manager.gd"
 NetworkManager="*res://scripts/autoload/network_manager.gd"
 ItemDB="*res://scripts/autoload/item_db.gd"

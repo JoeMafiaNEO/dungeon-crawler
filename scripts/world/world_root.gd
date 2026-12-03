@@ -330,6 +330,7 @@ func _begin() -> void:
 	if _started:
 		return
 	_started = true
+	CrashLog.begin_op("world entry")
 	_gate_deadline = Time.get_ticks_msec() / 1000.0 + GATE_BOUND_S
 	if Dungeon.world_time <= 0.0:
 		Dungeon.world_time = WorldClock.ENTRY_TIME
@@ -1067,6 +1068,7 @@ func _process(delta: float) -> void:
 		if _entry_ring_ready() or Time.get_ticks_msec() \
 				/ 1000.0 >= _gate_deadline:
 			_gate_open = true
+			CrashLog.end_op("world entry")
 			var tw := create_tween()
 			tw.tween_property(_fade, "color",
 				Color(0, 0, 0, 0), 0.8)

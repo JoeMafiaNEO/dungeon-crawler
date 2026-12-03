@@ -113,6 +113,7 @@ func _run() -> void:
 	_test_vista_follow_250()
 	_test_vista_rail_252()
 	_test_reveal_async_273()
+	_test_crash_log_274()
 	_test_cache_warmer_253()
 	_test_gps_chart_fixes_254()
 	_test_door_panels_260()
@@ -10821,6 +10822,121 @@ func _test_ready_button_270() -> void:
 			"270: settled reads solid (modulate reset)")
 	mm.free()
 	print("[Playtest] Lobby Ready button size + pulse (issue #270) done.")
+
+
+## Issue #274: crash-catch logging — a flushed breadcrumb
+## file + memory telemetry, so a native crash names the
+## phase that died; clean exits are marked.
+func _test_crash_log_274() -> void:
+	print("[Playtest] Crash-catch logging (issue #274)...")
+	# Source pins: the telemetry surface + the flush
+	# discipline + the clean-exit marker.
+	var csrc: String = FileAccess.get_file_as_string(
+		"res://scripts/autoload/crash_log.gd")
+	_assert(csrc.contains("get_static_memory_usage") \
+			and csrc.contains("get_static_memory_peak_usage"),
+		"274: static + peak memory are read")
+	_assert(csrc.contains("RENDER_VIDEO_MEM_USED"),
+		"274: video memory is read")
+	_assert(csrc.contains(".flush()"),
+		"274: every breadcrumb flushes immediately")
+	_assert(csrc.contains("=== clean exit ==="),
+		"274: clean exits are marked")
+	_assert(csrc.contains("PERIODIC_SEC"),
+		"274: a periodic memory line exists")
+	var psrc: String = FileAccess.get_file_as_string(
+		"res://project.godot")
+	_assert(psrc.contains(
+		"CrashLog=\"*res://scripts/autoload/crash_log.gd\""),
+		"274: CrashLog is a registered autoload")
+	# Transition instrumentation.
+	var dsrc: String = FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(_bughunt_body(dsrc, "_setup_warlord") \
+			.contains("begin_op(\"warlord setup\")"),
+		"274: warlord setup is bracketed")
+	_assert(_bughunt_body(dsrc, "_play_reveal") \
+			.contains("begin_op(\"reveal\")"),
+		"274: the reveal is bracketed")
+	_assert(_bughunt_body(dsrc, "_build_arena_from_layout") \
+			.contains("begin_op(\"level build\")"),
+		"274: the level build is bracketed")
+	var ssrc: String = FileAccess.get_file_as_string(
+		"res://scripts/autoload/save_manager.gd")
+	_assert(_bughunt_body(ssrc, "save_run") \
+			.contains("breadcrumb(\"save write\""),
+		"274: save writes leave a breadcrumb")
+	var wsrc: String = FileAccess.get_file_as_string(
+		"res://scripts/world/world_root.gd")
+	_assert(_bughunt_body(wsrc, "_begin") \
+			.contains("begin_op(\"world entry\")"),
+		"274: world entry is bracketed")
+	var tsrc: String = FileAccess.get_file_as_string(
+		"res://scripts/world/train_network.gd")
+	_assert(tsrc.contains("bundle derivation kicked") \
+			and tsrc.contains("bundle published"),
+		"274: the derivation kick/publish are breadcrumbed")
+	# Behavioral: a standalone instance on a scratch file.
+	var cscript = load("res://scripts/autoload/crash_log.gd")
+	_assert(cscript != null, "274: the CrashLog script loads")
+	if cscript != null:
+		var scratch := "user://crash_log_274_test.log"
+		if FileAccess.file_exists(scratch):
+			DirAccess.remove_absolute(scratch)
+		var cl = cscript.new()
+		cl.set("_test_path", scratch)
+		root.add_child(cl)
+		var body1: String = FileAccess.get_file_as_string(
+			scratch)
+		_assert(body1.contains("session start"),
+			"274: session start is the first line")
+		_assert(body1.contains("static=") \
+				and body1.contains("peak="),
+			"274: the memory reading rides the line")
+		cl.call("breadcrumb", "test event", "detail=x")
+		# Flush proof: readable through a second handle
+		# while the writer still holds the file open.
+		var body2: String = FileAccess.get_file_as_string(
+			scratch)
+		_assert(body2.contains("test event detail=x"),
+			"274: breadcrumbs flush immediately")
+		cl.call("begin_op", "test op")
+		cl.call("end_op", "test op")
+		var body3: String = FileAccess.get_file_as_string(
+			scratch)
+		_assert(body3.contains("BEGIN test op") \
+				and body3.contains("END test op") \
+				and body3.contains("elapsed="),
+			"274: begin/end pairs carry elapsed time")
+		var mem := str(cl.call("memory_line"))
+		_assert(mem.contains("static=") \
+				and mem.contains("peak=") \
+				and mem.contains("video="),
+			"274: memory_line reports static/peak/video")
+		cl.call("_write_clean_exit")
+		var body4: String = FileAccess.get_file_as_string(
+			scratch)
+		_assert(body4.contains("=== clean exit ==="),
+			"274: the clean-exit marker writes")
+		cl.free()
+		# Rotation: an oversized log rolls to .old on open.
+		var big := FileAccess.open(scratch, FileAccess.WRITE)
+		if big != null:
+			var chunk := ""
+			for i in 600:
+				chunk += "x".repeat(1024) + "\n"
+			big.store_string(chunk)
+			big.close()
+		var cl2 = cscript.new()
+		cl2.set("_test_path", scratch)
+		root.add_child(cl2)
+		_assert(FileAccess.file_exists(scratch + ".old"),
+			"274: an oversized log rotates on open")
+		cl2.free()
+		DirAccess.remove_absolute(scratch)
+		if FileAccess.file_exists(scratch + ".old"):
+			DirAccess.remove_absolute(scratch + ".old")
+	print("[Playtest] Crash-catch logging (issue #274) done.")
 
 
 ## Issue #271: standalone Warlord pause menu — "Take a Break"
