@@ -117,6 +117,7 @@ func _run() -> void:
 	_test_crash_report_275()
 	_test_age_up_timeline_276()
 	_test_break_guard_277()
+	_test_hygiene_278()
 	_test_cache_warmer_253()
 	_test_gps_chart_fixes_254()
 	_test_door_panels_260()
@@ -6960,6 +6961,77 @@ func _test_reveal_ring_203() -> void:
 # fixture builds the vista directly and drives the completion
 # hook — the same shape the 203 section uses. Statics the
 # section mutates are snapshot/restored.
+## Issue #278 FLAG B: abort-safe sidecar for #250's world-
+## cache snapshot. A mid-section abort (runtime error)
+## skips the cleanup restore and leaves the vista's
+## suppressed payloads in the shared cache; the sidecar
+## copy survives on disk and the next run heals from it
+## before snapshotting. The sidecar is deleted only
+## after a successful restore; the original cache is
+## never remove_absolute'd.
+func _wc_bak_250() -> String:
+	return "user://world_cache_bak_250"
+
+
+func _wc_drop_bak_250() -> void:
+	var bak := _wc_bak_250()
+	var bda := DirAccess.open(bak)
+	if bda == null:
+		return
+	for fn in bda.get_files():
+		bda.remove(fn)
+	DirAccess.remove_absolute(
+		ProjectSettings.globalize_path(bak))
+
+
+func _wc_heal_250() -> void:
+	var bak := _wc_bak_250()
+	var bda := DirAccess.open(bak)
+	if bda == null:
+		return
+	# A previous run aborted mid-section: restore the
+	# sidecar bytes over whatever it left behind.
+	if DirAccess.open("user://world_cache") == null:
+		DirAccess.make_dir_recursive_absolute(
+			ProjectSettings.globalize_path("user://world_cache"))
+	var keep := {}
+	for fn in bda.get_files():
+		keep[fn] = true
+		var rf := FileAccess.open(bak + "/" + fn,
+			FileAccess.READ)
+		var bytes := rf.get_buffer(rf.get_length())
+		rf.close()
+		var wf := FileAccess.open("user://world_cache/" + fn,
+			FileAccess.WRITE)
+		wf.store_buffer(bytes)
+		wf.close()
+	var cda := DirAccess.open("user://world_cache")
+	if cda != null:
+		for fn in cda.get_files():
+			if not keep.has(fn):
+				cda.remove(fn)
+	_wc_drop_bak_250()
+
+
+func _wc_snapshot_bak_250() -> void:
+	var bak := _wc_bak_250()
+	_wc_drop_bak_250()
+	DirAccess.make_dir_recursive_absolute(
+		ProjectSettings.globalize_path(bak))
+	var cda := DirAccess.open("user://world_cache")
+	if cda == null:
+		return
+	for fn in cda.get_files():
+		var rf := FileAccess.open("user://world_cache/" + fn,
+			FileAccess.READ)
+		var bytes := rf.get_buffer(rf.get_length())
+		rf.close()
+		var wf := FileAccess.open(bak + "/" + fn,
+			FileAccess.WRITE)
+		wf.store_buffer(bytes)
+		wf.close()
+
+
 func _test_vista_follow_250() -> void:
 	print("[Playtest] Vista living edge (issue #250)...")
 	var DungeonScript := load("res://scripts/dungeon/dungeon.gd")
@@ -6979,6 +7051,10 @@ func _test_vista_follow_250() -> void:
 	# cached, a later section reading the same chunks (204's
 	# assembled-scatter compare, on the town chunks) would adopt
 	# the suppressed scatter and fail. Restored at cleanup.
+	# Issue #278 FLAG B: heal from a previous abort's
+	# sidecar first, then take the durable sidecar copy
+	# alongside the in-memory snapshot.
+	_wc_heal_250()
 	var cache_dir := "user://world_cache"
 	var cache_snap := {}
 	var cda := DirAccess.open(cache_dir)
@@ -6988,6 +7064,7 @@ func _test_vista_follow_250() -> void:
 			var rf := FileAccess.open(rp, FileAccess.READ)
 			cache_snap[fn] = rf.get_buffer(rf.get_length())
 			rf.close()
+	_wc_snapshot_bak_250()
 	# The real anchor (non-zero — the offset pin needs it).
 	var a1: Dictionary = DungeonScript.compute_home_anchor(96.0)
 	DungeonScript.set("home_anchor", a1)
@@ -7101,6 +7178,8 @@ func _test_vista_follow_250() -> void:
 				FileAccess.WRITE)
 			wf.store_buffer(cache_snap[fn])
 			wf.close()
+	# Restore succeeded: the sidecar has served its purpose.
+	_wc_drop_bak_250()
 	DungeonScript.set("home_anchor", saved_anchor)
 	DungeonScript.set("revealed", saved_revealed)
 	DungeonScript.set("buildings_cleared", saved_cleared)
@@ -11131,6 +11210,71 @@ func _test_age_up_timeline_276() -> void:
 	print("[Playtest] age_up timeline events (issue #276) done.")
 
 
+## Issue #278: test hygiene. FLAG A: #204's fence leg was
+## vacuous (fences need density >= 0.45; both fixtures had
+## 0) — the section now scans for a fence-bearing chunk
+## and asserts the count. FLAG B: #250's world-cache
+## snapshot now has an abort-safe sidecar with self-heal.
+func _test_hygiene_278() -> void:
+	print("[Playtest] Test hygiene (issue #278)...")
+	var src: String = FileAccess.get_file_as_string(
+		"res://tests/playtest.gd")
+	var s204 := _bughunt_body(src, "_test_world_204")
+	_assert(s204.contains("fence fixture")
+			and s204.contains("fence_n > 0"),
+		"278A: the fence fixture scan + non-zero assert exist")
+	var s250 := _bughunt_body(src, "_test_vista_follow_250")
+	var heal_i := s250.find("_wc_heal_250()")
+	var snap_i := s250.find("cache_snap[fn] =")
+	var drop_i := s250.rfind("_wc_drop_bak_250()")
+	var rest_i := s250.find("wf.store_buffer(cache_snap[fn])")
+	_assert(heal_i >= 0 and snap_i >= 0 and heal_i < snap_i,
+		"278B: the heal runs before the snapshot")
+	_assert(rest_i >= 0 and drop_i > rest_i,
+		"278B: the sidecar drops only after the restore")
+	# Behavioral heal legs on the real cache dir.
+	if not has_method("_wc_snapshot_bak_250"):
+		_assert(false, "278B: sidecar helpers exist")
+		print("[Playtest] Test hygiene (issue #278) done.")
+		return
+	var probe := "user://world_cache/hygiene278_probe.bin"
+	var extra := "user://world_cache/hygiene278_extra.bin"
+	if DirAccess.open("user://world_cache") == null:
+		DirAccess.make_dir_recursive_absolute(
+			ProjectSettings.globalize_path("user://world_cache"))
+	var wf := FileAccess.open(probe, FileAccess.WRITE)
+	wf.store_buffer(PackedByteArray([1, 2, 3, 4]))
+	wf.close()
+	call("_wc_snapshot_bak_250")
+	# Simulate the abort: polluted cache, sidecar left behind.
+	wf = FileAccess.open(probe, FileAccess.WRITE)
+	wf.store_buffer(PackedByteArray([9, 9, 9]))
+	wf.close()
+	wf = FileAccess.open(extra, FileAccess.WRITE)
+	wf.store_buffer(PackedByteArray([7]))
+	wf.close()
+	call("_wc_heal_250")
+	var rf := FileAccess.open(probe, FileAccess.READ)
+	var back := rf.get_buffer(rf.get_length())
+	rf.close()
+	_assert(back == PackedByteArray([1, 2, 3, 4]),
+		"278B: the heal restores the snapshot bytes")
+	_assert(not FileAccess.file_exists(extra),
+		"278B: the heal drops files the aborted run created")
+	_assert(DirAccess.open("user://world_cache_bak_250") == null,
+		"278B: the sidecar is gone after the heal")
+	# Heal with no sidecar is a no-op.
+	call("_wc_heal_250")
+	rf = FileAccess.open(probe, FileAccess.READ)
+	back = rf.get_buffer(rf.get_length())
+	rf.close()
+	_assert(back == PackedByteArray([1, 2, 3, 4]),
+		"278B: a sidecar-less heal leaves the cache alone")
+	DirAccess.remove_absolute(
+		ProjectSettings.globalize_path(probe))
+	print("[Playtest] Test hygiene (issue #278) done.")
+
+
 ## Issue #277: client_set_break must reject client-
 ## originated direct calls (any peer could freeze/unfreeze
 ## around the vote) while keeping the legitimate legs:
@@ -11774,8 +11918,43 @@ func _test_world_204() -> void:
 	# 6. Scatter legality on both fixtures: lot classes,
 	# building footprints, grove-only mushrooms, slope limits,
 	# and the type-by-place rule (N1/N2/N3/N5 as data).
+	# Issue #278 FLAG A: fences need density >= 0.45
+	# (settlement edge) and occurred 0x in both fixtures
+	# above, so the fence leg was vacuous. Add a fence
+	# fixture: a fixed scan outward from the town chunk
+	# for the first chunk whose scatter actually carries
+	# fences, with an explicit non-zero assert so the leg
+	# can never silently go vacuous again.
+	var fence_fx := Vector2i(2147483647, 0)
+	var fence_data: RefCounted = null
+	var fence_n := 0
+	# Deterministic order: rings around the town chunk,
+	# then the #263 literal chunks (proven fence-bearing).
+	var fence_cands: Array = []
+	for rad in range(0, 3):
+		for dcx in range(-rad, rad + 1):
+			for dcz in range(-rad, rad + 1):
+				if maxi(absi(dcx), absi(dcz)) == rad:
+					fence_cands.append(
+						Vector2i(tcx + dcx, tcz + dcz))
+	fence_cands.append(Vector2i(1, 19))
+	fence_cands.append(Vector2i(2, -9))
+	for cand in fence_cands:
+		var fd: RefCounted = WorldGenRes.generate_chunk(
+			cand.x, cand.y, seed)
+		var fsc: Dictionary = ScatterRes.scatter_for_chunk(
+			seed, cand.x, cand.y, fd)
+		var fn := int((fsc["fence"] as Array).size())
+		if fn > 0:
+			fence_fx = cand
+			fence_data = fd
+			fence_n = fn
+			break
+	_assert(fence_fx.x != 2147483647 and fence_n > 0,
+		"204: fence fixture chunk found with fences present (n=%d)" % fence_n)
 	var scmap: Dictionary = ScatterRes.get_script_constant_map()
-	for fx in [[wild.x, wild.y, wild_data], [tcx, tcz, town_data]]:
+	for fx in [[wild.x, wild.y, wild_data], [tcx, tcz, town_data],
+			[fence_fx.x, fence_fx.y, fence_data]]:
 		var fcx: int = fx[0]
 		var fcz: int = fx[1]
 		var fdata: RefCounted = fx[2]
