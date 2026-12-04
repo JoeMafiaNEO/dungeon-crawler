@@ -736,6 +736,15 @@ func rpc_end_break() -> void:
 
 @rpc("any_peer", "call_local")
 func client_set_break(active: bool, caller: int) -> void:
+	# Issue #277: server-originated or a legitimate local
+	# call only (sender 0 = direct call / call_local
+	# self-execution; server_peer_id = the server's
+	# broadcast or late-join sync). A client invoking this
+	# directly must not freeze/unfreeze the match around
+	# the Take a Break vote.
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != NetworkManager.server_peer_id:
+		return
 	_break_active = active
 	_break_caller = caller if active else 0
 	get_tree().paused = active

@@ -116,6 +116,7 @@ func _run() -> void:
 	_test_crash_log_274()
 	_test_crash_report_275()
 	_test_age_up_timeline_276()
+	_test_break_guard_277()
 	_test_cache_warmer_253()
 	_test_gps_chart_fixes_254()
 	_test_door_panels_260()
@@ -11128,6 +11129,59 @@ func _test_age_up_timeline_276() -> void:
 	results.free()
 	mgr.free()
 	print("[Playtest] age_up timeline events (issue #276) done.")
+
+
+## Issue #277: client_set_break must reject client-
+## originated direct calls (any peer could freeze/unfreeze
+## around the vote) while keeping the legitimate legs:
+## SP direct calls (sender 0), the server's own call_local
+## execution (sender 0), and server broadcasts (sender
+## server_peer_id). The remote legs are proven by the
+## two-peer probe; here: the guard's shape + the local legs.
+func _test_break_guard_277() -> void:
+	print("[Playtest] client_set_break sender guard (issue #277)...")
+	var msrc: String = FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_match.gd")
+	var body := _bughunt_body(msrc, "client_set_break")
+	_assert(body.contains("get_remote_sender_id") \
+			and body.contains("server_peer_id"),
+		"277: client_set_break checks the sender")
+	_assert(body.find("get_remote_sender_id") >= 0 \
+			and body.find("get_remote_sender_id") \
+				< body.find("_break_active ="),
+		"277: the guard runs before any state change")
+	var match_scene := load(
+		"res://scenes/rts/warlord_match.tscn") as PackedScene
+	var wmatch: Node = match_scene.instantiate()
+	root.add_child(wmatch)
+	wmatch.call("_do_faction_setup")
+	# SP legs (sender 0 local calls) still work end-to-end.
+	wmatch.call("request_break")
+	_assert(paused and wmatch.get("_break_active") == true,
+		"277: the SP local freeze still works under the guard")
+	wmatch.call("request_end_break")
+	_assert(not paused and wmatch.get("_break_active") == false,
+		"277: the SP local unfreeze still works under the guard")
+	# The server broadcast's call_local leg (sender 0 on
+	# the server) still freezes via the vote path.
+	var mgr = wmatch.get("_rts_manager")
+	var ai_fid := -1
+	for fid in mgr.faction_peers:
+		if int(mgr.faction_peers[fid]) == -1:
+			ai_fid = int(fid)
+			break
+	if ai_fid >= 0:
+		mgr.faction_peers[ai_fid] = 2
+		wmatch.call("_open_break_vote", 2)
+		wmatch.call("_cast_break_vote", 1, true)
+		_assert(paused and wmatch.get("_break_active") == true,
+			"277: the vote-pass broadcast still freezes")
+		wmatch.call("_on_peer_disconnected", 2)
+		_assert(not paused,
+			"277: the disconnect end-break broadcast still lands")
+	paused = false
+	wmatch.free()
+	print("[Playtest] client_set_break sender guard (issue #277) done.")
 
 
 ## Issue #271: standalone Warlord pause menu — "Take a Break"
