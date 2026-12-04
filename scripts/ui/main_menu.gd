@@ -307,6 +307,9 @@ const CLASS_DESCS := {
 
 
 func _ready() -> void:
+	# Issue #275: offer the crash report when the previous
+	# session died without its clean-exit marker.
+	CrashLog.show_crash_prompt_if_pending()
 	_style_buttons()
 	_phases = [%TitlePhase, %ModePhase, %MultiPhase, %HostPhase, %JoinPhase, %SoloPhase, %StagingPhase, %DailyPhase]
 	if SteamManager.initialized:

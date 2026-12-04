@@ -114,6 +114,7 @@ func _run() -> void:
 	_test_vista_rail_252()
 	_test_reveal_async_273()
 	_test_crash_log_274()
+	_test_crash_report_275()
 	_test_cache_warmer_253()
 	_test_gps_chart_fixes_254()
 	_test_door_panels_260()
@@ -10937,6 +10938,124 @@ func _test_crash_log_274() -> void:
 		if FileAccess.file_exists(scratch + ".old"):
 			DirAccess.remove_absolute(scratch + ".old")
 	print("[Playtest] Crash-catch logging (issue #274) done.")
+
+
+## Issue #275: opt-in crash-report sending — a crashed
+## previous session (no clean-exit marker) offers a report
+## at the menu; declining sends nothing; a clean session
+## shows no prompt.
+func _test_crash_report_275() -> void:
+	print("[Playtest] Crash-report sending (issue #275)...")
+	var csrc: String = FileAccess.get_file_as_string(
+		"res://scripts/autoload/crash_log.gd")
+	_assert(csrc.contains(
+		"REPORT_ENDPOINT := \"https://api.web3forms.com/submit\""),
+		"275: the Web3Forms endpoint is configured")
+	_assert(csrc.contains("REPORT_ACCESS_KEY := \""),
+		"275: the access key ships as configuration")
+	_assert(csrc.contains("HTTPRequest") \
+			and csrc.contains("METHOD_POST"),
+		"275: the report posts over HTTP")
+	_assert(csrc.contains("The game crashed last time"),
+		"275: the prompt copy exists")
+	var msrc: String = FileAccess.get_file_as_string(
+		"res://scripts/ui/main_menu.gd")
+	_assert(_bughunt_body(msrc, "_ready") \
+			.contains("show_crash_prompt_if_pending"),
+		"275: the menu offers the prompt on launch")
+	var cscript = load("res://scripts/autoload/crash_log.gd")
+	_assert(cscript != null, "275: the CrashLog script loads")
+	if cscript == null \
+			or not cscript.has_method("crashed_segment"):
+		_assert(false, "275: crash detection exists")
+		print("[Playtest] Crash-report sending (issue #275) done.")
+		return
+	# Detection is pure over breadcrumb content.
+	var crashed := "[t] session start godot=x\n" \
+		+ "[t] BEGIN warlord setup | mem static=1MB\n"
+	var seg := str(cscript.call("crashed_segment", crashed))
+	_assert(seg.contains("BEGIN warlord setup"),
+		"275: a crashed session is detected")
+	var clean := crashed + "[t] === clean exit ===\n"
+	_assert(str(cscript.call("crashed_segment", clean)) == "",
+		"275: a clean session is not flagged")
+	_assert(str(cscript.call("crashed_segment", "")) == "",
+		"275: no history, no flag")
+	var two := clean + "[t] session start godot=x\n" \
+		+ "[t] BEGIN reveal | mem static=2MB\n"
+	_assert(str(cscript.call("crashed_segment", two)) \
+			.contains("BEGIN reveal"),
+		"275: the latest crashed session wins")
+	# Composition + request body.
+	var report := str(cscript.call("compose_report",
+		seg, "log line one\nlog line two"))
+	_assert(report.contains("BEGIN warlord setup") \
+			and report.contains("log line two") \
+			and report.contains("--- godot.log tail ---"),
+		"275: the report carries breadcrumbs + log tail")
+	var scratch := "user://crash_log_275_test.log"
+	if FileAccess.file_exists(scratch):
+		DirAccess.remove_absolute(scratch)
+	var wf := FileAccess.open(scratch, FileAccess.WRITE)
+	if wf != null:
+		wf.store_string(crashed)
+		wf.close()
+	var cl = cscript.new()
+	cl.set("_test_path", scratch)
+	cl.set("_test_dry_run", true)
+	root.add_child(cl)
+	_assert(str(cl.get("_pending_report")) != "",
+		"275: detection arms the pending report")
+	var body := str(cl.call("build_request_body", report))
+	var parsed = JSON.parse_string(body)
+	_assert(parsed is Dictionary \
+			and str((parsed as Dictionary).get(
+				"access_key", "")) != "" \
+			and str((parsed as Dictionary).get(
+				"message", "")).contains("warlord setup"),
+		"275: the request body carries key + report")
+	# Prompt: decline sends nothing.
+	cl.call("show_crash_prompt_if_pending")
+	_assert(cl.get("_prompt") != null,
+		"275: the prompt builds")
+	cl.call("_on_decline_pressed")
+	_assert(str(cl.get("_pending_report")) == "" \
+			and str(cl.get("_test_last_body")) == "",
+		"275: declining sends nothing")
+	cl.free()
+	# Prompt: accept sends (dry-run captures the body).
+	# (Re-arm the crashed fixture: the first instance's
+	# own session + clean-exit lines now end the file.)
+	var wf1b := FileAccess.open(scratch, FileAccess.WRITE)
+	if wf1b != null:
+		wf1b.store_string(crashed)
+		wf1b.close()
+	var cl2 = cscript.new()
+	cl2.set("_test_path", scratch)
+	cl2.set("_test_dry_run", true)
+	root.add_child(cl2)
+	cl2.call("show_crash_prompt_if_pending")
+	cl2.call("_on_send_pressed")
+	_assert(str(cl2.get("_test_last_body")) \
+			.contains("warlord setup"),
+		"275: accepting posts the composed report")
+	cl2.free()
+	# Clean previous session: no prompt.
+	var wf2 := FileAccess.open(scratch, FileAccess.WRITE)
+	if wf2 != null:
+		wf2.store_string(clean)
+		wf2.close()
+	var cl3 = cscript.new()
+	cl3.set("_test_path", scratch)
+	root.add_child(cl3)
+	_assert(str(cl3.get("_pending_report")) == "",
+		"275: a clean previous session arms nothing")
+	cl3.call("show_crash_prompt_if_pending")
+	_assert(cl3.get("_prompt") == null,
+		"275: a clean session shows no prompt")
+	cl3.free()
+	DirAccess.remove_absolute(scratch)
+	print("[Playtest] Crash-report sending (issue #275) done.")
 
 
 ## Issue #271: standalone Warlord pause menu — "Take a Break"
