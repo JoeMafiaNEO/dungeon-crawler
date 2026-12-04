@@ -281,6 +281,12 @@ func record_age_up(faction_id: int, new_age: int) -> void:
 	var ages: Array = s.get("ages", [])
 	ages.append({"age": new_age, "t": match_clock_sec})
 	s["ages"] = ages
+	# Issue #276: spec §3.7 pins age_up in the timeline
+	# event set (t, faction, age reached); the renderer
+	# case existed but nothing emitted it.
+	match_timeline.append({"event": "age_up",
+		"t": match_clock_sec, "faction": faction_id,
+		"age": new_age})
 
 
 ## A conversion counts as "lost" for the victim and never as a kill

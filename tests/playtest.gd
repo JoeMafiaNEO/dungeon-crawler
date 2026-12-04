@@ -115,6 +115,7 @@ func _run() -> void:
 	_test_reveal_async_273()
 	_test_crash_log_274()
 	_test_crash_report_275()
+	_test_age_up_timeline_276()
 	_test_cache_warmer_253()
 	_test_gps_chart_fixes_254()
 	_test_door_panels_260()
@@ -11056,6 +11057,77 @@ func _test_crash_report_275() -> void:
 	cl3.free()
 	DirAccess.remove_absolute(scratch)
 	print("[Playtest] Crash-report sending (issue #275) done.")
+
+
+## Issue #276: the standalone Warlord results timeline
+## must carry age_up events (spec §3.7) — record_age_up
+## wrote only the stats ages array, so the renderer's
+## age_up case never fired.
+func _test_age_up_timeline_276() -> void:
+	print("[Playtest] age_up timeline events (issue #276)...")
+	var msrc: String = FileAccess.get_file_as_string(
+		"res://scripts/rts/rts_manager.gd")
+	_assert(_bughunt_body(msrc, "record_age_up") \
+			.contains("\"event\": \"age_up\""),
+		"276: record_age_up emits the timeline event")
+	var mscript = load("res://scripts/rts/rts_manager.gd")
+	_assert(mscript != null, "276: the RTSManager script loads")
+	if mscript == null:
+		print("[Playtest] age_up timeline events (issue #276) done.")
+		return
+	var mgr = mscript.new()
+	root.add_child(mgr)
+	mgr.call("match_begin", [0, 1])
+	mgr.set("match_clock_sec", 65.0)
+	mgr.call("record_age_up", 0, 1)
+	mgr.set("match_clock_sec", 130.0)
+	mgr.call("record_age_up", 1, 2)
+	var tl: Array = mgr.get("match_timeline") as Array
+	var age_events: Array = []
+	for e in tl:
+		if e is Dictionary \
+				and str((e as Dictionary).get("event", "")) \
+					== "age_up":
+			age_events.append(e)
+	_assert(age_events.size() == 2,
+		"276: both age-ups land on the timeline")
+	if age_events.size() == 2:
+		var e0: Dictionary = age_events[0]
+		var e1: Dictionary = age_events[1]
+		_assert(int(e0.get("faction", -1)) == 0 \
+				and int(e0.get("age", 0)) == 1 \
+				and absf(float(e0.get("t", -1.0)) - 65.0) < 0.01,
+			"276: faction 0's Age 1 carries its match-clock time")
+		_assert(int(e1.get("faction", -1)) == 1 \
+				and int(e1.get("age", 0)) == 2 \
+				and absf(float(e1.get("t", -1.0)) - 130.0) < 0.01,
+			"276: faction 1's Age 2 carries its match-clock time")
+	# The stats ages array is unchanged by the emission.
+	var stats: Dictionary = mgr.get("match_stats") as Dictionary
+	var s0: Dictionary = stats.get(0, {})
+	_assert(int((s0.get("ages", []) as Array).size()) == 1,
+		"276: the stats ages array still records the age-up")
+	# The results payload carries the events, and the
+	# renderer turns them into the §3.7 line.
+	var payload: Dictionary = mgr.call("match_results", 0) \
+		as Dictionary
+	var ptl: Array = payload.get("timeline", []) as Array
+	var carried := 0
+	for e in ptl:
+		if e is Dictionary \
+				and str((e as Dictionary).get("event", "")) \
+					== "age_up":
+			carried += 1
+	_assert(carried == 2,
+		"276: the results payload carries both age_up events")
+	var results = WarlordResults.new()
+	var line := str(results.call("_event_text",
+		{"event": "age_up", "t": 65.0, "faction": 0, "age": 1}))
+	_assert(line == "Faction 0 reached Age 1",
+		"276: the renderer prints the age_up line")
+	results.free()
+	mgr.free()
+	print("[Playtest] age_up timeline events (issue #276) done.")
 
 
 ## Issue #271: standalone Warlord pause menu — "Take a Break"
