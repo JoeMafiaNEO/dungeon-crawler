@@ -71,11 +71,9 @@ func _run() -> void:
 	_test_architect()
 	_test_cipher_unlock()
 	_test_station_phase1()
-	_test_station_phase2()
 	_test_station_phase3()
 	_test_station_phase4()
 	_test_station_phase5()
-	_test_station_mp_vote_flow()
 	_test_music_queued_pickup()
 	_test_audio_coverage()
 	_test_audio_new_features()
@@ -85,17 +83,11 @@ func _run() -> void:
 	_test_audio_126_cues()
 	_test_fishing_cue_readability_139()
 	_test_station_annex()
-	_test_lobby_room()
-	_test_lobby_doors()
 	_test_station_embedded()
 	_test_annex_departure()
 	_test_annex_forfeit()
 	_test_train_interior()
-	_test_depart_flow()
-	_test_lobby_full_cycle_2peer()
-	_test_disconnect_mid_boarding()
 	_test_train_ride()
-	_test_train_ride_state_sync()
 	_test_train_disembark_fallback()
 	_test_train_dressing()
 	_test_cycle_scaling()
@@ -107,6 +99,7 @@ func _run() -> void:
 	_test_baked_runtime()
 	_test_act1_axis_201()
 	_test_elevator_cab_201()
+	_test_act1_train_removed_281()
 	_test_sky_dome_202()
 	_test_reveal_203()
 	_test_reveal_ring_203()
@@ -220,13 +213,9 @@ func _run() -> void:
 	_test_watchdog_resets_on_progress()
 	_test_watchdog_progress_not_kills()
 	_test_r_wave_start_chain()
-	_test_destination_popup_replaces_3d()
-	_test_destination_popup_manual_only()
 	_test_bounty_popup_opens()
 	_test_collection_full_state_compact()
 	_test_wave_ui_dedupe_and_boarding_hide()
-	_test_departure_board_click_layer()
-	_test_destination_popup_mouse_hold()
 	_test_potion_quick_slot()
 	_test_positioning_fixes()
 	_test_lan_multiplayer_phase1()
@@ -4166,33 +4155,27 @@ func _test_mason_vault_gate_182() -> void:
 		snap_records = (snap_records as Dictionary).duplicate()
 	if snap_remote != null:
 		snap_remote = (snap_remote as Array).duplicate()
-	var closed_1: Array = ["village", "dungeon", "depths", "supermarket", "warlord", "misty_docks"]
-	var closed_apex: Array = ["village", "dungeon", "depths", "supermarket", "apex", "misty_docks"]
-	# --- The board-gate trio, as state pins on the real function.
+	# --- Issue #281: the board list is gone; the rotation default
+	# is the only destination source, and the vault gate does not
+	# alter it (the Vault is entered through its hub door).
 	DungeonScript.set("vault_gate_open", false)
-	_assert(DungeonScript.board_destinations(1) == closed_1,
-		"182 board(1): gate closed, cycle 1 — the literal pre-vault list")
-	_assert(DungeonScript.board_destinations(11) == closed_apex,
-		"182 board(2): gate closed, apex cycle — the literal pre-vault list (secrecy)")
-	_assert(DungeonScript.board_destinations(16) == closed_1,
-		"182 board(3): gate closed, cycle 4 — the literal pre-vault list")
+	_assert(str(DungeonScript.rotation_theme_at(1)) == "village",
+		"281 rotation(1): level 1 -> village")
+	_assert(str(DungeonScript.rotation_theme_at(5)) == "warlord",
+		"281 rotation(2): level 5 -> warlord")
+	_assert(str(DungeonScript.rotation_theme_at(15)) == "apex",
+		"281 rotation(3): level 15 (apex cycle) -> apex")
 	DungeonScript.set("vault_gate_open", true)
-	var open_1: Array = closed_1.duplicate()
-	open_1.append("mason_vault")
-	var open_apex: Array = closed_apex.duplicate()
-	open_apex.append("mason_vault")
-	_assert(DungeonScript.board_destinations(1) == open_1,
-		"182 board(4): gate open — the same list + mason_vault last")
-	_assert(DungeonScript.board_destinations(11) == open_apex,
-		"182 board(5): gate open, apex cycle — the same list + mason_vault last")
+	_assert(str(DungeonScript.rotation_theme_at(1)) == "village"
+		and str(DungeonScript.rotation_theme_at(15)) == "apex",
+		"281 rotation(4): the vault gate does not alter the rotation")
 	DungeonScript.set("vault_gate_open", false)
 	# --- Placeholders (Jesse tunes at P4; pinned as dispatched).
 	var dtiers: Dictionary = DungeonScript.get_script_constant_map().get("DANGER_TIERS", {})
 	_assert(int(dtiers.get("mason_vault", -1)) == 2,
 		"182 data(1): DANGER_TIERS mason_vault == 2 (placeholder)")
-	var bstars: Dictionary = StationScript.get_script_constant_map().get("BOARD_STARS", {})
-	_assert(str(bstars.get("mason_vault", "")) == "★★★",
-		"182 data(2): BOARD_STARS mason_vault == ★★★ (placeholder)")
+	_assert(not StationScript.get_script_constant_map().has("BOARD_STARS"),
+		"281 data(2): BOARD_STARS gone with the departure board")
 	_assert(str(StationScript.theme_display_name("mason_vault")) == "The Mason's Vault",
 		"182 data(3): the display name reads The Mason's Vault")
 	# --- Report/gate drives on the testable core (a real dungeon
@@ -4265,28 +4248,6 @@ func _test_mason_vault_gate_182() -> void:
 	var dun_src := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
 	_assert(_body_of(dun_src, "func _send_handshake(").contains("report_cipher_complete"),
 		"182 wire(1): the handshake reports cipher completion alongside register_class (labeled source pin)")
-	# --- refresh_rows: an in-station flip re-renders the board.
-	var BoardScript := load("res://scripts/station/departure_board.gd")
-	StationScript.next_level_number = 1
-	var board = BoardScript.new()
-	root.add_child(board)
-	if board.has_method("refresh_rows"):
-		_assert((board.get("_rows") as Dictionary).size() == 6,
-			"182 rows(1): the closed board builds the 6 historical rows")
-		DungeonScript.set("vault_gate_open", true)
-		board.call("refresh_rows")
-		_assert((board.get("_rows") as Dictionary).size() == 7
-				and (board.get("_rows") as Dictionary).has("mason_vault"),
-			"182 rows(2): refresh after the flip renders the vault row")
-		DungeonScript.set("vault_gate_open", false)
-		board.call("refresh_rows")
-		_assert((board.get("_rows") as Dictionary).size() == 6,
-			"182 rows(3): refresh after closing removes the vault row")
-	else:
-		for i in 3:
-			_assert(false, "182 rows(%d): refresh_rows present" % (i + 1))
-	root.remove_child(board)
-	board.free()
 	# Restore every snapshot.
 	DungeonScript.set("vault_gate_open", snap_gate)
 	if snap_records != null:
@@ -4844,13 +4805,6 @@ func _test_mason_vault_loot_187() -> void:
 			and str(sdrops[1].get("item").get("id")) == "upgrade_kit"
 			and float(sdrops[1].get("weight")) == 1.0,
 		"187(sentry): drop rows are masterwork_kit w2, upgrade_kit w1 (the citation's mappings)")
-	# --- Board polish: the title + the spelled danger fallback.
-	var BoardScript := load("res://scripts/station/departure_board.gd")
-	var row: String = BoardScript.row_base_text("mason_vault", 5)
-	_assert(row.begins_with("THE MASON'S VAULT"),
-		"187(board): the row title resolves 'The Mason's Vault'")
-	_assert(row.contains("Danger ⚠⚠") and not row.contains("★"),
-		"187(board): the vault's danger renders spelled 'Danger' + ⚠×2 (Titre draws no ★)")
 	# --- Fixtures: first clear (clean profile), then the repeat.
 	var cfg_path := "user://profile_local.cfg"
 	var backup := PackedByteArray()
@@ -5091,15 +5045,10 @@ func _test_station_phase5() -> void:
 	_assert(vis2 == ["village"], "unknown theme falls back to village dressing")
 	st.free()
 
-	# --- NOW BOARDING sign text (built in _build_station_embedded) ---
+	# --- Issue #281: no NOW BOARDING sign is built in any hub ---
 	var st2 = StationScript.new()
 	st2._build_station_embedded()
-	st2.apply_dressing("depths")
-	# Issue #33 Phase 2: sign uses tr("NOW_BOARDING"); in test env without
-	# translations loaded, verify the key is used and destination is passed.
-	var sign_text := str(st2._boarding_sign.text) if st2._boarding_sign != null else ""
-	_assert(st2._boarding_sign != null and ("THE DEPTHS" in sign_text or "NOW_BOARDING" in sign_text),
-		"NOW BOARDING sign names the destination")
+	_assert(st2.get("_boarding_sign") == null, "281: no NOW BOARDING sign built")
 	st2.free()
 
 	# --- SFX exist and are registered ---
@@ -5123,110 +5072,18 @@ func _test_station_phase5() -> void:
 	_assert(hud_tsrc.contains("pivot_offset = Vector2(400, 60)"),
 		"#46: AnnounceLabel pivot is centered")
 
-	# --- Departure ride wiring: whistle -> chug -> fade (dungeon-driven) ---
+	# --- Issue #281: the annex departure ride is gone ---
 	var ssrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(ssrc.contains("func play_departure_ride"), "play_departure_ride exists")
-	_assert(ssrc.find("func play_departure_ride") < ssrc.find('sfx("train_whistle")'),
-		"whistle sounds in the departure ride")
-	_assert(ssrc.contains('sfx("train_chug")'), "chug in departure ride")
-	_assert(ssrc.contains("fade_out(1.2)"), "fade_out(1.2) in departure ride")
-	_assert(ssrc.contains("apply_dressing(theme_id)"), "departure re-dresses for vote")
+	_assert(not ssrc.contains("func play_departure_ride"), "281: play_departure_ride gone")
+	_assert(not ssrc.contains('sfx("train_whistle")'), "281: no departure whistle in the hub")
 
 	# --- Arrival: dungeon entry fades in with a dressed banner + brake ---
 	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
 	_assert(dsrc.contains("fade_in(1.5)"), "dungeon entry fades in")
-	_assert(dsrc.contains('"NOW ARRIVING: %s"'), "arrival banner on dungeon entry")
-	_assert(dsrc.contains('sfx("train_brake")'), "brake screech on arrival")
+	_assert(not dsrc.contains('"NOW ARRIVING: %s"'), "281: arrival banner is the name alone")
+	_assert(not dsrc.contains('sfx("train_brake")'), "281: no brake on dungeon entry")
 	_assert(DungeonScript.arrival_tint("warlord") == Color(1.0, 0.55, 0.25),
 		"arrival tint matches lamp table")
-
-
-func _test_station_mp_vote_flow() -> void:
-	print("[Playtest] Station MP vote flow (unanimous boarding)...")
-	var StationScript := load("res://scripts/station/station.gd")
-	# (a) 3 fake peers drive the same record path the cast_vote RPC uses.
-	var living := [10, 11, 12]
-	var st = StationScript.new()
-	root.add_child(st)
-	_assert(bool(st.record_vote(10, "dungeon", living)["ok"]), "peer 10 vote recorded")
-	_assert(bool(st.record_vote(11, "dungeon", living)["ok"]), "peer 11 vote recorded")
-	_assert(st.votes == {10: "dungeon", 11: "dungeon"}, "votes dict holds both")
-	# Unanimity: 2/3 agree, the third dissents -> NO departure.
-	st.record_vote(12, "village", living)
-	_assert(StationScript.resolve_destination(st.votes, living) == "",
-		"split vote: no departure")
-	_assert(st._unanimous_theme(living) == "", "split vote: _unanimous_theme empty")
-	# All three agree -> departure resolves.
-	st.record_vote(12, "dungeon", living)
-	_assert(StationScript.resolve_destination(st.votes, living) == "dungeon",
-		"unanimous -> dungeon")
-	_assert(st._unanimous_theme(living) == "dungeon", "unanimous theme reported")
-	# Vote change breaking unanimity -> no departure again.
-	_assert(bool(st.record_vote(10, "village", living)["ok"]), "vote change accepted")
-	_assert(st.votes.size() == 3 and st.votes[10] == "village",
-		"vote change overwrites, counts once")
-	_assert(StationScript.resolve_destination(st.votes, living) == "",
-		"broken unanimity: no departure")
-	# Partial votes (a living player hasn't voted) -> no departure.
-	var st4 = StationScript.new()
-	st4.record_vote(12, "depths", living)
-	_assert(StationScript.resolve_destination(st4.votes, living) == "",
-		"partial votes: no departure")
-	# Zero votes -> no departure (no rotation fallback anymore).
-	var st5 = StationScript.new()
-	_assert(StationScript.resolve_destination(st5.votes, living) == "",
-		"zero votes: no departure")
-	_assert(StationScript.resolve_destination({}, []) == "",
-		"empty living roster: no departure")
-	# Rejections never touch the vote table.
-	_assert(not bool(st5.record_vote(10, "moon", living)["ok"]), "bad theme rejected")
-	_assert(not bool(st5.record_vote(99, "village", living)["ok"]), "non-living peer rejected")
-	_assert(st5.votes.is_empty(), "rejected votes not recorded")
-	# depart() refuses to emit without unanimity...
-	var captured := []
-	st.departure_resolved.connect(func(tid): captured.append(tid))
-	st.votes = {10: "dungeon", 11: "village"}
-	st.depart([10, 11])
-	_assert(captured.is_empty(), "split vote: depart() emits nothing")
-	_assert(not st.get("_departing"), "split vote: no departure started")
-	# ...and on unanimity it opens the lobby doors (issue #93 Phase 3)
-	# instead of emitting directly; the depart lever completes the
-	# departure via departure_resolved.
-	st.votes = {10: "dungeon", 11: "dungeon"}
-	st.depart([10, 11])
-	_assert(captured.is_empty(), "unanimous: depart() opens doors, emits nothing yet")
-	_assert(st.get("_depart_theme") == "dungeon", "departure carries the voted theme")
-	_assert(bool(st.record_depart(10, [10, 11])["ok"]), "lever pull accepted")
-	st._complete_departure()
-	_assert(captured == ["dungeon"], "lever: departure_resolved emitted")
-	_assert(not bool(st.record_depart(11, [10, 11])["ok"]), "lever: second pull rejected")
-	# sync_votes payload applies on the client path (no board in test tree).
-	root.add_child(st5)
-	st5.sync_votes({10: "village", 11: "dungeon"})
-	_assert(st5.votes == {10: "village", 11: "dungeon"}, "sync_votes payload applied")
-	st5.queue_free()
-	# Solo: single living peer, one vote -> departs immediately.
-	var st6 = StationScript.new()
-	_assert(StationScript.resolve_destination(st6.votes, [10]) == "",
-		"solo: no vote yet, no departure")
-	st6.record_vote(10, "depths", [10])
-	_assert(StationScript.resolve_destination(st6.votes, [10]) == "depths",
-		"solo pick resolves to the vote")
-	# Timer-expiry without unanimity resets the clock and keeps votes.
-	var ssrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(ssrc.contains("_time_left = DEPART_TIME"), "expiry resets the 45s timer")
-	_assert(ssrc.contains("vote_reset_notice"), "expiry notifies peers of the reset")
-	var rpos := ssrc.find("static func resolve_destination")
-	var rend := ssrc.find("\nstatic func ", rpos + 10)
-	var rbody := ssrc.substr(rpos, rend - rpos)
-	_assert(not rbody.contains("host"), "resolve_destination: no host override")
-	_assert(not rbody.contains("counts"), "resolve_destination: no majority counting")
-	_assert(not ssrc.contains("(next_level - 1) %"), "no rotation fallback left")
-	# Wiring: the RPC stays thin and delegates to record_vote.
-	_assert(ssrc.contains("func record_vote(peer_id"), "record_vote exists")
-	_assert(ssrc.contains("record_vote(sender, theme_id)"), "cast_vote delegates to record_vote")
-	st.queue_free()
-
 
 func _test_music_queued_pickup() -> void:
 	print("[Playtest] Music: queued theme picked up after in-flight gen...")
@@ -5317,7 +5174,9 @@ func _test_train_ambient() -> void:
 	# The recording layers UNDER the synth cues — departure stays untouched.
 	_assert(tsrc.contains('sfx("train_chug")'), "ride chug kept")
 	var ssrc2 := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(ssrc2.contains('sfx("train_whistle")'), "departure whistle kept")
+	_assert(not ssrc2.contains('sfx("train_whistle")'), "281: no departure whistle in the hub")
+	var nmsrc2 := FileAccess.get_file_as_string("res://scripts/autoload/network_manager.gd")
+	_assert(nmsrc2.contains('sfx("train_whistle",'), "281: the Act 2 world train keeps its whistle")
 	# Jesse's call (2026-10-05): his recording is the ONLY train sound for
 	# now — synth cues stay in code but are gated silent, re-enable by
 	# flipping the const.
@@ -5411,190 +5270,6 @@ func _test_fishing_cue_readability_139() -> void:
 	var bsrc := FileAccess.get_file_as_string("res://scripts/fishing/bobber.gd")
 	_assert(bsrc.count("SHADING_MODE_UNSHADED") >= 2,
 		"#139: bobber body + antenna unshaded (plunge reads in the dark)")
-
-
-func _test_lobby_room() -> void:
-	print("[Playtest] Boarding lobby room (issue #93 phase 1)...")
-	var AnnexScript: GDScript = load("res://scripts/station/station_annex.gd")
-	var ProcGenScript: GDScript = load("res://scripts/procgen/procgen.gd")
-	var theme: Resource = load("res://data/levels/theme_village.tres")
-	var layout = ProcGenScript.generate(theme, 12345)
-	var plan: Dictionary = AnnexScript.plan(12345, layout)
-	var holder := Node3D.new()
-	root.add_child(holder)
-	var annex = AnnexScript.build(holder, plan, layout)
-	var hc: Vector3 = annex.hall_center()
-
-	# 1. Shell nodes exist: floor + 5 wall pieces + lintel + roof.
-	# Issue #97: doorway on the SOUTH wall — north wall solid, south split.
-	for n in ["LobbyFloor", "LobbyWallN", "LobbyWallS_A", "LobbyWallS_B", "LobbyLintel",
-			"LobbyWallW", "LobbyWallE", "LobbyRoof"]:
-		_assert(annex.get_node_or_null(n) != null, "lobby node %s built" % n)
-	_assert(annex.get_node("LobbyFloor") is StaticBody3D, "lobby floor is solid")
-	_assert(annex.get_node("LobbyWallN") is StaticBody3D, "lobby north wall solid")
-
-	# 2. Dressing present: benches, racks, straps, lamps, windows.
-	var benches := 0
-	var straps := 0
-	var wins := 0
-	for child in annex.get_children():
-		var nm := str(child.name)
-		if nm.begins_with("LobbyBench"):
-			benches += 1
-		elif nm.begins_with("LobbyStrap"):
-			straps += 1
-		elif nm.begins_with("LobbyWin"):
-			wins += 1
-	_assert(benches == 8, "4 benches + 4 backrests (%d)" % benches)
-	_assert(straps == 12, "6 straps + 6 handles (%d)" % straps)
-	_assert(wins == 8, "4 window frames + 4 panes (%d)" % wins)
-	var lamp_count := 0
-	for lamp in annex.lamps:
-		if lamp is OmniLight3D:
-			lamp_count += 1
-	_assert(lamp_count >= 6, "hall + lobby lamps (%d)" % lamp_count)
-
-	# 3. Doorway is open once the doors open (issue #93 Phase 2: doors start
-	# closed; probes through it must not sit inside any solid).
-	# Issue #97: doorway moved to the SOUTH wall (probes at +3.25 hall-local,
-	# the south wall center plane, mirroring the old -2.25 north probes).
-	annex._apply_lobby_doors(true)
-	var solids: Array = []
-	for child in annex.get_children():
-		if child is StaticBody3D:
-			var c := (child as StaticBody3D).get_child(0) as CollisionShape3D
-			var b := c.shape as BoxShape3D
-			solids.append(AABB(child.position - b.size * 0.5, b.size))
-	var door_blocked := 0
-	for px in [-1.8, -1.0, -0.2]:
-		var p := Vector3(hc.x + px, 1.0, hc.z + 3.25)
-		for aabb: AABB in solids:
-			if aabb.has_point(p):
-				door_blocked += 1
-	_assert(door_blocked == 0, "lobby doorway walkable (%d blocked probes)" % door_blocked)
-
-	# 4. No overlaps with existing station content (hall-local coords).
-	var lb: AABB = annex.lobby_bounds()
-	var content := {
-		"vendor": AABB(Vector3(9, 0, -1.5), Vector3(2, 3, 3)),
-		"vault": AABB(Vector3(-11, 0, -1.5), Vector3(2, 3, 3)),
-		"heal": AABB(Vector3(-11.7, 0, 1.3), Vector3(4.4, 3, 4.4)),
-		"bounty": AABB(Vector3(1.54, 0, 4.09), Vector3(3.32, 3, 0.22)),
-		"departures": AABB(Vector3(5.3, 0, 4.09), Vector3(3.4, 3, 0.22)),
-		"train": AABB(Vector3(-3, 0, -5.7), Vector3(4, 3, 2.4)),
-	}
-	for key in content:
-		_assert(not lb.intersects(content[key]), "lobby clear of %s" % key)
-
-	# 5. Spawn spots: 12 (4x3 grid, Jesse 2026-10-10), inside the room, not inside any solid.
-	var spots: Array = annex.lobby_spawn_spots()
-	_assert(spots.size() == 12, "12 lobby spawn spots")
-	for sp in spots:
-		var s: Vector3 = sp
-		_assert(s.x >= -5.0 and s.x <= 3.0 and s.z >= -2.0 and s.z <= 3.0,
-			"spawn spot inside lobby (%s)" % str(s))
-		var p := Vector3(hc.x + s.x, 1.0, hc.z + s.z)
-		var inside := false
-		for aabb: AABB in solids:
-			if aabb.has_point(p):
-				inside = true
-		_assert(not inside, "spawn spot not inside a solid (%s)" % str(s))
-
-	holder.queue_free()
-
-
-func _test_lobby_doors() -> void:
-	print("[Playtest] Lobby sliding doors (issue #93 phase 2)...")
-	var AnnexScript: GDScript = load("res://scripts/station/station_annex.gd")
-	var ProcGenScript: GDScript = load("res://scripts/procgen/procgen.gd")
-	var theme: Resource = load("res://data/levels/theme_village.tres")
-	var layout = ProcGenScript.generate(theme, 12345)
-	var plan: Dictionary = AnnexScript.plan(12345, layout)
-	var holder := Node3D.new()
-	root.add_child(holder)
-	var annex = AnnexScript.build(holder, plan, layout)
-	var hc: Vector3 = annex.hall_center()
-
-	# 1. Doors start closed: blocker present, panels at closed positions.
-	_assert(not annex.doors_open, "lobby doors start closed")
-	_assert(annex._door_panels.size() == 2, "2 door panels built")
-	var blocker = annex.get_node_or_null("LobbyDoorBlocker")
-	_assert(blocker != null and blocker is StaticBody3D, "door blocker present while closed")
-	for d in annex._door_panels:
-		_assert(absf(d.position.x - (hc.x + float(d.get_meta("closed_x")))) < 0.01,
-			"panel starts at closed_x")
-
-	# 2. Closed doors block the doorway: probes through it sit inside the blocker.
-	# Issue #97: doorway on the south wall — probes at the south wall center.
-	var cs := blocker.get_child(0) as CollisionShape3D
-	var bb := cs.shape as BoxShape3D
-	var blocker_aabb := AABB(blocker.position - bb.size * 0.5, bb.size)
-	var blocked := 0
-	for px in [-1.8, -1.0, -0.2]:
-		if blocker_aabb.has_point(Vector3(hc.x + px, 1.0, hc.z + 3.25)):
-			blocked += 1
-	_assert(blocked == 3, "closed doors block the doorway (%d/3 probes)" % blocked)
-
-	# 3. Server RPC path opens: state flips, blocker freed, doorway walkable.
-	annex.set_lobby_doors(true)
-	_assert(annex.doors_open, "set_lobby_doors(true) opens (server is local in tests)")
-	_assert(annex.get_node_or_null("LobbyDoorBlocker") == null, "blocker freed when open")
-	var solids: Array = []
-	for child in annex.get_children():
-		if child is StaticBody3D:
-			var c := (child as StaticBody3D).get_child(0) as CollisionShape3D
-			var b := c.shape as BoxShape3D
-			solids.append(AABB(child.position - b.size * 0.5, b.size))
-	var door_blocked := 0
-	for px in [-1.8, -1.0, -0.2]:
-		var p := Vector3(hc.x + px, 1.0, hc.z + 3.25)
-		for aabb: AABB in solids:
-			if aabb.has_point(p):
-				door_blocked += 1
-	_assert(door_blocked == 0, "open doors: doorway walkable")
-
-	# 4. Closing re-blocks (idempotent: double close is a no-op).
-	annex.set_lobby_doors(false)
-	_assert(not annex.doors_open, "set_lobby_doors(false) closes")
-	_assert(annex.get_node_or_null("LobbyDoorBlocker") != null, "blocker rebuilt when closed")
-	annex.set_lobby_doors(false)
-	_assert(not annex.doors_open, "double close is a no-op")
-
-	# 5. Snap path (not in tree): panels jump to open/closed x exactly.
-	var holder2 := Node3D.new()
-	var annex2 = AnnexScript.build(holder2, plan, layout)
-	annex2._apply_lobby_doors(true)
-	for d in annex2._door_panels:
-		_assert(absf(d.position.x - float(d.get_meta("open_x"))) < 0.001,
-			"snap: panel at open_x when not in tree")
-	annex2._apply_lobby_doors(false)
-	for d in annex2._door_panels:
-		_assert(absf(d.position.x - float(d.get_meta("closed_x"))) < 0.001,
-			"snap: panel at closed_x when not in tree")
-	holder2.free()
-
-	# 6. Arrival settle: fresh annex opens 1s after build (server-driven).
-	var holder3 := Node3D.new()
-	root.add_child(holder3)
-	var annex3 = AnnexScript.build(holder3, plan, layout)
-	_assert(not annex3.doors_open, "arrival: doors closed on build")
-	annex3._process(1.1)
-	_assert(annex3.doors_open, "arrival: doors open after 1s settle")
-	# 7. Vote-resolve opens the lobby doors (station wiring).
-	var StationScript: GDScript = load("res://scripts/station/station.gd")
-	var st = StationScript.new()
-	root.add_child(st)
-	var holder4 := Node3D.new()
-	root.add_child(holder4)
-	var annex4 = AnnexScript.build(holder4, plan, layout)
-	st.annex = annex4
-	_assert(not annex4.doors_open, "wiring: doors closed before vote resolve")
-	st._open_lobby_for_boarding("dungeon")
-	_assert(annex4.doors_open, "wiring: vote resolve opens lobby doors")
-	holder4.queue_free()
-	holder.queue_free()
-	holder3.queue_free()
-
 
 func _test_station_annex() -> void:
 	print("[Playtest] Station annex generation (issue #2 phase 1)...")
@@ -5721,20 +5396,20 @@ func _test_station_embedded() -> void:
 
 	# 1. Content nodes exist as descendants.
 	# Issue #97: old green-box Train prop removed (Jesse).
-	for nname in ["DepartureBoard", "VendorStall", "HealPad", "Sleepers"]:
+	# Issue #281: board, rails/sleepers, lever and sign are gone;
+	# the elevator bank stands in every hub.
+	for nname in ["VendorStall", "HealPad", "ElevatorBank"]:
 		_assert(st.get_node_or_null(nname) != null, "embedded: %s built" % nname)
 	_assert(st.get_node_or_null("Train") == null, "embedded: Train prop removed (#97)")
-	# Issue #93 Phase 3: the BoardingZone aboard-marker is retired; the
-	# depart lever (built by the annex, in the lobby) is the new flow node.
-	_assert(annex.get_node_or_null("DepartLever") != null, "embedded: DepartLever built in lobby")
-	var sign = st.get("_boarding_sign")
-	_assert(sign != null and ("NOW BOARDING" in str(sign.text) or "NOW_BOARDING" in str(sign.text)),
-		"embedded: NOW BOARDING sign set")
+	_assert(st.get_node_or_null("DepartureBoard") == null, "281: no departure board")
+	_assert(st.get_node_or_null("Sleepers") == null, "281: no rails/sleepers")
+	_assert(annex.get_node_or_null("DepartLever") == null, "281: no depart lever")
+	_assert(st.get("_boarding_sign") == null, "281: no NOW BOARDING sign")
 	var dressing = st.get_node_or_null("Dressing")
 	_assert(dressing != null and dressing.get_child_count() == 7,
 		"embedded: 7 dressing prop sets (apex + misty_docks)")
 	# Every content node sits inside the 24x14m hall footprint.
-	for nname in ["DepartureBoard", "VendorStall", "HealPad"]:
+	for nname in ["VendorStall", "HealPad"]:
 		var n := st.get_node_or_null(nname) as Node3D
 		var lp: Vector3 = n.position
 		_assert(absf(lp.x) <= 12.0 and absf(lp.z) <= 7.0,
@@ -5746,41 +5421,45 @@ func _test_station_embedded() -> void:
 		"embedded: no HUD created")
 	_assert(st.get("_local_hud") == null, "embedded: no local hud var set")
 
-	# 3. Vote timer idle until the first board interaction, then runs.
-	_assert(not bool(st.get("_timer_running")), "embedded: timer idle before interaction")
-	var living := [10, 11, 12]
-	_assert(bool(st.record_vote(10, "dungeon", living)["ok"]),
-		"embedded: first vote recorded")
-	_assert(bool(st.get("_timer_running")), "embedded: timer starts on first vote")
-	_assert(float(st.get("_time_left")) == StationScript.DEPART_TIME,
-		"embedded: timer reset to full duration")
-
-	# 4. Unanimous resolve opens the lobby doors (issue #93 Phase 3); the
-	# depart lever completes the departure via departure_resolved (server
-	# path); split does not.
+	# 3. Cab departure (issue #281): the hub arms its destination
+	# from the start and the cab button completes it through
+	# departure_resolved. Axis-closed hubs arm the rotation
+	# default; Warlord's hub refuses.
+	var DungeonScript: GDScript = load("res://scripts/dungeon/dungeon.gd")
+	var snap_step_emb = DungeonScript.get("act1_step")
+	var snap_next_emb = StationScript.get("next_level_number")
 	var captured := []
 	st.departure_resolved.connect(func(tid): captured.append(tid))
-	st.votes = {10: "dungeon", 11: "dungeon"}
-	st.depart([10, 11, 12])
-	_assert(captured.is_empty(), "embedded: partial votes emit nothing")
-	st.votes = {10: "dungeon", 11: "dungeon", 12: "dungeon"}
-	st.depart([10, 11, 12])
-	_assert(captured.is_empty(), "embedded: unanimous opens doors, emits nothing yet")
-	_assert(st.get("_depart_theme") == "dungeon", "embedded: departure carries the voted theme")
-	_assert(bool(st.record_depart(10, [10, 11, 12])["ok"]), "embedded: lever pull accepted")
+	st.set("_depart_theme", "dungeon")
+	st.set("_departing", true)
+	st.set("_depart_requested", false)
+	_assert(bool(st.record_cab_depart(10, [10, 11, 12], [])["ok"]),
+		"281: cab departure accepted with everyone inside")
 	st._complete_departure()
-	_assert(captured == ["dungeon"], "embedded: lever completes departure_resolved")
-
-	# 5. Split vote never emits, even from the host's own pick.
+	_assert(captured == ["dungeon"], "281: cab completes departure_resolved")
+	DungeonScript.set("act1_step", -1)
+	StationScript.set("next_level_number", 8)
 	var st2 = StationScript.new()
 	st2.dungeon = holder
 	st2.annex = annex
+	st2.current_theme_id = "village"
+	st2.position = annex.hall_center()
 	holder.add_child(st2)
-	var captured2 := []
-	st2.departure_resolved.connect(func(tid): captured2.append(tid))
-	st2.votes = {1: "warlord", 11: "village"}
-	st2.depart([1, 11])
-	_assert(captured2.is_empty(), "embedded: split vote emits nothing (no host override)")
+	_assert(str(st2.get("_depart_theme")) == "depths",
+		"281: axis-closed hub arms the rotation default (level 8 -> depths)")
+	_assert(bool(st2.record_cab_depart(10, [10], [])["ok"]),
+		"281: axis-closed hub departs by cab")
+	st2.set("_depart_theme", "")
+	st2.set("_departing", false)
+	st2.current_theme_id = "warlord"
+	var wres: Dictionary = st2.record_cab_depart(10, [10], [])
+	_assert(not bool(wres.get("ok", true)) and str(wres.get("reason", "")) == "not_linear",
+		"281: Warlord's hub refuses cab departure (the clear is the exit)")
+	# Immediate free: a leaked station's cab body at the origin
+	# blocks later sections' raycasts (210B shadow step).
+	st2.free()
+	DungeonScript.set("act1_step", snap_step_emb)
+	StationScript.set("next_level_number", snap_next_emb)
 
 	# 6. Dressing tints the annex shell's lamps (not phantom own lamps).
 	st.apply_dressing("depths")
@@ -5973,8 +5652,6 @@ func _test_act1_axis_201() -> void:
 	# Issue #239: in a linear hub the annex builds NO lobby at
 	# all — the station's build-time set_lobby_doors(true) was a
 	# no-op (doors_open stays false, no blocker, no panels).
-	_assert(not bool(annex.get("doors_open")),
-		"239: no lobby in a linear hub — doors_open remains false")
 	_assert(annex.get_node_or_null("LobbyDoorBlocker") == null
 		and annex.find_children("LobbyDoorPanel*", "", true, false).is_empty(),
 		"239: no door blocker or panels exist in a linear hub")
@@ -5982,7 +5659,7 @@ func _test_act1_axis_201() -> void:
 	var lobby_nodes := 0
 	for n in annex.find_children("Lobby*", "", true, false):
 		lobby_nodes += 1
-	_assert(lobby_nodes == 0 and not bool(annex.get("_has_lobby")),
+	_assert(lobby_nodes == 0,
 		"239(1): a linear annex has no Lobby* nodes at all")
 	# Pin 2: arrival spots are exactly the hall grid, and every
 	# spot clears the constraint volumes geometrically.
@@ -6010,23 +5687,15 @@ func _test_act1_axis_201() -> void:
 				clear = false
 	_assert(clear,
 		"239(2): every hall spot clears the cab (expanded)/Vault/board/vendor/rest-pad volumes")
-	# Pin 3 (load-bearing): the door flow is a no-op without a
-	# lobby — no flip, no blocker, no tween, settle never arms.
-	annex.set_lobby_doors(true)
-	annex.call("_apply_lobby_doors", false)
-	annex.call("_process", 2.0)
-	_assert(not bool(annex.get("doors_open"))
-		and annex.get_node_or_null("LobbyDoorBlocker") == null
-		and annex.get("_door_tween") == null
-		and float(annex.get("_settle_left")) == -1.0,
-		"239(3): door flow is a NO-OP without a lobby (no flip, no blocker, no tween, no settle)")
+	# Pin 3 (issue #281): the lobby door flow is deleted entirely.
+	_assert(not annex.has_method("set_lobby_doors")
+		and not annex.has_method("_apply_lobby_doors"),
+		"281(3): lobby door flow deleted with the Act 1 train")
 	# Pin 4: the gold ring stands at the cab doorway here.
 	_assert((st.get("_ring") as Node3D).position == Vector3(-1.5, 0.06, -3.6),
 		"239(4): the ring stands at the cab doorway in a linear hub")
 	_assert(str(st.get("_depart_theme")) == "misty_docks",
 		"201 linear: the lever is armed with the successor from the start")
-	_assert(str(st.depart_prompt_text()) == "Depart for Misty Docks",
-		"201 linear (fork 2): the lever prompt names the successor, at the moment of use")
 	# Jesse 2026-10-27 (#227): the physical lever is retired
 	# in a linear hub — the walk-in cab's button carries the
 	# fork-2 prompt instead, and the cab doors stand open.
@@ -6048,16 +5717,12 @@ func _test_act1_axis_201() -> void:
 		"227: the button refuses while a living player is outside the cab")
 	_assert(bool(st.record_cab_depart(10, [10, 11], [])["ok"]),
 		"227: the button departs when every living player is inside")
-	st.set("_depart_requested", false)  # the cab pin latched it; the lever-core pin below drives the same latch
-	_assert(not bool(st.record_vote(10, "dungeon", [10, 11])["ok"]),
-		"201 linear: votes are refused (bypassed, not deleted)")
-	_assert((st.get("votes") as Dictionary).is_empty() and not bool(st.get("_timer_running")),
-		"201 linear: no vote recorded, the 45s timer never starts")
+	st.set("_depart_requested", false)  # the cab pin above latched it; drive the completion now
 	var captured: Array = []
 	st.departure_resolved.connect(func(tid): captured.append(tid))
-	_assert(bool(st.record_depart(10, [10, 11])["ok"]), "201 linear: the lever pull is accepted")
+	_assert(bool(st.record_cab_depart(10, [10, 11], [])["ok"]), "281 linear: the cab button pull is accepted")
 	st._complete_departure()
-	_assert(captured == ["misty_docks"], "201 linear: the departure resolves to the successor")
+	_assert(captured == ["misty_docks"], "281 linear: the departure resolves to the successor")
 	holder.queue_free()
 
 	# B1. The Vault door with the gate CLOSED: built, invisible, refused.
@@ -6126,13 +5791,12 @@ func _test_act1_axis_201() -> void:
 	_assert(str(ste.linear_destination()) == "warlord",
 		"239(a): the fixture departs to Warlord's")
 	_assert(annex_e.find_children("Lobby*", "", true, false).is_empty()
-		and annex_e.get_node_or_null("DepartLever") == null
-		and not bool(annex_e.get("_has_lobby")),
+		and annex_e.get_node_or_null("DepartLever") == null,
 		"239(a): the hub departing TO Warlord's has NO lobby and NO lever (current-hub reading)")
 	holder_e.queue_free()
 
-	# C. The Warlord hub: the axis is open (step 5) but the interim
-	# owns departures FROM Warlord — the board flow stands.
+	# C. The Warlord hub (issue #281): no board, no lobby, no
+	# lever, no departure — the clear and the reveal are the exit.
 	DungeonScript.set("act1_step", 5)
 	DungeonScript.set("vault_gate_open", false)
 	StationScript.set("next_level_number", 6)
@@ -6147,19 +5811,16 @@ func _test_act1_axis_201() -> void:
 	stw.position = annex_w.hall_center()
 	holder_w.add_child(stw)
 	_assert(not bool(stw.call("_linear_mode")),
-		"201 interim: the Warlord hub is NOT in linear mode (section 10)")
-	_assert(stw.get_node_or_null("DepartureBoard") != null,
-		"201 interim: the board stands in the Warlord hub, as the interim requires")
-	_assert(bool(stw.record_vote(10, "village", [10])["ok"]),
-		"201 interim: votes record in the Warlord hub (legacy flow intact)")
-	# Issue #239 pin (b): Warlord's OWN hub keeps lobby + lever,
-	# and its ring keeps the lobby-doorway spot.
-	_assert(bool(annex_w.get("_has_lobby"))
-		and not annex_w.find_children("Lobby*", "", true, false).is_empty()
-		and annex_w.get_node_or_null("DepartLever") != null,
-		"239(b): Warlord's hub keeps its lobby and depart lever")
-	_assert((stw.get("_ring") as Node3D).position == Vector3(-1, 0.06, 3.0),
-		"239(4): the ring keeps the lobby-doorway spot at Warlord's")
+		"281: the Warlord hub is NOT in linear mode")
+	_assert(stw.get_node_or_null("DepartureBoard") == null,
+		"281: no departure board in the Warlord hub (interim retired)")
+	_assert(not bool(stw.record_cab_depart(10, [10], [])["ok"]),
+		"281: no cab departure from Warlord's hub")
+	_assert(annex_w.find_children("Lobby*", "", true, false).is_empty()
+		and annex_w.get_node_or_null("DepartLever") == null,
+		"281: Warlord's hub has no lobby and no depart lever")
+	_assert((stw.get("_ring") as Node3D).position == Vector3(-1.5, 0.06, -3.6),
+		"281(4): the ring stands at the cab doorway at Warlord's too")
 	holder_w.queue_free()
 
 	# Restore the snapshotted statics.
@@ -6396,7 +6057,7 @@ func _test_elevator_cab_201() -> void:
 	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
 	_assert(dsrc.contains("static var arrived_by_elevator"),
 		"201s2: dungeon carries the elevator arrival flag")
-	_assert(dsrc.contains("elif arrived_by_elevator:"),
+	_assert(dsrc.contains("if arrived_by_elevator:"),
 		"201s2: dungeon skips its beat for cab arrivals")
 	_assert(dsrc.contains("announce(theme.display_name,"),
 		"201s2: Act 1 direct entry announces the name alone (fork 4)")
@@ -6404,12 +6065,12 @@ func _test_elevator_cab_201() -> void:
 	_assert(bpos > 0, "201s2: boarding handler found")
 	var bblock := dsrc.substr(bpos, 6000)
 	_assert(bblock.contains("elevator_cab.tscn"), "201s2: boarding can load the cab scene")
-	_assert(bblock.contains("train_interior.tscn"), "201s2: boarding keeps the train for legacy")
-	_assert(bblock.contains("var to_cab := Dungeon.act1_step >= 0"),
-		"201s2: vehicle choice keyed on the destination's axis state")
+	_assert(not bblock.contains("train_interior.tscn"), "281: boarding never loads the Act 1 train")
+	_assert(not bblock.contains("to_cab"),
+		"281: no vehicle choice — the cab is the only vehicle")
 	var nmsrc := FileAccess.get_file_as_string("res://scripts/autoload/network_manager.gd")
-	_assert(nmsrc.contains("func load_station(level_number: int, cab: bool = false)"),
-		"201s2: station-resume RPC carries the vehicle")
+	_assert(nmsrc.contains("func load_station(level_number: int)"),
+		"281: station-resume RPC takes no vehicle (always the cab)")
 	_assert(nmsrc.contains("elevator_cab.tscn"),
 		"201s2: continues resume Act 1 runs in the cab")
 
@@ -6422,7 +6083,6 @@ func _test_elevator_cab_201() -> void:
 	var holder1 := Node3D.new()
 	root.add_child(holder1)
 	var annex_p: Variant = AnnexScript.build(holder1, plan1, layout1)
-	_assert(annex_p._plain_hub, "201s2: annex is plain in an Act 1 hub")
 	_assert(annex_p.find_children("Lobby*", "", true, false).is_empty(),
 		"239: the plain hub has no lobby AT ALL — the room itself is gone")
 	_assert(annex_p.find_children("LobbyStrap*", "", true, false).is_empty(),
@@ -6435,21 +6095,14 @@ func _test_elevator_cab_201() -> void:
 		"201s2: no luggage racks or bags in the plain waiting room")
 	_assert(annex_p.find_children("LobbyBench*", "", true, false).is_empty(),
 		"239: waiting-room benches are lobby furniture — they go with the room")
-	var asrc := FileAccess.get_file_as_string("res://scripts/station/station_annex.gd")
-	_assert(asrc.contains('sfx("door_open" if open else "door_close")'),
-		"201s2: plain hub doors use the neutral cues")
-	_assert(asrc.contains('sfx("train_door_open" if open else "train_door_close")'),
-		"201s2: legacy hub doors keep the train cues")
 	DungeonScript.set("act1_step", -1)
 	var layout2: Variant = ProcGenScript.generate(theme_v, 777)
 	var plan2: Dictionary = AnnexScript.plan(777, layout2)
 	var holder2 := Node3D.new()
 	root.add_child(holder2)
 	var annex_l: Variant = AnnexScript.build(holder2, plan2, layout2)
-	_assert(not annex_l._plain_hub, "201s2: annex keeps car dressing in a legacy hub")
-	_assert(not annex_l.find_children("LobbyStrap*", "", true, false).is_empty()
-		and not annex_l.find_children("LobbyWindow*", "", true, false).is_empty(),
-		"201s2: legacy lobby keeps its straps + windows")
+	_assert(annex_l.find_children("Lobby*", "", true, false).is_empty(),
+		"281: axis-closed annex has no lobby either (the room is gone everywhere)")
 	holder2.queue_free()
 
 	# --- Hall re-dress (section 4): bank vs tracks, sign on/off ---
@@ -6464,7 +6117,7 @@ func _test_elevator_cab_201() -> void:
 		"201s2: elevator bank stands in the Act 1 hall")
 	_assert(st.get_node_or_null("Sleepers") == null,
 		"201s2: no tracks or sleepers in the Act 1 hall")
-	_assert(st._boarding_sign == null,
+	_assert(st.get("_boarding_sign") == null,
 		"201s2: NOW BOARDING sign not built in the Act 1 hall")
 	# The census runs over THIS station tree + the plain annex tree.
 	var census_texts: Array = []
@@ -6485,10 +6138,10 @@ func _test_elevator_cab_201() -> void:
 	st2.annex = annex_l
 	st2.current_theme_id = "village"
 	holder_s2.add_child(st2)
-	_assert(st2.get_node_or_null("Sleepers") != null
-		and st2.get_node_or_null("ElevatorBank") == null,
-		"201s2: legacy hall keeps its tracks, no bank")
-	_assert(st2._boarding_sign != null, "201s2: legacy hall keeps its sign")
+	_assert(st2.get_node_or_null("Sleepers") == null
+		and st2.get_node_or_null("ElevatorBank") != null,
+		"281: axis-closed hall stands the bank too, no tracks")
+	_assert(st2.get("_boarding_sign") == null, "281: no sign in any hall")
 	holder_s2.queue_free()
 
 	# --- Jesse 2026-10-27: Warlord's Domain is an Act 1 hub —
@@ -6503,7 +6156,6 @@ func _test_elevator_cab_201() -> void:
 	var holder3 := Node3D.new()
 	root.add_child(holder3)
 	var annex_w: Variant = AnnexScript.build(holder3, plan3, layout3)
-	_assert(annex_w._plain_hub, "201s2: annex is plain in the Warlord hub (Jesse 2026-10-27)")
 	_assert(annex_w.find_children("LobbyRack*", "", true, false).is_empty()
 		and annex_w.find_children("LobbyWindow*", "", true, false).is_empty()
 		and annex_w.find_children("LobbyStrap*", "", true, false).is_empty(),
@@ -6577,6 +6229,149 @@ func _test_elevator_cab_201() -> void:
 	CabScript.set("ride_seconds", 8.0)
 	print("[Playtest] Elevator cab test done.")
 
+
+
+## Issue #281: the Act 1 train is removed — no departure board,
+## no vote, no lever, no lobby, no hub ride. The elevator cab is
+## the only vehicle; axis-closed hubs arm the rotation default;
+## Warlord's hub and revealed runs arm nothing. The Act 2 world
+## train (train_interior's world half) stays intact.
+func _test_act1_train_removed_281() -> void:
+	print("[Playtest] Act 1 train removed (issue #281)...")
+	var DungeonScript: GDScript = load("res://scripts/dungeon/dungeon.gd")
+	var StationScript: GDScript = load("res://scripts/station/station.gd")
+	var AnnexScript: GDScript = load("res://scripts/station/station_annex.gd")
+	var ProcGenScript: GDScript = load("res://scripts/procgen/procgen.gd")
+
+	# --- The files are gone.
+	_assert(not ResourceLoader.exists("res://scripts/station/departure_board.gd"),
+		"281: departure_board.gd deleted")
+	_assert(not ResourceLoader.exists("res://scripts/station/depart_lever.gd"),
+		"281: depart_lever.gd deleted")
+
+	# --- Station: no vote/timer/lever/ride surface remains.
+	var ssrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
+	for needle in ["func record_vote", "func cast_vote", "func sync_votes",
+			"func resolve_destination", "func depart(", "func pull_aboard",
+			"func play_departure_ride", "func announce_boarding",
+			"func record_depart", "func request_depart", "func _do_ascend",
+			"DEPART_TIME", "BOARD_STARS", "DepartureBoardScript"]:
+		_assert(not ssrc.contains(needle), "281: station.gd has no " + needle)
+	_assert(ssrc.contains("func record_cab_depart"), "281: cab departure kept")
+
+	# --- Dungeon: rotation replaces the board list; boarding is cab-only.
+	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
+	_assert(not dsrc.contains("func board_destinations"), "281: board_destinations gone")
+	_assert(not dsrc.contains("arrived_by_train"), "281: arrived_by_train gone")
+	_assert(dsrc.contains("static func rotation_theme_at"), "281: rotation_theme_at exists")
+	var bpos := dsrc.find("func board_train_interior")
+	var bblock := dsrc.substr(bpos, 6000)
+	_assert(bblock.contains("elevator_cab.tscn"), "281: boarding loads the cab")
+	_assert(not bblock.contains("train_interior.tscn"), "281: boarding never loads the train")
+
+	# --- Rotation values (THEME_ORDER + apex swap).
+	_assert(str(DungeonScript.rotation_theme_at(1)) == "village", "281: rotation 1 -> village")
+	_assert(str(DungeonScript.rotation_theme_at(5)) == "warlord", "281: rotation 5 -> warlord")
+	_assert(str(DungeonScript.rotation_theme_at(10)) == "warlord", "281: rotation 10 -> warlord")
+	_assert(str(DungeonScript.rotation_theme_at(15)) == "apex", "281: rotation 15 -> apex (cycle 3)")
+	_assert(str(DungeonScript.rotation_theme_at(6)) == "village", "281: rotation 6 -> village")
+
+	# --- Display names still resolve from the theme files.
+	_assert(str(StationScript.theme_display_name("village")) == "Village Outskirts",
+		"281: village display name")
+	_assert(str(StationScript.theme_display_name("warlord")) == "Warlord's Domain",
+		"281: warlord display name")
+
+	# --- NetworkManager: continues land in the cab.
+	var nmsrc := FileAccess.get_file_as_string("res://scripts/autoload/network_manager.gd")
+	_assert(nmsrc.contains("func load_station(level_number: int)"),
+		"281: load_station takes no vehicle")
+	var lpos := nmsrc.find("func load_station")
+	_assert(nmsrc.substr(lpos, 800).contains("elevator_cab.tscn"),
+		"281: load_station resumes in the cab")
+
+	# --- HUD: popup + station timer gone; the flag stays false.
+	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
+	for needle in ["func open_destination_popup", "func close_destination_popup",
+			"func refresh_destination_popup", "func show_station_timer",
+			"func show_now_boarding"]:
+		_assert(not hsrc.contains(needle), "281: hud.gd has no " + needle)
+	_assert(hsrc.contains("var dest_popup_open"), "281: dest_popup_open flag kept for input gates")
+
+	# --- Player: no reading mode, no board/lever interact groups.
+	var psrc := FileAccess.get_file_as_string("res://scripts/player/player.gd")
+	for needle in ["func enter_reading", "func exit_reading", "_reading_board",
+			'"departure_board"', '"depart_lever"']:
+		_assert(not psrc.contains(needle), "281: player.gd has no " + needle)
+
+	# --- Train interior: hub ride gone, world ride intact.
+	var isrc := FileAccess.get_file_as_string("res://scripts/station/train_interior.gd")
+	for needle in ["func begin_arrival", "func do_disembark(", "func request_ride_state",
+			"func ride_state_sync", "RIDE_SECONDS", "func scrub_passenger"]:
+		_assert(not isrc.contains(needle), "281: train_interior.gd has no " + needle)
+	_assert(isrc.contains("func do_world_disembark"), "281: world disembark kept")
+	_assert(isrc.contains("func apply_world_departure"), "281: world departure kept")
+	_assert(isrc.contains("func _apply_ride_started"), "281: shared ride presentation kept")
+
+	# --- Annex: no lobby build/doors.
+	var asrc := FileAccess.get_file_as_string("res://scripts/station/station_annex.gd")
+	for needle in ["func _build_lobby", "func set_lobby_doors", "func lobby_bounds"]:
+		_assert(not asrc.contains(needle), "281: station_annex.gd has no " + needle)
+
+	# --- Behavior: axis-closed hub arms the rotation default and
+	# departs by cab; Warlord's hub arms nothing; revealed refuses.
+	var snap_step = DungeonScript.get("act1_step")
+	var snap_next = StationScript.get("next_level_number")
+	var snap_rev = DungeonScript.get("revealed")
+	var theme_v: Resource = load("res://data/levels/theme_village.tres")
+	var layout = ProcGenScript.generate(theme_v, 777)
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var annex = AnnexScript.build(holder, AnnexScript.plan(777, layout), layout)
+	_assert(annex.find_children("Lobby*", "", true, false).is_empty(),
+		"281: built annex has no lobby nodes")
+	DungeonScript.set("act1_step", -1)
+	DungeonScript.set("revealed", false)
+	StationScript.set("next_level_number", 8)
+	var st = StationScript.new()
+	st.dungeon = holder
+	st.annex = annex
+	st.current_theme_id = "village"
+	holder.add_child(st)
+	_assert(st.get_node_or_null("ElevatorBank") != null, "281: bank stands in the axis-closed hub")
+	_assert(st.get_node_or_null("DepartureBoard") == null, "281: no board in the axis-closed hub")
+	_assert(st.get_node_or_null("Sleepers") == null, "281: no sleepers in the axis-closed hub")
+	_assert(str(st.get("_depart_theme")) == "depths",
+		"281: axis-closed hub arms the rotation default (level 8 -> depths)")
+	_assert(bool(st.record_cab_depart(10, [10], [])["ok"]),
+		"281: axis-closed hub departs by cab")
+	var stw = StationScript.new()
+	stw.dungeon = holder
+	stw.annex = annex
+	stw.current_theme_id = "warlord"
+	holder.add_child(stw)
+	_assert(not bool(stw.get("_departing")), "281: Warlord's hub arms no departure")
+	var wres: Dictionary = stw.record_cab_depart(10, [10], [])
+	_assert(not bool(wres.get("ok", true)) and str(wres.get("reason", "")) == "not_linear",
+		"281: Warlord's hub refuses cab departure")
+	DungeonScript.set("revealed", true)
+	var strv = StationScript.new()
+	strv.dungeon = holder
+	strv.annex = annex
+	strv.current_theme_id = "village"
+	holder.add_child(strv)
+	_assert(not bool(strv.get("_departing")), "281: revealed run arms no departure")
+	var rres: Dictionary = strv.record_cab_depart(10, [10], [])
+	_assert(not bool(rres.get("ok", true)) and str(rres.get("reason", "")) == "not_linear",
+		"281: revealed run refuses cab departure")
+	DungeonScript.set("act1_step", snap_step)
+	DungeonScript.set("revealed", snap_rev)
+	StationScript.set("next_level_number", snap_next)
+	# Immediate free, NOT queue_free: the annex's collision bodies
+	# at the origin would otherwise linger into later sections
+	# (the 210B shadow-step raycast hit the cab body).
+	holder.free()
+	print("[Playtest] Act 1 train removed done.")
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
 # ProceduralSkyMaterial, driven by LevelTheme fields whose defaults
@@ -6879,7 +6674,7 @@ func _test_reveal_203() -> void:
 	s_open.queue_free()
 	s_sup.queue_free()
 
-	# 9. The retired machinery: a revealed run's votes are
+	# 9. The retired machinery: a revealed run's departures are
 	# refused at the station, and the dungeon's departure
 	# handler carries the revealed gate in source.
 	var StationRes := load("res://scripts/station/station.gd")
@@ -6888,9 +6683,9 @@ func _test_reveal_203() -> void:
 	var saved_step: int = DungeonScript.get("act1_step")
 	DungeonScript.set("act1_step", -1) # axis closed: the linear gate stays out of the way
 	DungeonScript.set("revealed", true)
-	var res: Dictionary = st.call("record_vote", 1, "village")
-	_assert(str(res.get("reason", "")) == "revealed",
-		"203: a revealed run's votes are refused (got %s)" % str(res))
+	var res: Dictionary = st.call("record_cab_depart", 1, [1], [])
+	_assert(str(res.get("reason", "")) == "not_linear",
+		"281: a revealed run's cab departures are refused (got %s)" % str(res))
 	st.queue_free()
 	DungeonScript.set("act1_step", saved_step)
 	var dsrc: String = FileAccess.get_file_as_string(
@@ -13338,10 +13133,11 @@ func _test_annex_departure() -> void:
 	var p_save := h.find("save_multiplayer_run")
 	var p_solo := h.find("SaveManager.save_run")
 	var p_hop := h.find("board_train_interior")
-	_assert(p_ride > 0 and p_wait > 0 and p_save > 0 and p_hop > 0,
-		"departure: ride + wait + save + interior boarding all present")
-	_assert(p_ride < p_wait and p_wait < p_save and p_save < p_hop,
-		"departure: ride before wait before save before boarding")
+	_assert(p_ride > 0 and p_save > 0 and p_hop > 0,
+		"departure: confiscation + save + cab boarding all present")
+	_assert(p_wait == -1, "281: no 3.5s annex-ride wait (the ride leg is gone)")
+	_assert(p_ride < p_save and p_save < p_hop,
+		"departure: confiscation before save before boarding")
 	_assert(p_solo > p_save, "departure: solo save fallback present")
 	_assert(h.contains("set_deepest_cycle"), "departure: cycle recorded at departure")
 	_assert(h.contains("check_achievements"), "departure: achievements checked")
@@ -13363,12 +13159,13 @@ func _test_annex_departure() -> void:
 	_assert(hop.contains("Dungeon.next_seed = new_seed"), "boarding: sets next seed")
 	_assert(hop.contains("Dungeon.next_level_number = new_level"), "boarding: sets next level")
 	_assert(hop.contains("passenger_classes = classes"), "boarding: hands off the roster")
-	_assert(hop.contains("train_interior.tscn"), "boarding: loads the interior scene")
+	_assert(hop.contains("elevator_cab.tscn") and not hop.contains("train_interior.tscn"),
+		"281: boarding loads the elevator cab only")
 	_assert(hop.contains("NetworkManager.server_peer_id"), "boarding: server-sender check")
 
 	# 3b. Interior exit (do_disembark, issue #3 Phase 3, local since #92):
 	# state capture, dungeon scene load via the background-loaded packed scene.
-	var isrc := FileAccess.get_file_as_string("res://scripts/station/train_interior.gd")
+	var isrc := FileAccess.get_file_as_string("res://scripts/station/elevator_cab.gd")
 	var lv_start := isrc.find("func do_disembark")
 	_assert(lv_start > 0, "interior: do_disembark exists")
 	var lv := isrc.substr(lv_start, 900)
@@ -13380,31 +13177,14 @@ func _test_annex_departure() -> void:
 	var ride_start := dsrc.find("func begin_annex_departure")
 	_assert(ride_start > 0, "departure: ride rpc exists")
 	var ride := dsrc.substr(ride_start, 1400)
-	_assert(ride.contains("play_departure_ride"), "ride rpc: delegates to station")
+	_assert(not ride.contains("play_departure_ride"), "281: no annex ride delegation")
 	_assert(ride.contains("supermarket_loot"), "ride: confiscates supermarket loot on exit")
-
-	# 5. Station ride order: whistle -> pull aboard -> fade -> chug + rumble.
-	var pr_start := ssrc.find("func play_departure_ride")
-	_assert(pr_start > 0, "station: play_departure_ride exists")
-	var pr := ssrc.substr(pr_start, 900)
-	var q_w := pr.find("train_whistle")
-	var q_pull := pr.find("pull_aboard")
-	var q_fade := pr.find("fade_out")
-	var q_chug := pr.find("train_chug")
-	var q_rumble := pr.find("\"rumble\"")
-	_assert(q_w > 0 and q_pull > 0 and q_fade > 0 and q_chug > 0 and q_rumble > 0,
-		"ride: whistle + aboard + fade + chug + rumble present")
-	_assert(q_w < q_pull and q_pull < q_fade and q_fade < q_chug,
-		"ride: whistle -> aboard -> fade -> chug")
 
 	# 6. Arrival (dungeon entry): fade in + NOW ARRIVING banner + brake.
 	_assert(dsrc.contains("fade_in(1.5)"), "arrival: fade_in on entry")
-	_assert(dsrc.contains('"NOW ARRIVING: %s"'), "arrival: banner text")
-	_assert(dsrc.contains("train_brake"), "arrival: brake sfx")
+	_assert(not dsrc.contains('"NOW ARRIVING: %s"'), "281: arrival banner is the name alone")
+	_assert(not dsrc.contains('sfx("train_brake")'), "281: no brake on dungeon entry")
 
-	# 7. Boarding spots: helper exists, spots converted to global coords.
-	_assert(dsrc.contains("func _boarding_spots"), "departure: boarding spots helper")
-	_assert(dsrc.contains("to_global"), "departure: spots are global")
 
 
 func _test_annex_forfeit() -> void:
@@ -13496,10 +13276,6 @@ func _test_annex_forfeit() -> void:
 	_assert(psrc.contains("func apply_forfeit_local"), "134: player applies its own snapshot")
 	_assert(psrc.contains("func apply_forfeit_net() -> void"), "134: forfeit signal takes no state payload")
 	_assert(dsrc.contains('child.rpc_id(pid, "apply_forfeit_net")'), "134: server sends the bare forfeit signal")
-
-	# 3. Board posts the unanimous rule.
-	var bsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	_assert(bsrc.contains('"ALL LIVING PLAYERS MUST AGREE ON A DESTINATION"'), "board shows the unanimity hint")
 
 	# 4. Issue #134 behavioral: the rollback target is the peer's OWN
 	# capture. A guest-shaped player (rich entry state, starter weapon
@@ -13624,7 +13400,6 @@ func _test_train_interior() -> void:
 func _test_train_ride() -> void:
 	print("[Playtest] Train ride phase 3 (25s ride, arrival, disembark)...")
 	var InteriorScript := load("res://scripts/station/train_interior.gd")
-	_assert(InteriorScript.RIDE_SECONDS == 25.0, "ride: 25s ride length")
 
 	var car = InteriorScript.new()
 	car._build_car()
@@ -13686,22 +13461,22 @@ func _test_train_ride() -> void:
 
 	# Wiring (source): background load, arrival beat, disembark hop.
 	var isrc := FileAccess.get_file_as_string("res://scripts/station/train_interior.gd")
-	_assert(isrc.contains("load_threaded_request(DUNGEON_SCENE)"), "ride: dungeon background-loaded")
+	_assert(isrc.contains("load_threaded_request(Dungeon.WORLD_SCENE)"), "281: world scene background-loaded")
 	_assert(not isrc.contains("func leave_interior"), "ride: placeholder leave_interior gone")
-	var apos := isrc.find("func begin_arrival")
-	_assert(apos > 0, "ride: begin_arrival exists")
+	var apos := isrc.find("func _apply_arrival")
+	_assert(apos > 0, "281: _apply_arrival exists (world arrival beat)")
 	var ablock := isrc.substr(apos, 1500)
 	_assert(ablock.contains('sfx("train_brake")'), "ride: brake screech at arrival")
 	_assert(ablock.contains("NOW ARRIVING: "), "ride: arrival banner in the car")
 	_assert(ablock.contains("open_doors()"), "ride: doors open at arrival")
 	_assert(ablock.contains("_platform_root.visible = true"), "ride: platform revealed")
 	_assert(ablock.contains("_door_blocker.queue_free()"), "ride: doorway unblocked")
-	var dpos := isrc.find("func do_disembark")
-	_assert(dpos > 0, "ride: do_disembark exists")
+	var dpos := isrc.find("func do_world_disembark")
+	_assert(dpos > 0, "281: do_world_disembark exists")
 	var dblock := isrc.substr(dpos, 1200)
-	_assert(dblock.contains("Dungeon.spawn_in_annex = true"), "ride: disembark flags annex spawn")
-	_assert(dblock.contains("Dungeon.arrived_by_train = true"), "ride: disembark flags train arrival")
-	_assert(dblock.contains("load_threaded_get(DUNGEON_SCENE)"), "ride: disembark uses preloaded scene")
+	_assert(dblock.contains("Dungeon.train_disembark_station = station_key"), "281: world disembark records the station")
+	_assert(dblock.contains("Dungeon.saved_player_state = me.get_state()"), "281: world disembark captures state")
+	_assert(dblock.contains("load_threaded_get(") and dblock.contains("Dungeon.WORLD_SCENE"), "281: world disembark uses preloaded world scene")
 	_assert(dblock.contains("change_scene_to_packed"), "ride: disembark swaps to packed scene")
 	# Amendment 2 (issue #248 C2): no skip surface remains
 	# in the interior's source — no lever class, no label,
@@ -13717,9 +13492,9 @@ func _test_train_ride() -> void:
 	# Dungeon side (source): annex spawn + single arrival beat.
 	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
 	_assert(dsrc.contains("static var spawn_in_annex"), "ride: dungeon spawn_in_annex static")
-	_assert(dsrc.contains("static var arrived_by_train"), "ride: dungeon arrived_by_train static")
+	_assert(not dsrc.contains("arrived_by_train"), "281: arrived_by_train gone")
 	_assert(dsrc.contains("func _annex_spawn_spots"), "ride: annex spawn spots helper")
-	_assert(dsrc.contains("if arrived_by_train:"), "ride: train arrival skips double brake/banner")
+	_assert(dsrc.contains("if arrived_by_elevator:"), "281: cab arrival skips the entry beat")
 	_assert(dsrc.contains("InteriorScript.ride_active = false"), "ride: fresh trip resets ride state")
 
 	# HUD + player wiring (source).
@@ -13728,79 +13503,6 @@ func _test_train_ride() -> void:
 	var psrc := FileAccess.get_file_as_string("res://scripts/player/player.gd")
 	_assert(psrc.contains('"skip_lever"'), "ride: skip lever in player interact groups")
 
-
-## Issue #135: a client whose car finished loading after the server's
-## one-shot ride_started / begin_arrival broadcasts pulls the live ride
-## state from the server and applies the answer. The old _ready
-## late-apply read the ride_active static, which is never true on a
-## client at _ready time — the pull replaces it.
-func _test_train_ride_state_sync() -> void:
-	print("[Playtest] Train ride-state sync (issue #135)...")
-	var InteriorScript := load("res://scripts/station/train_interior.gd")
-
-	# Fixture: a car in its sealed pre-ride state (doors locked by the
-	# boarding static, disembark zone dormant) — the late loader's car.
-	InteriorScript.doors_locked = true
-	var car = InteriorScript.new()
-	car._build_car()
-	car._build_scenery()
-	car._build_platform()
-	car._build_disembark_zone()
-	_assert(not car._arrived and not car._doors_open, "135: late car starts sealed")
-	_assert(not car._disembark_area.monitoring, "135: late car zone dormant")
-
-	# The pull's answer after the ride ended: arrival applies in full.
-	car._apply_ride_state(true, false, "Village Outskirts", 0.0)
-	_assert(car._arrived, "135: sync (arrived) applies arrival")
-	_assert(not InteriorScript.doors_locked, "135: sync (arrived) unlocks the doors")
-	_assert(car._doors_open, "135: sync (arrived) opens the doors")
-	_assert(car._disembark_area.monitoring, "135: sync (arrived) arms the disembark zone")
-	_assert(car._door_blocker == null, "135: sync (arrived) clears the door blocker")
-
-	# Applied twice = the same end state (the broadcast AND a sync
-	# reply both landing on a healthy client must not double-apply).
-	car._apply_arrival()
-	car._apply_ride_state(true, false, "Village Outskirts", 0.0)
-	_assert(car._arrived and car._doors_open and car._disembark_area.monitoring,
-		"135: arrival applied twice ends in the same state")
-	car.free()
-
-	# The pull's answer mid-ride: the ride applies with the server's clock.
-	var car2 = InteriorScript.new()
-	car2._build_car()
-	car2._build_dressing()
-	car2._build_scenery()
-	car2._build_platform()
-	car2._build_disembark_zone()
-	car2._apply_ride_state(false, true, "Dungeon Depths", 7.5)
-	_assert(car2._riding, "135: sync (riding) starts the ride locally")
-	_assert(absf(car2._ride_left - 7.5) < 0.001, "135: sync (riding) takes the server's clock")
-	_assert(car2._scenery_root.visible, "135: sync (riding) shows the scenery")
-	car2.free()
-
-	# Wiring (source): _ready pulls; the server answers the requester only.
-	var isrc := FileAccess.get_file_as_string("res://scripts/station/train_interior.gd")
-	_assert(isrc.contains("func request_ride_state"), "135: ride-state request exists")
-	_assert(isrc.contains("func ride_state_sync"), "135: ride-state sync exists")
-	_assert(isrc.contains('rpc_id(sender, "ride_state_sync"'), "135: server answers the requester only")
-	_assert(isrc.contains("_apply_ride_state(arrived, riding, dest_name, seconds_left)"),
-		"135: sync handler delegates to the testable application")
-	var rpos := isrc.find("func _ready")
-	var rend := isrc.find("func is_riding", rpos)
-	var rblock := isrc.substr(rpos, rend - rpos)
-	_assert(rblock.contains("_pull_ride_state()"), "135: _ready pulls the ride state")
-	_assert(not rblock.contains("if ride_active:"), "135: dead static late-apply gone from _ready")
-	# Leave the shared statics as the section found them.
-	InteriorScript.doors_locked = false
-	InteriorScript.ride_seconds = 25.0
-	InteriorScript.ride_dest_name = ""
-	print("[Playtest] Train ride-state sync done")
-
-
-## Issue #92: voluntary local disembark. Every peer walks through the open
-## car door on its own schedule; do_disembark() runs locally (no server
-## round-trip, no timers, no pulls) and the hop is instant because the
-## dungeon scene was background-loaded during the ride.
 func _test_train_disembark_fallback() -> void:
 	print("[Playtest] Train voluntary disembark (issue #92)...")
 	var isrc := FileAccess.get_file_as_string("res://scripts/station/train_interior.gd")
@@ -13809,23 +13511,19 @@ func _test_train_disembark_fallback() -> void:
 	var epos := isrc.find("func _on_disembark_body_entered")
 	_assert(epos > 0, "disembark: door handler exists")
 	var eblock := isrc.substr(epos, 600)
-	_assert(eblock.contains("do_disembark()"), "disembark: door-walk hops locally")
+	_assert(eblock.contains("do_world_disembark(world_dest_key)"), "281: door-walk hops locally (world)")
 	_assert(not eblock.contains("request_disembark"), "disembark: no server round-trip on door-walk")
 	# do_disembark is a plain local function, not an RPC.
-	var dpos := isrc.find("func do_disembark")
-	_assert(dpos > 0, "disembark: do_disembark exists")
+	var dpos := isrc.find("func do_world_disembark")
+	_assert(dpos > 0, "281: do_world_disembark exists")
 	var pre := isrc.substr(maxi(0, dpos - 120), 120)
 	_assert(not pre.contains("@rpc"), "disembark: do_disembark is not an RPC")
 	var dblock := isrc.substr(dpos, 1200)
 	_assert(dblock.contains("_disembarked_local"), "disembark: hop is idempotent")
-	_assert(dblock.contains("load_threaded_get(DUNGEON_SCENE)"), "disembark: uses the preloaded scene")
-	# Ghost scrub (Jesse 2026-10-08): the hopper RPCs scrub_passenger so its
-	# train body is freed on all peers instead of blocking the exit.
-	_assert(dblock.contains('rpc("scrub_passenger"'), "disembark: hop scrubs the passenger node")
-	_assert(isrc.contains("func scrub_passenger"), "disembark: scrub_passenger exists")
-	var spos := isrc.find("func scrub_passenger")
-	var sblock := isrc.substr(spos, 400)
-	_assert(sblock.contains("queue_free()"), "disembark: scrub frees the node")
+	_assert(dblock.contains("load_threaded_get(") and dblock.contains("Dungeon.WORLD_SCENE"), "281: uses the preloaded world scene")
+	# Issue #281: the hub ride's ghost scrub is gone with the ride
+	# (the elevator cab keeps its own scrub_passenger).
+	_assert(not isrc.contains("func scrub_passenger"), "281: hub scrub gone with the Act 1 ride")
 	# Join timeout (Jesse 2026-10-08): stuck joins must fail loudly, not hang.
 	var nmsrc := FileAccess.get_file_as_string("res://scripts/autoload/network_manager.gd")
 	_assert(nmsrc.contains("JOIN_TIMEOUT_S"), "join: timeout constant exists")
@@ -13866,8 +13564,8 @@ func _test_train_disembark_fallback() -> void:
 	_assert(not isrc.contains("func _run_disembark_window"), "disembark: server sweep removed")
 	_assert(not isrc.contains("func _run_disembark_fallback"), "disembark: self-pull fallback removed")
 	_assert(not isrc.contains("func request_disembark"), "disembark: request_disembark removed")
-	var apos := isrc.find("func begin_arrival")
-	_assert(apos > 0, "disembark: begin_arrival exists")
+	var apos := isrc.find("func _apply_arrival")
+	_assert(apos > 0, "281: _apply_arrival exists")
 	var ablock := isrc.substr(apos, 2000)
 	_assert(not ablock.contains("_run_disembark_window"), "disembark: arrival starts no sweep")
 	_assert(not ablock.contains("_run_disembark_fallback"), "disembark: arrival starts no fallback")
@@ -13930,228 +13628,6 @@ func _test_train_dressing() -> void:
 	_assert(rpos > 0, "dress: ride-start hook exists")
 	_assert(isrc.substr(rpos, 400).contains("apply_dressing(ride_theme_id)"),
 		"dress: ride start applies destination dressing")
-
-
-func _test_depart_flow() -> void:
-	print("[Playtest] Depart flow (issue #93 Phase 3: lever -> doors -> ride)...")
-	var StationScript := load("res://scripts/station/station.gd")
-	var AnnexScript: GDScript = load("res://scripts/station/station_annex.gd")
-	var ProcGenScript: GDScript = load("res://scripts/procgen/procgen.gd")
-	var living := [10, 11, 12]
-	var st = StationScript.new()
-	root.add_child(st)
-	var captured := []
-	st.departure_resolved.connect(func(tid): captured.append(tid))
-
-	# Depart lever is idle before a unanimous vote resolves.
-	_assert(not bool(st.record_depart(10, living)["ok"]), "depart: rejected while idle")
-	_assert(captured.is_empty(), "depart: nothing emitted while idle")
-
-	# Unanimous vote -> doors-open boarding phase, no departure yet.
-	st.votes = {10: "depths", 11: "depths", 12: "depths"}
-	st.depart(living)
-	_assert(st.get("_depart_theme") == "depths", "depart: carries the voted theme")
-	_assert(not bool(st.get("_depart_requested")), "depart: lever not yet pulled")
-	_assert(captured.is_empty(), "depart: no departure_resolved yet")
-
-	# Lever validation: non-living peer rejected, double-pull rejected.
-	_assert(not bool(st.record_depart(99, living)["ok"]), "depart: non-living rejected")
-	_assert(bool(st.record_depart(10, living)["ok"]), "depart: living player pulls lever")
-	_assert(not bool(st.record_depart(11, living)["ok"]), "depart: second pull rejected")
-	_assert(bool(st.get("_depart_requested")), "depart: depart requested")
-
-	# Completion emits departure_resolved with the voted theme.
-	st._complete_departure()
-	_assert(captured == ["depths"], "depart: completion emits departure_resolved")
-
-	# Fresh station: lever before vote resolve does nothing.
-	var st2 = StationScript.new()
-	root.add_child(st2)
-	var captured2 := []
-	st2.departure_resolved.connect(func(tid): captured2.append(tid))
-	st2.votes = {10: "village", 11: "village"}
-	st2.depart([10, 11])
-	st2._complete_departure()
-	_assert(captured2 == ["village"], "depart: vote -> lever -> departure_resolved")
-	st.queue_free()
-	st2.queue_free()
-
-	# Vote-resolve opens the lobby doors (station -> annex wiring).
-	var theme: Resource = load("res://data/levels/theme_village.tres")
-	var layout = ProcGenScript.generate(theme, 777)
-	var plan: Dictionary = AnnexScript.plan(777, layout)
-	var holder := Node3D.new()
-	root.add_child(holder)
-	var annex = AnnexScript.build(holder, plan, layout)
-	var st3 = StationScript.new()
-	root.add_child(st3)
-	st3.annex = annex
-	_assert(not annex.doors_open, "depart: doors closed before vote resolve")
-	st3.votes = {10: "dungeon", 11: "dungeon"}
-	st3.depart([10, 11])
-	_assert(annex.doors_open, "depart: vote resolve opens lobby doors")
-	# Lever pull closes the doors for the ride.
-	st3.record_depart(10, [10, 11])
-	st3._apply_depart_close()
-	_assert(not annex.doors_open, "depart: lever pull closes lobby doors")
-	holder.queue_free()
-	st3.queue_free()
-
-	# Departure SFX triggers (sound audit, retargeted): all_aboard on the
-	# doors-open banner, board_chime on a successful lever pull, door_lock
-	# when the doors shut for departure, vote_cast on voting.
-	var SoundScript := load("res://scripts/audio/sound_synth.gd")
-	for sfx in ["all_aboard", "board_chime", "door_lock", "vote_cast"]:
-		_assert(SoundScript.call(sfx) is AudioStreamWAV, "depart sfx builds: %s" % sfx)
-	var ssrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	var ab_pos := ssrc.find("func announce_boarding")
-	_assert(ab_pos > 0 and ssrc.substr(ab_pos, 400).contains('sfx("all_aboard")'),
-		"sfx: all_aboard in announce_boarding")
-	var rd_pos := ssrc.find("func request_depart")
-	_assert(rd_pos > 0 and ssrc.substr(rd_pos, 700).contains('sfx("board_chime")'),
-		"sfx: board_chime on request_depart success")
-	var cd_pos := ssrc.find("func _complete_departure")
-	_assert(cd_pos > 0 and ssrc.substr(cd_pos, 300).contains('sfx("door_lock")'),
-		"sfx: door_lock in _complete_departure")
-	var vsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	var sv_pos := vsrc.find("func set_my_vote")
-	_assert(sv_pos > 0 and vsrc.substr(sv_pos, 300).contains('sfx("vote_cast")'),
-		"sfx: vote_cast in set_my_vote")
-	# The retired 45s-window SFX trigger is gone with boarding_sync.
-	_assert(not ssrc.contains("func boarding_sync"), "retired: boarding_sync gone")
-	_assert(not ssrc.contains("func request_board"), "retired: request_board gone")
-	_assert(not ssrc.contains("func _finish_boarding"), "retired: _finish_boarding gone")
-	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
-	_assert(not hsrc.contains("func show_boarding_timer"), "retired: show_boarding_timer gone")
-	_assert(hsrc.contains("func show_now_boarding"), "hud: show_now_boarding replaces it")
-
-## Two-peer sim of the full issue #93 cycle (validation): vote -> walk into
-## lobby -> depart lever -> doors close -> departure_resolved -> arrival
-## spawns inside the new lobby -> settle opens doors -> walk out.
-func _test_lobby_full_cycle_2peer() -> void:
-	print("[Playtest] Lobby full cycle 2-peer sim (issue #93 phase 4)...")
-	var StationScript := load("res://scripts/station/station.gd")
-	var AnnexScript: GDScript = load("res://scripts/station/station_annex.gd")
-	var ProcGenScript: GDScript = load("res://scripts/procgen/procgen.gd")
-	var theme: Resource = load("res://data/levels/theme_village.tres")
-	var layout = ProcGenScript.generate(theme, 555)
-	var plan: Dictionary = AnnexScript.plan(555, layout)
-	var holder := Node3D.new()
-	root.add_child(holder)
-	var annex = AnnexScript.build(holder, plan, layout)
-	# Isolate the players group: earlier tests leave queue_free'd stragglers.
-	for n in get_nodes_in_group("players"):
-		n.remove_from_group("players")
-	# Two living peers.
-	var p1 := FakeLobbyPeer.new()
-	p1.set_multiplayer_authority(10)
-	var p2 := FakeLobbyPeer.new()
-	p2.set_multiplayer_authority(11)
-	root.add_child(p1)
-	root.add_child(p2)
-	p1.add_to_group("players")
-	p2.add_to_group("players")
-	var st = StationScript.new()
-	root.add_child(st)
-	st.annex = annex
-	var captured := []
-	st.departure_resolved.connect(func(tid): captured.append(tid))
-	# 1. Unanimous vote -> doors open.
-	st.votes = {10: "dungeon", 11: "dungeon"}
-	st.depart()
-	_assert(annex.doors_open, "cycle: vote resolve opens doors")
-	# 2. Both walk into the lobby (spawn spots are inside lobby bounds).
-	var bounds: AABB = annex.lobby_bounds()
-	for sp in annex.lobby_spawn_spots():
-		var s: Vector3 = sp
-		_assert(bounds.has_point(s), "cycle: lobby spawn spot inside lobby")
-	var hc: Vector3 = annex.hall_center()
-	var to_hall := func(w: Vector3) -> Vector3:
-		return annex.to_local(w) - Vector3(hc.x, 0.0, hc.z)
-	var gspots: Array = annex.lobby_spawn_spots_global()
-	p1.global_position = gspots[0]
-	p2.global_position = gspots[1]
-	_assert(bounds.has_point(to_hall.call(p1.global_position)), "cycle: peer 10 inside lobby")
-	_assert(bounds.has_point(to_hall.call(p2.global_position)), "cycle: peer 11 inside lobby")
-	# 3. Lever pull by a living peer -> doors close.
-	var res: Dictionary = st.record_depart(10)
-	_assert(bool(res.get("ok", false)), "cycle: peer 10 pulls the lever")
-	st._apply_depart_close()
-	_assert(not annex.doors_open, "cycle: doors close for departure")
-	# 4. Completion fires the ride handoff with the voted theme.
-	st._complete_departure()
-	_assert(captured == ["dungeon"], "cycle: departure_resolved(dungeon)")
-	# 5. Arrival: a fresh annex spawns both inside its lobby, doors closed.
-	var holder2 := Node3D.new()
-	root.add_child(holder2)
-	var annex2 = AnnexScript.build(holder2, plan, layout)
-	_assert(not annex2.doors_open, "cycle: arrival doors closed")
-	var spots2: Array = annex2.lobby_spawn_spots_global()
-	_assert(spots2.size() >= 2, "cycle: 2+ arrival spots")
-	var b2: AABB = annex2.lobby_bounds()
-	var hc2: Vector3 = annex2.hall_center()
-	var to_hall2 := func(w: Vector3) -> Vector3:
-		return annex2.to_local(w) - Vector3(hc2.x, 0.0, hc2.z)
-	p1.global_position = spots2[0]
-	p2.global_position = spots2[1]
-	_assert(b2.has_point(to_hall2.call(p1.global_position)), "cycle: peer 10 arrives in lobby")
-	_assert(b2.has_point(to_hall2.call(p2.global_position)), "cycle: peer 11 arrives in lobby")
-	# 6. Settle opens the doors; the doorway is walkable again.
-	annex2._process(1.1)
-	_assert(annex2.doors_open, "cycle: settle opens doors")
-	_assert(annex2.get_node_or_null("LobbyDoorBlocker") == null, "cycle: blocker freed after settle")
-	p1.remove_from_group("players")
-	p2.remove_from_group("players")
-	holder.queue_free()
-	holder2.queue_free()
-	st.queue_free()
-	p1.queue_free()
-	p2.queue_free()
-
-
-## Disconnect mid-boarding must not soft-lock: a peer inside the lobby drops,
-## the remaining peer can still pull the lever and depart. Also: unanimity
-## ignores stale votes from non-living peers.
-func _test_disconnect_mid_boarding() -> void:
-	print("[Playtest] Disconnect mid-boarding (issue #93 phase 4)...")
-	var StationScript := load("res://scripts/station/station.gd")
-	var p1 := FakeLobbyPeer.new()
-	p1.set_multiplayer_authority(10)
-	var p2 := FakeLobbyPeer.new()
-	p2.set_multiplayer_authority(11)
-	for n in get_nodes_in_group("players"):
-		n.remove_from_group("players")
-	root.add_child(p1)
-	root.add_child(p2)
-	p1.add_to_group("players")
-	p2.add_to_group("players")
-	var st = StationScript.new()
-	root.add_child(st)
-	_assert(st._living_peer_ids().size() == 2, "disc: 2 living peers")
-	# Vote resolves while both are present.
-	st.votes = {10: "depths", 11: "depths"}
-	st.depart()
-	_assert(bool(st.get("_departing")), "disc: vote resolved, departing")
-	# Peer 11 disconnects mid-boarding: server despawns their node.
-	p2.get_parent().remove_child(p2)
-	p2.queue_free()
-	var living: Array = st._living_peer_ids()
-	_assert(living == [10], "disc: leaver no longer living")
-	# The remaining peer pulls the lever: no soft-lock.
-	var res: Dictionary = st.record_depart(10)
-	_assert(bool(res.get("ok", false)), "disc: remaining peer departs")
-	# Stale votes from the leaver can't block the NEXT vote's unanimity.
-	st.votes = {10: "village", 11: "depths"}
-	_assert(StationScript.resolve_destination(st.votes, [10]) == "village",
-		"disc: unanimity ignores leaver's stale vote")
-	# Disconnect DURING voting: unanimity needs only the survivors.
-	var st2 = StationScript.new()
-	root.add_child(st2)
-	_assert(StationScript.resolve_destination({10: "dungeon"}, [10]) == "dungeon",
-		"disc: survivor alone reaches unanimity")
-	st.queue_free()
-	st2.queue_free()
-	p1.queue_free()
 
 func _test_bake_integrity() -> void:
 	print("[Playtest] Pregenerated bake integrity (#138)...")
@@ -16735,10 +16211,10 @@ func _test_station_phase1() -> void:
 	_assert(not ResourceLoader.exists("res://scenes/station/station.tscn"), "standalone station.tscn removed")
 	var ssrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
 	_assert(ssrc.contains("static var next_level_number"), "Station.next_level_number handoff")
-	_assert(ssrc.contains("func depart"), "station depart() exists")
+	_assert(not ssrc.contains("func depart("), "281: vote depart() gone")
 	_assert(not ssrc.contains("func leave_station"), "leave_station RPC removed")
-	_assert(ssrc.contains("func pull_aboard"), "pull_aboard RPC exists")
-	_assert(ssrc.contains("DEPART_TIME := 45.0"), "45s departure timer")
+	_assert(not ssrc.contains("func pull_aboard"), "281: pull_aboard gone")
+	_assert(not ssrc.contains("DEPART_TIME"), "281: 45s departure timer gone")
 	_assert(not ssrc.contains("func _build_station("), "standalone _build_station removed")
 	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
 	_assert(not dsrc.contains("func go_to_station"), "go_to_station removed")
@@ -16753,89 +16229,10 @@ func _test_station_phase1() -> void:
 	_assert(dsrc.contains("next_level_number = level_number + 1"), "dungeon hands off next level to station")
 	_assert(dsrc.contains("func complete_level_objective"), "level objective completion kept")
 	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
-	_assert(hsrc.contains("func show_station_timer"), "show_station_timer exists")
+	_assert(not hsrc.contains("func show_station_timer"), "281: show_station_timer gone")
 	_assert(hsrc.contains("func hide_station_timer"), "hide_station_timer exists")
 	_assert(not hsrc.contains("func show_station_mode"), "show_station_mode removed")
 	_assert(hsrc.contains("Station.next_level_number"), "save&quit is station-aware")
-
-
-func _test_station_phase2() -> void:
-	print("[Playtest] Train station phase 2...")
-	var StationScript := load("res://scripts/station/station.gd")
-	# Unanimous boarding: every living player must vote the SAME destination.
-	_assert(StationScript.resolve_destination(
-		{10: "dungeon", 11: "dungeon", 12: "dungeon"}, [10, 11, 12]) == "dungeon",
-		"unanimous vote resolves")
-	# Split vote -> no departure.
-	_assert(StationScript.resolve_destination(
-		{10: "dungeon", 11: "dungeon", 12: "village"}, [10, 11, 12]) == "",
-		"split vote: no departure")
-	# Partial vote (a living player abstains) -> no departure.
-	_assert(StationScript.resolve_destination(
-		{11: "warlord", 12: "village"}, [10, 11, 12]) == "",
-		"abstention: no departure")
-	# No votes -> no departure (no rotation fallback).
-	_assert(StationScript.resolve_destination({}, [10]) == "",
-		"no votes: no departure")
-	# Single living voter agreeing with themselves -> resolves.
-	_assert(StationScript.resolve_destination({10: "depths"}, [10]) == "depths",
-		"solo unanimity resolves")
-	# Recommended levels: informational, derived from cycle + theme index.
-	_assert(StationScript.recommended_level("village", 1) == 1, "rec village @ L1 = 1")
-	_assert(StationScript.recommended_level("depths", 3) == 3, "rec depths @ L3 = 3")
-	_assert(StationScript.recommended_level("warlord", 5) == 5, "rec warlord @ L5 = 5")
-	_assert(StationScript.recommended_level("village", 6) == 6, "rec village @ L6 (cycle 2) = 6")
-	_assert(StationScript.recommended_level("dungeon", 9) == 7, "rec dungeon @ L9 = 7")
-	_assert(StationScript.recommended_level("supermarket", 24) == 24, "rec supermarket @ L24 = 24")
-	# Display names come from the theme .tres files.
-	_assert(StationScript.theme_display_name("village") == "Village Outskirts", "village display name")
-	_assert(StationScript.theme_display_name("warlord") == "Warlord's Domain", "warlord display name")
-	# Wiring: vote RPCs, board prop, HUD board UI, player E-scan.
-	var ssrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(ssrc.contains("func cast_vote"), "cast_vote RPC exists")
-	_assert(ssrc.contains("func sync_votes"), "sync_votes RPC exists")
-	_assert(not ssrc.contains("func open_board"), "open_board RPC removed (no auto-open)")
-	_assert(not ssrc.contains("func announce_arrival"), "announce_arrival moved to dungeon entry (Phase 5)")
-	_assert(ssrc.contains("resolve_destination(votes"), "depart resolves destination")
-	_assert(ssrc.contains("DepartureBoardScript.new()"), "departure board prop placed")
-	_assert(ssrc.contains("const BOARD_STARS"), "danger stars live in station.gd now")
-	_assert(ssrc.contains("set_tallies"), "sync_votes updates the 3D board tallies")
-	_assert(ResourceLoader.exists("res://scripts/station/departure_board.gd"), "departure_board.gd exists")
-	var bsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	_assert(bsrc.contains("add_to_group(\"departure_board\")"), "board in departure_board group")
-	_assert(bsrc.contains("func interact"), "board interact exists")
-	_assert(bsrc.contains("func set_hover"), "board hover highlight API exists")
-	_assert(bsrc.contains("func set_my_vote"), "board my-vote highlight API exists")
-	_assert(bsrc.contains("func set_tallies"), "board tally API exists")
-	_assert(bsrc.contains("func row_base_text"), "row text builder exists")
-	_assert(bsrc.contains("collision_layer = 8"), "rows on dedicated physics layer 4 (bitmask 8)")
-	_assert(bsrc.contains("input_ray_pickable = true"), "rows are ray-pickable")
-	# Issue #29 scope update: 3D reading-mode interaction replaced by 2D popup.
-	_assert(bsrc.contains("open_destination_popup"), "interact opens 2D destination popup")
-	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
-	_assert(not hsrc.contains("func show_departure_board"), "floating board panel removed")
-	_assert(not hsrc.contains("func close_departure_board"), "close_departure_board gone")
-	_assert(not hsrc.contains("func refresh_departure_board"), "refresh_departure_board gone")
-	_assert(not hsrc.contains("BOARD_STARS"), "BOARD_STARS moved out of hud")
-	_assert(hsrc.contains("func announce"), "NOW ARRIVING banner kept")
-	var psrc := FileAccess.get_file_as_string("res://scripts/player/player.gd")
-	_assert(psrc.contains("\"departure_board\""), "player E-scan includes board")
-	_assert(psrc.contains("func enter_reading"), "enter_reading exists")
-	_assert(psrc.contains("func exit_reading"), "exit_reading exists")
-	_assert(psrc.contains("_reading_board"), "reading-mode state tracked")
-	_assert(psrc.contains("st.rpc(\"cast_vote\""), "click votes via cast_vote RPC")
-	_assert(not psrc.contains("hud.board_open"), "no stale hud.board_open references")
-	# Row text mirrors the old HUD strings: name, stars, rec level.
-	var BoardScript := load("res://scripts/station/departure_board.gd")
-	_assert(BoardScript.row_base_text("village", 1) == "VILLAGE OUTSKIRTS   ★☆☆☆   Rec. Lv 1",
-		"row text village")
-	_assert(BoardScript.row_base_text("supermarket", 4) == "MEGAMART SUPERMARKET   ★☆☆☆ $   Rec. Lv 4",
-		"row text supermarket (+$ economy)")
-	_assert(BoardScript.row_base_text("warlord", 5) == "WARLORD'S DOMAIN   ★★★★   Rec. Lv 5",
-		"row text warlord")
-	_assert(BoardScript.row_base_text("village", 6) == "VILLAGE OUTSKIRTS   ★☆☆☆   Rec. Lv 6",
-		"row text rec level follows cycle")
-
 
 func _test_station_phase3() -> void:
 	print("[Playtest] Train station phase 3 (danger model)...")
@@ -16900,7 +16297,6 @@ func _test_apex_phase1() -> void:
 	print("[Playtest] Apex phase 1 (plumbing)...")
 	var DungeonScript := load("res://scripts/dungeon/dungeon.gd")
 	var StationScript := load("res://scripts/station/station.gd")
-	var BoardScript := load("res://scripts/station/departure_board.gd")
 	# Apex cycle detection: cycles 3/6/9/12 true, everything else false.
 	for c in [3, 6, 9, 12]:
 		_assert(DungeonScript.is_apex_cycle(c), "cycle %d is apex" % c)
@@ -16941,22 +16337,13 @@ func _test_apex_phase1() -> void:
 			"%s base HP matches %s" % [aid, specs[aid][1]])
 		_assert(absf(float(data.get("damage")) - float(src.get("damage"))) < 0.001,
 			"%s base damage matches %s" % [aid, specs[aid][1]])
-	# Board destinations: warlord row becomes APEX ARENA on apex cycles only;
-	# misty docks (issue #102) appends an opt-in 6th row on every cycle.
-	var d3: Array = DungeonScript.board_destinations(11) # cycle 3
-	_assert(d3.size() == 6, "board has 6 rows with misty_docks (apex cycle)")
-	_assert(d3.has("apex") and not d3.has("warlord"), "warlord -> apex swap (cycle 3)")
-	_assert(d3.has("misty_docks"), "docks row present on apex cycles")
-	var d1: Array = DungeonScript.board_destinations(1) # cycle 1
-	_assert(d1.size() == 6, "board has 6 rows with misty_docks (cycle 1)")
-	_assert(d1.has("warlord") and not d1.has("apex"), "warlord row normal (cycle 1)")
-	_assert(d1[5] == "misty_docks", "docks row is last; rotation order kept")
-	var d4: Array = DungeonScript.board_destinations(16) # cycle 4
-	_assert(d4.has("warlord") and not d4.has("apex"), "warlord row normal (cycle 4)")
-	# Apex row text: name, 5 stars, Rec. Lv = party level + 5.
-	_assert(BoardScript.row_base_text("apex", 11, 30) == "APEX ARENA   ★★★★★   Rec. Lv 35",
-		"apex row text")
-	_assert(str(StationScript.BOARD_STARS.get("apex")) == "★★★★★", "apex 5 danger stars")
+	# Rotation (issue #281): the warlord slot becomes APEX on
+	# apex cycles only; misty_docks is no longer a rotation row.
+	_assert(str(DungeonScript.rotation_theme_at(15)) == "apex", "rotation: level 15 (cycle 3) -> apex")
+	_assert(str(DungeonScript.rotation_theme_at(5)) == "warlord", "rotation: level 5 (cycle 1) -> warlord")
+	_assert(str(DungeonScript.rotation_theme_at(10)) == "warlord", "rotation: level 10 (cycle 2) -> warlord")
+	_assert(str(DungeonScript.rotation_theme_at(20)) == "warlord", "rotation: level 20 (cycle 4) -> warlord")
+	_assert(str(DungeonScript.rotation_theme_at(1)) == "village", "rotation: level 1 -> village")
 	_assert((StationScript.DRESSING_LAMPS as Dictionary).has("apex"), "apex lamp tint set")
 	_assert(str(StationScript.theme_display_name("apex")) == "Apex Arena", "apex display name from tres")
 	# Danger model: apex uses reward tier 4 (warlord) for XP/loot scaling.
@@ -16981,11 +16368,9 @@ func _test_apex_phase1() -> void:
 	_assert(dsrc.contains("func _check_apex_boss_kill"), "apex boss-death hook exists")
 	_assert(dsrc.contains("_check_apex_boss_kill()"), "boss-death hook runs in _process")
 	_assert(dsrc.contains("if is_apex:"), "apex skips the key hunt")
-	var bsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	_assert(bsrc.contains("Dungeon.board_destinations(next_level)"), "board rows from board_destinations")
 	var stsrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(stsrc.contains("Dungeon.board_destinations(next_level_number)"),
-		"votes validated against board destinations")
+	_assert(not stsrc.contains("board_destinations"),
+		"281: no board-destination validation remains")
 
 
 func _test_specials_phase1() -> void:
@@ -19605,7 +18990,7 @@ func _test_e_interact_not_dead_code() -> void:
 	# Static: the _try_pickup() call must NOT be nested inside the early-return
 	# guard. Regression for the indentation bug that made E do nothing.
 	var psrc := FileAccess.get_file_as_string("res://scripts/player/player.gd")
-	var idx_return := psrc.find("hud.cipher_popup_open or _reading_board != null")
+	var idx_return := psrc.find("hud.cipher_popup_open or hud.get(\"dest_popup_open\") == true")
 	_assert(idx_return > 0, "#29: E guard found")
 	# The focus guard on _try_pickup must sit at interact-branch level
 	# (2 tabs in the #144 unified dispatch) — a sibling of the early-return
@@ -19760,59 +19145,6 @@ func _test_r_wave_start_chain() -> void:
 	_assert(indent == 3, "#32: wave-clear at ACTIVE level (3 tabs), runs every frame")
 	print("[Playtest] R wave-start chain done")
 
-
-func _test_destination_popup_replaces_3d() -> void:
-	print("[Playtest] 2D destination popup (issue #29 scope update)...")
-	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
-	_assert(hsrc.contains("func open_destination_popup"), "#29: HUD has open_destination_popup")
-	_assert(hsrc.contains("func close_destination_popup"), "#29: HUD has close_destination_popup")
-	_assert(hsrc.contains("func refresh_destination_popup"), "#29: HUD has refresh_destination_popup")
-	_assert(hsrc.contains("dest_popup_open"), "#29: dest popup open flag exists")
-	var bsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	_assert(bsrc.contains("open_destination_popup"), "#29: board.interact opens the 2D popup")
-	_assert(not bsrc.contains("enter_reading"), "#29: board no longer uses 3D reading mode")
-	var psrc := FileAccess.get_file_as_string("res://scripts/player/player.gd")
-	_assert(psrc.contains('hud.get("dest_popup_open")'), "#29: E guarded while dest popup open")
-	var ssrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	# Issue #93 Phase 3: the BoardingZone aboard-marker (and its #29 poll
-	# fallback) is retired — the lobby doorway + depart lever replace it.
-	_assert(not ssrc.contains("_poll_boarding_zone"), "#93: boarding zone poll fallback retired")
-	_assert(ssrc.contains("refresh_destination_popup"), "#29: sync_votes refreshes popup")
-	print("[Playtest] 2D destination popup done")
-
-
-func _test_destination_popup_manual_only() -> void:
-	print("[Playtest] destination popup manual-open only (issue #29 refinement)...")
-	# Jesse's call: the 2D popup must ONLY open when the player walks up to
-	# the physical board and presses E. No proximity auto-open, no timers.
-	# The single call site must be DepartureBoard.interact().
-	var files := [
-		"res://scripts/station/station.gd",
-		"res://scripts/dungeon/dungeon.gd",
-		"res://scripts/player/player.gd",
-		"res://scripts/ui/hud.gd",
-	]
-	for f in files:
-		var src := FileAccess.get_file_as_string(f)
-		# Count call sites of open_destination_popup( — the definition itself
-		# lives in hud.gd, so allow exactly one occurrence there.
-		var count := 0
-		var idx := 0
-		while true:
-			idx = src.find("open_destination_popup(", idx)
-			if idx < 0:
-				break
-			count += 1
-			idx += 1
-		if f.ends_with("hud.gd"):
-			_assert(count == 1, "#29: only the def in hud.gd, no auto-open calls")
-		else:
-			_assert(count == 0, "#29: no auto-open call in %s" % f.get_file())
-	var bsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	_assert(bsrc.contains("open_destination_popup"), "#29: board.interact is the sole trigger")
-	print("[Playtest] destination popup manual-open only done")
-
-
 func _test_bounty_popup_opens() -> void:
 	print("[Playtest] bounty popup actually opens (issue #34)...")
 	# Static: show_bounty() must call _open_cipher_popup — the #34 bug was
@@ -19863,37 +19195,6 @@ func _test_wave_ui_dedupe_and_boarding_hide() -> void:
 	_assert(not hsrc.contains('%WaveStatus.text = "Waiting for host..." if not is_host else "Press R to begin wave"'),
 		"#60: redundant Press R hint removed")
 	print("[Playtest] wave UI dedupe done")
-
-
-func _test_departure_board_click_layer() -> void:
-	print("[Playtest] departure board click layer (issue #64)...")
-	# Static: the row hitbox must be on physics layer 4 (bitmask 8) to match
-	# the player cursor raycast (collision_mask = 8). Bitmask 4 = layer 3,
-	# which the ray never scans — clicks silently swallowed.
-	var bsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	_assert(bsrc.contains("area.collision_layer = 8"),
-		"#64: board rows on layer 4 (bitmask 8)")
-	var psrc := FileAccess.get_file_as_string("res://scripts/player/player.gd")
-	_assert(psrc.contains("q.collision_mask = 8"),
-		"#64: player raycast scans layer 4")
-	print("[Playtest] departure board click layer done")
-
-
-func _test_destination_popup_mouse_hold() -> void:
-	print("[Playtest] destination popup mouse hold (issue #65)...")
-	# Static: the player's click-to-recapture must NOT steal the mouse while
-	# the destination popup is open. Otherwise clicking a 2D row recaptures
-	# the mouse and the vote leaks to the wrong destination.
-	var psrc := FileAccess.get_file_as_string("res://scripts/player/player.gd")
-	_assert(psrc.contains("not hud.dest_popup_open"),
-		"#65: player respects dest_popup_open on click")
-	# Issue #71: boarding must auto-dismiss the destination popup so it
-	# can't cover the doorway instruction once the vote resolves.
-	var stsrc := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(stsrc.contains("close_destination_popup"),
-		"#71: announce_boarding closes the destination popup")
-	print("[Playtest] destination popup mouse hold done")
-
 
 func _test_potion_quick_slot() -> void:
 	print("[Playtest] potion quick-slot (Jesse's feature)...")
@@ -20233,11 +19534,11 @@ func _test_ascension() -> void:
 	_assert(sm_src.contains("get_ascension_xp_mult"), "SaveManager has get_ascension_xp_mult")
 	# Board ASCEND row.
 	var hud_src := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
-	_assert(hud_src.contains("ASCEND"), "HUD has ASCEND row")
+	_assert(not hud_src.contains("ASCEND"), "281: ASCEND row gone with the destination popup")
 	_assert(hud_src.contains("_update_ascension_indicator"), "HUD has ascension indicator")
 	# Station handles ASCEND vote.
 	var st_src := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(st_src.contains("_do_ascend"), "station has _do_ascend")
+	_assert(not st_src.contains("_do_ascend"), "281: _do_ascend gone with the vote (new surface is Jesse's call)")
 	# Player applies the buff.
 	var pl_src := FileAccess.get_file_as_string("res://scripts/player/player.gd")
 	_assert(pl_src.contains("get_ascension_xp_mult"), "player applies ascension buff")
@@ -20627,10 +19928,7 @@ func _test_fishing_farming_phase1() -> void:
 	_assert(vlayout.ponds.is_empty(), "village: no ponds")
 	_assert(vlayout.fishing_spots.is_empty(), "village: no fishing spots")
 	_assert(vlayout.farm_plots.is_empty(), "village: no farm plots")
-	# Departure board: docks row metadata.
-	_assert(str(StationScript.BOARD_STARS.get("misty_docks")) == "★☆☆☆", "docks danger stars")
-	_assert(StationScript.recommended_level("misty_docks", 7) == 7,
-		"docks rec level = upcoming level")
+	# Docks metadata.
 	_assert((StationScript.DRESSING_LAMPS as Dictionary).has("misty_docks"), "docks lamp tint set")
 	_assert(str(StationScript.theme_display_name("misty_docks")) == "Misty Docks",
 		"docks display name from tres")
@@ -21303,7 +20601,6 @@ func _test_misty_docks_phase5() -> void:
 		_assert(pbsrc.contains("\"%s\":" % str(e.get("type"))),
 			"p5: prop type buildable: " + str(e.get("type")))
 	_assert(int(DungeonScript.DANGER_TIERS.get("misty_docks", -1)) == 1, "p5: danger tier 1")
-	_assert(str(StationScript.BOARD_STARS.get("misty_docks")) == "★☆☆☆", "p5: stars match tier 1")
 	_assert((StationScript.DRESSING_LAMPS as Dictionary).get("misty_docks")
 		== DungeonScript.arrival_tint("misty_docks"), "p5: lamp tint == arrival tint")
 	_assert(str(docks.get("boss_id")) == "", "p5: no boss (downtime level)")
@@ -23834,18 +23131,9 @@ func _test_menu_nav_152() -> void:
 		"152: §2.2 carve-out — bag double-click equip stays mouse-only and intact")
 	hud._input(jb.call(JOY_BUTTON_B))
 	_assert(not hud.inventory_open, "152: B closes the character panel")
-	# Popups: destination (the §2.3 surface) and cipher shell.
-	var station_stub := Node.new()
-	station_stub.name = "StationStub152"
-	root.add_child(station_stub)
-	station_stub.add_to_group("station")
-	hud.open_destination_popup(station_stub, ["village", "dungeon"], 2)
-	_assert(hud.dest_popup_open, "152: destination popup opens")
-	var first_dest = (hud.get("_dest_list") as VBoxContainer).get_child(0)
-	_assert(owner.call() == first_dest, "152: destination popup seeds its first row")
-	hud._cipher_grace = 0.0
-	hud._input(jb.call(JOY_BUTTON_B))
-	_assert(not hud.dest_popup_open, "152: B closes the destination popup (shared close path)")
+	# Popups: cipher shell (the destination popup retired with
+	# the Act 1 train in #281; dest_popup_open stays false).
+	_assert(not hud.dest_popup_open, "281: destination popup retired, flag stays false")
 	hud.show_poem_popup(0)
 	_assert(hud.cipher_popup_open, "152: cipher popup opens")
 	hud._cipher_grace = 0.0
@@ -23862,27 +23150,6 @@ func _test_menu_nav_152() -> void:
 	hud._input(jb.call(JOY_BUTTON_B))
 	_assert(not confirm_fired[0] and hud.get("_quit_dialog") == null,
 		"152: B on a dialog = its Cancel (confirm never fires)")
-	# §2.3: the board reads the tracker and lands both sources on
-	# the same chained destination popup.
-	var board = load("res://scripts/station/departure_board.gd").new()
-	root.add_child(board)
-	src.call("set_source", 1)
-	board.interact(p)
-	_assert(hud.dest_popup_open, "152: §2.3 — PAD source: board opens the 2D destination popup")
-	_assert(owner.call() == (hud.get("_dest_list") as VBoxContainer).get_child(0),
-		"152: §2.3 — the pad-opened popup is focus-chained (first row focused)")
-	hud.close_destination_popup()
-	src.call("set_source", 0)
-	board.interact(p)
-	_assert(hud.dest_popup_open, "152: §2.3 — KB_MOUSE source: same popup (the #29 path, unchanged)")
-	hud.close_destination_popup()
-	var bsrc := FileAccess.get_file_as_string("res://scripts/station/departure_board.gd")
-	_assert(bsrc.contains("InputSource.current_source()"),
-		"152: §2.3 — the board's interact reads the InputSource tracker (the seam)")
-	root.remove_child(board)
-	board.free()
-	root.remove_child(station_stub)
-	station_stub.free()
 	root.remove_child(hud)
 	hud.free()
 	root.remove_child(p)
@@ -24032,21 +23299,6 @@ func _test_prompt_text_152() -> void:
 	_assert(close_lbl != null and close_lbl.text == "B — close",
 		"152-2: popup close hint re-renders truthfully on pad (B is the pad close)")
 	src.set_source(0)
-	var station_stub := Node.new()
-	station_stub.add_to_group("station")
-	root.add_child(station_stub)
-	hud.open_destination_popup(station_stub, ["village", "dungeon"], 2)
-	var dest_hint: Label = null
-	for l in hud.find_children("", "Label", true, false):
-		if (l as Label).text.contains("destination to vote"):
-			dest_hint = l
-	_assert(dest_hint != null and dest_hint.text
-		== "Click a destination to vote. Unanimous vote departs the train.  (E/Esc closes)",
-		"152-2: destination hint renders the legacy string on KB")
-	src.set_source(1)
-	_assert(dest_hint != null and dest_hint.text
-		== "Select a destination to vote. Unanimous vote departs the train.  (B closes)",
-		"152-2: destination hint re-renders on pad")
 	src.set_source(0)
 	# --- Mouse legend: action-slot captions, live.
 	var stub_p := Node.new()
@@ -24087,8 +23339,6 @@ func _test_prompt_text_152() -> void:
 		"152-2: repair legend renders the legacy KB string")
 	root.remove_child(stub_p)
 	stub_p.free()
-	root.remove_child(station_stub)
-	station_stub.free()
 	root.remove_child(hud)
 	hud.free()
 	# --- Farm plot prompts (in-tree: prompt_text reads multiplayer).
@@ -25657,9 +24907,8 @@ func _test_111_minor_pause_save_snapshot() -> void:
 	_assert(bool(ssnap.get("at_station", false)), "111-3: station snapshot flagged at_station")
 	_assert(int(ssnap.get("level_number", 0)) == 6, "111-3: station snapshot level = Station.next_level_number")
 	_assert(int(ssnap.get("seed", 0)) == 987654, "111-3: station snapshot seed = departure_seed")
-	var dests6: Array = DungeonScript.board_destinations(6)
-	_assert(str(ssnap.get("theme_id", "")) == str(dests6[(6 - 1) % dests6.size()]),
-		"111-3: station snapshot theme = board destination")
+	_assert(str(ssnap.get("theme_id", "")) == str(DungeonScript.rotation_theme_at(6)),
+		"111-3: station snapshot theme = rotation default (issue #281)")
 	hud._apply_pause_save_snapshot(ssnap)
 	_assert(hud.displayed_level == 6 and hud.displayed_seed == 987654,
 		"111-3: HUD display follows the station snapshot")
@@ -35242,6 +34491,15 @@ func _test_deep_tree_b2_210() -> void:
 	pc.set("damage", 100.0)
 	dgn.set("_layout", null)
 	for n in get_nodes_in_group("mobs"):
+		n.get_parent().remove_child(n)
+		n.free()
+	# Issue #281 hygiene: earlier sections leak station fixtures
+	# whose cab bodies (built in every hub since #281) sit in the
+	# shadow step's forward raycast. Purge leaked stations like
+	# the mobs above, keeping this fixture's own dungeon station.
+	for n in get_nodes_in_group("station"):
+		if dgn.is_ancestor_of(n):
+			continue
 		n.get_parent().remove_child(n)
 		n.free()
 	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")

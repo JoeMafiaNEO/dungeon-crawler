@@ -431,11 +431,6 @@ var _aim_marker: MeshInstance3D = null
 var _placing_type := ""
 var _placing_ghost: MeshInstance3D = null
 var _placing_valid := false
-## Departure-board reading mode (station only, local per client). While set,
-## input is modal: cursor raycast votes on the 3D board's rows.
-var _reading_board: DepartureBoard = null
-var _reading_hover := ""
-const READ_HINT := "Aim at a destination and click to vote — E to step away"
 
 
 func _ready() -> void:
@@ -1674,9 +1669,6 @@ func _input(event: InputEvent) -> void:
 		_pad_seen = true
 	if not is_multiplayer_authority() or not alive:
 		return
-	if _reading_board != null:
-		_reading_input(event)
-		return
 	if event is InputEventMouseMotion:
 		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 			var mm := event as InputEventMouseMotion
@@ -1740,7 +1732,7 @@ func _input(event: InputEvent) -> void:
 			# with it, so the exemption can never strand.
 			var menu_open: bool = not get_tree().get_nodes_in_group(
 				"ui_menu_open").is_empty()
-			if not menu_open and (hud == null or (not hud.is_paused and not hud.inventory_open and not hud.cipher_popup_open and not hud.dest_popup_open and _reading_board == null)):
+			if not menu_open and (hud == null or (not hud.is_paused and not hud.inventory_open and not hud.cipher_popup_open and not hud.dest_popup_open)):
 				# Don't steal the mouse back while in RTS command view.
 				var rts_cam := get_tree().get_first_node_in_group("rts_camera")
 				if rts_cam == null or not bool(rts_cam.get("active")):
@@ -1827,7 +1819,7 @@ func _input(event: InputEvent) -> void:
 		if alive and focused and (hud == null or not hud.is_paused):
 			_jump_queued = true
 	if event.is_action_pressed("interact"):
-		if hud != null and (hud.cipher_popup_open or _reading_board != null or hud.get("dest_popup_open") == true):
+		if hud != null and (hud.cipher_popup_open or hud.get("dest_popup_open") == true):
 			return
 		# Issue #126 Phase 2: interact hooks while the bite window is
 		# open (rod-out) — ahead of the world interact dispatch.
@@ -3839,7 +3831,7 @@ func _can_act() -> bool:
 func gameplay_focused() -> bool:
 	if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		return true
-	if not _pad_seen or _command_mode or _reading_board != null:
+	if not _pad_seen or _command_mode:
 		return false
 	if hud == null:
 		return true
@@ -4340,12 +4332,6 @@ func _process(delta: float) -> void:
 	if is_multiplayer_authority():
 		_hl_process(delta)
 		_aim_process(delta)
-		if _reading_board != null:
-			_update_board_hover()
-			# Walking away from the board steps out of reading mode.
-			if not is_instance_valid(_reading_board) or \
-					_reading_board.global_position.distance_to(global_position) > 4.0:
-				exit_reading()
 		if _streak_timer > 0.0:
 			_streak_timer -= delta
 			if _streak_timer <= 0.0:
@@ -5942,83 +5928,6 @@ func cast_blizzard(point: Vector3, dmg: float, owner: int, seq: int) -> void:
 	get_parent().get_tree().create_timer(0.5).timeout.connect(storm.queue_free)
 
 
-# --- Departure board reading mode (station) ---
-
-## Enter cursor-vote mode on the 3D departure board (local only).
-func enter_reading(board: DepartureBoard) -> void:
-	if not is_multiplayer_authority() or not alive or board == null:
-		return
-	_reading_board = board
-	_reading_hover = ""
-	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-	if hud != null:
-		hud.set_hint(READ_HINT)
-	AudioManager.sfx("ui_click")
-
-
-## Leave reading mode. Safe to call when not reading.
-func exit_reading() -> void:
-	if _reading_board == null:
-		return
-	_reading_board.set_hover("")
-	_reading_board = null
-	_reading_hover = ""
-	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
-	if hud != null:
-		hud.set_hint("")
-
-
-## Modal input while reading: E steps away, Esc pauses, left-click votes.
-func _reading_input(event: InputEvent) -> void:
-	if event is InputEventKey:
-		var k := event as InputEventKey
-		if not k.pressed or k.echo:
-			return
-		if k.physical_keycode == KEY_E:
-			exit_reading()
-			get_viewport().set_input_as_handled()
-		elif k.physical_keycode == KEY_ESCAPE:
-			# Jesse 2026-10-11: Esc cancels FPS placement first.
-			if _placing_type != "":
-				command_cancel_placement()
-				get_viewport().set_input_as_handled()
-				return
-			exit_reading()
-			if hud != null:
-				hud.show_pause()
-			get_viewport().set_input_as_handled()
-	elif event is InputEventMouseButton:
-		var mb := event as InputEventMouseButton
-		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT and _reading_hover != "":
-			var st := get_tree().get_first_node_in_group("station")
-			if st != null:
-				st.rpc("cast_vote", _reading_hover)
-				AudioManager.sfx("ui_click")
-			get_viewport().set_input_as_handled()
-
-
-## Cursor raycast against the board's row hitboxes (physics layer 4).
-func _update_board_hover() -> void:
-	if _reading_board == null or _camera == null:
-		return
-	var mp := get_viewport().get_mouse_position()
-	var from := _camera.project_ray_origin(mp)
-	var to := from + _camera.project_ray_normal(mp) * 10.0
-	var q := PhysicsRayQueryParameters3D.create(from, to)
-	q.collision_mask = 8 # layer 4: departure board rows only
-	q.collide_with_areas = true
-	q.collide_with_bodies = false
-	var hit := get_world_3d().direct_space_state.intersect_ray(q)
-	var tid := ""
-	if not hit.is_empty():
-		var col = hit["collider"]
-		if col is Area3D and col.has_meta("theme_id"):
-			tid = str(col.get_meta("theme_id"))
-	if tid != _reading_hover:
-		_reading_hover = tid
-		_reading_board.set_hover(tid)
-
-
 # --- Pickups & inventory ---
 
 func _nearest_pickup() -> ItemPickup:
@@ -6043,10 +5952,6 @@ func _update_pickup_prompt() -> void:
 	# Issue #113 Phase 3: repair context for the prompt + mouse legend.
 	var repair := repair_target_at(global_position) if has_wrench_equipped() else {}
 	_set_near_repairable(not repair.is_empty())
-	# Reading mode owns the hint label.
-	if _reading_board != null:
-		hud.set_hint(READ_HINT)
-		return
 	# Revive prompt takes priority over loot.
 	if _nearest_downed_teammate() != null:
 		if _prompt_pickup != null:
@@ -6104,7 +6009,7 @@ func _update_pickup_prompt() -> void:
 func _nearest_interact_node() -> Node3D:
 	var best: Node3D = null
 	var best_d := 2.5
-	for group in ["cipher_plaques", "departure_board", "vendor_stall", "skip_lever", "bounty_board", "vault_locker", "depart_lever", "cab_button", "vault_door", "rooftop_door", "farm_plots", "dock_merchant", "vault_mechanisms", "transfer_trigger", "floor_transfer", "station_terminal", "train_boarding", "train_gps"]:
+	for group in ["cipher_plaques", "vendor_stall", "skip_lever", "bounty_board", "vault_locker", "cab_button", "vault_door", "rooftop_door", "farm_plots", "dock_merchant", "vault_mechanisms", "transfer_trigger", "floor_transfer", "station_terminal", "train_boarding", "train_gps"]:
 		for n in get_tree().get_nodes_in_group(group):
 			var node := n as Node3D
 			if node == null or not node.visible:

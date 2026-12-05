@@ -497,15 +497,11 @@ func recompute_vault_gate(force_sync := false) -> void:
 
 ## Host -> all: the vault gate verdict (lan_sync family). Mirrors
 ## into the Dungeon static the departure board reads, and
-## re-renders any board in the station so an in-station flip
-## shows without a re-entry.
+## (Issue #281: the departure board it used to re-render is gone.)
 @rpc("authority", "call_local", "reliable")
 func lan_sync_vault_gate(open: bool) -> void:
 	vault_gate_open = open
 	Dungeon.vault_gate_open = open
-	for b in get_tree().get_nodes_in_group("departure_board"):
-		if b.has_method("refresh_rows"):
-			b.call("refresh_rows")
 
 
 ## Vault lifecycle, called from the peer handlers below: a fresh
@@ -814,11 +810,10 @@ func load_world_from_floor() -> void:
 
 
 @rpc("any_peer", "call_local")
-func load_station(level_number: int, cab: bool = false) -> void:
+func load_station(level_number: int) -> void:
 	Station.next_level_number = level_number
 	get_tree().change_scene_to_file(
-		"res://scenes/station/elevator_cab.tscn" if cab
-		else "res://scenes/station/train_interior.tscn")
+		"res://scenes/station/elevator_cab.tscn")
 
 
 # --- Issue #244 Phase T3: the Act 2 train ----------------
@@ -1742,8 +1737,7 @@ func continue_run(mode: String, slot: int) -> bool:
 	if Dungeon.act2_context == "building":
 		Dungeon.act2_local_class = selected_class_id
 	# Jesse 2026-10-11: station saves resume AT the station, not in the dungeon.
-	# Issue #201: in the run's vehicle — cab for Act 1, train otherwise
-	# (the axis was restored just above).
+	# Issue #281: the elevator cab is the only vehicle.
 	# Issue #204: an Act 2 run resumes in the world scene, at
 	# its last transition point — never mid-street.
 	if Dungeon.act2_context == "world":
@@ -1751,8 +1745,7 @@ func continue_run(mode: String, slot: int) -> bool:
 	elif bool(run.get("at_station", false)):
 		Station.next_level_number = int(run.get("level_number", 1))
 		get_tree().change_scene_to_file(
-			"res://scenes/station/elevator_cab.tscn" if Dungeon.act1_step >= 0
-			else "res://scenes/station/train_interior.tscn")
+			"res://scenes/station/elevator_cab.tscn")
 	else:
 		get_tree().change_scene_to_file("res://scenes/dungeon/dungeon.tscn")
 	return true
@@ -1869,9 +1862,8 @@ func start_continued_run() -> void:
 		return
 	# Jesse 2026-10-11: station saves resume AT the station.
 	if bool(run.get("at_station", false)):
-		# Issue #201: clients resume in the run's vehicle too.
-		rpc("load_station", int(run.get("level_number", 1)),
-			Dungeon.act1_step_for_run(run) >= 0)
+		# Issue #281: clients resume in the elevator cab too.
+		rpc("load_station", int(run.get("level_number", 1)))
 	else:
 		var c_theme := str(run.get("theme_id", "village"))
 		var c_seed := int(run.get("seed", randi()))
@@ -1944,8 +1936,7 @@ func _continue_load_level() -> void:
 	elif bool(run.get("at_station", false)):
 		Station.next_level_number = int(run.get("level_number", 1))
 		get_tree().change_scene_to_file(
-			"res://scenes/station/elevator_cab.tscn" if Dungeon.act1_step >= 0
-			else "res://scenes/station/train_interior.tscn")
+			"res://scenes/station/elevator_cab.tscn")
 	else:
 		get_tree().change_scene_to_file("res://scenes/dungeon/dungeon.tscn")
 

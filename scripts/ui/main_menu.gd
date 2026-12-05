@@ -2014,10 +2014,9 @@ func _on_host_create_pressed() -> void:
 					get_tree().change_scene_to_file(Dungeon.WORLD_SCENE)
 				elif bool(run.get("at_station", false)):
 					Station.next_level_number = int(run.get("level_number", 1))
-					# Issue #201: resume in the run's vehicle (axis restored above).
+					# Issue #281: resume in the elevator cab.
 					get_tree().change_scene_to_file(
-						"res://scenes/station/elevator_cab.tscn" if Dungeon.act1_step >= 0
-						else "res://scenes/station/train_interior.tscn")
+						"res://scenes/station/elevator_cab.tscn")
 				else:
 					get_tree().change_scene_to_file("res://scenes/dungeon/dungeon.tscn")
 				return

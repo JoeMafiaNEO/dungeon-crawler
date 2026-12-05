@@ -1,22 +1,23 @@
 class_name Station
 extends Node3D
-## Station annex content (issue #2): the train station lives inside the
+## Station annex content (issue #2): the station lives inside the
 ## dungeon's annex hall as a child node. The dungeon owns players + HUD;
-## the station contributes the train, departures board, vendor, heal pad,
-## and the vote flow, and emits departure_resolved for the dungeon's ride.
+## the station contributes the vendor, heal pad, bounty board, relic
+## vault, and the elevator cab departure, and emits
+## departure_resolved for the dungeon's hop. (Issue #281: the Act 1
+## train — departure board, vote, timer, lobby lever — is removed;
+## the cab is the only vehicle.)
 ##
 ## Run handoff (set before add_child, i.e. before _ready):
-##   Station.next_level_number (this class; drives board rec. levels) /
+##   Station.next_level_number (this class; drives the rotation default) /
 ##   station.dungeon / station.annex (instance vars)
 
-const DepartureBoardScript := preload("res://scripts/station/departure_board.gd")
 const VaultDoorScript := preload("res://scripts/station/vault_door.gd")
 const CabButtonScript := preload("res://scripts/station/cab_button.gd")
 const VendorStallScript := preload("res://scripts/station/vendor_stall.gd")
 const BountyBoardScript := preload("res://scripts/station/bounty_board.gd")
 const RelicVaultScript := preload("res://scripts/station/relic_vault.gd")
 
-const DEPART_TIME := 45.0
 const HEAL_TICK := 0.5
 const HEAL_RADIUS := 2.2
 ## Door-close animation window after the depart lever is pulled (issue #93
@@ -36,16 +37,6 @@ var vendor_stock: Array = [] # [{id, price}]
 ## whose outcome never reports refunds by default after a timeout.
 var _pending_vendor: Dictionary = {}
 var _vendor_seq := 0
-
-## Danger stars per theme (informational only — no locks). Moved here from
-## the old floating HUD board panel; the physical 3D board reads it.
-const BOARD_STARS := {
-	"village": "★☆☆☆", "dungeon": "★★☆☆", "depths": "★★★☆",
-	"supermarket": "★☆☆☆", "warlord": "★★★★",
-	"apex": "★★★★★", "misty_docks": "★☆☆☆",
-	# Issue #182: PLACEHOLDER stars — Jesse tunes them at P4.
-	"mason_vault": "★★★",
-}
 
 ## Per-theme station dressing: platform lamp tint (Phase 5).
 const DRESSING_LAMPS := {
@@ -69,7 +60,7 @@ var current_theme_id := ""
 ## The annex shell built by StationAnnex: provides floor, walls, roof, and
 ## the 4 lamp posts that apply_dressing tints.
 var annex: StationAnnex = null
-## Emitted (server) when the vote resolves. The dungeon drives the ride + hop.
+## Emitted (server) when a departure completes. The dungeon saves + hops.
 signal departure_resolved(theme_id: String)
 
 static var next_level_number: int = 1
@@ -78,27 +69,18 @@ static var next_level_number: int = 1
 ## Save & Quit and the departure hop agree on it.
 var departure_seed := 0
 
-var _time_left := DEPART_TIME
-## Embedded mode: the 45s vote timer starts on the first board interaction,
-## not on ready (the hall is open from level start).
-var _timer_running := true
 var _departing := false
-var _last_sync_sec := -1
-## Issue #93 Phase 3: after a unanimous vote the station opens the lobby
-## doors and waits for the depart lever — player-paced, no timer. The vote
-## resolves into _depart_theme; the lever pull completes the departure via
-## departure_resolved.
+## The armed departure destination (issue #201: the linear
+## successor; issue #281: the rotation default in an
+## axis-closed hub). The cab button / vault door completes
+## the departure via departure_resolved.
 var _depart_theme := ""
 var _depart_requested := false
-var _board_label: Label3D = null
 var _ring: MeshInstance3D
 var _heal_pad: Area3D
 var _heal_tick := 0.0
-## Destination votes: peer_id -> theme_id (server-authoritative, Phase 2).
-var votes := {}
-## Phase 5 dressing: platform lamps, NOW BOARDING sign, per-theme prop sets.
+## Phase 5 dressing: platform lamps, per-theme prop sets.
 var _lamps: Array = []
-var _boarding_sign: Label3D
 var _dressing: Node3D
 ## Issue #201 (spec section 5): the Mason's Vault hub door.
 ## Built only in linear mode; visible only while the vault gate
@@ -118,32 +100,12 @@ const CAB_Z_MAX := -5.3
 
 
 ## Issue #201 (P1 Slice 1): the Act 1 linear flow. The axis is
-## open (Dungeon.act1_step >= 0) and this level is not Warlord's —
-## departures FROM Warlord belong to the legacy board flow (the
-## spec section 10 interim), so the Warlord hub keeps its board.
+## open (Dungeon.act1_step >= 0) and this level is not Warlord's.
+## (Issue #281: the spec section 10 interim board flow is gone —
+## Warlord's hub has no departure; the clear is the exit.)
 func _linear_mode() -> bool:
 	return Dungeon.act1_step >= 0 and _current_theme() != "" \
 		and _current_theme() != "warlord"
-
-
-## The hubs whose bank middle pair is a real walk-in cab:
-## the linear Act 1 hubs (the button departs) and Warlord's
-## Domain itself (Jesse 2026-10-28: the cab stands there too,
-## but its button does nothing — the way out of Warlord's is
-## the clear and the exit into the proc-gen world, never a
-## ride).
-func _cab_hub() -> bool:
-	return _linear_mode() or (_current_theme() == "warlord" \
-		and Dungeon.act1_step == 5)
-
-
-## The hall strip's dressing test (issue #201 section 4, widened
-## by Jesse 2026-10-27): every Act 1 hub — Warlord's Domain
-## included — stands an elevator bank where the tracks were.
-## Wider than _linear_mode on purpose: the linear rule also
-## drives departure flow, and Warlord's keeps its legacy path.
-func _elevator_dressed() -> bool:
-	return Dungeon.act1_step >= 0 and _current_theme() != ""
 
 
 func _current_theme() -> String:
@@ -163,14 +125,14 @@ func linear_destination() -> String:
 	return Dungeon.act1_successor(_current_theme())
 
 
-## Issue #201 (fork 2, LEVER ONLY): the next level is named only
-## here — in the depart lever's prompt, at the moment of use.
-## No plaque, no board label, no standing signage.
+## The cab button's prompt (issue #201 fork 2): the destination is
+## named only here, at the moment of use. Reads the armed
+## destination — the linear successor, the rotation default, or
+## the Vault — whichever _ready/record_vault_entry armed.
 func depart_prompt_text() -> String:
-	var dest := linear_destination()
-	if dest != "":
-		return "Depart for " + theme_display_name(dest)
-	return "Pull the depart lever"
+	if _depart_theme != "":
+		return "Depart for " + theme_display_name(_depart_theme)
+	return "Press the button"
 
 
 func _ready() -> void:
@@ -182,13 +144,9 @@ func _ready() -> void:
 	# Annex hall content only: no own floor/environment, lamps, player
 	# spawning, or HUD — the dungeon and the annex shell provide those.
 	# (Issue #2 Phase 5: the standalone station scene is gone.)
-	_timer_running = false
 	_build_station_embedded()
-	# Dress for the rotation default; re-dressed when a vote resolves.
-	# board_destinations() swaps warlord for the APEX ARENA on apex cycles
-	# (issue #5) and appends misty_docks as an opt-in 6th row (issue #102),
-	# so the rotation default is computed from THEME_ORDER directly — the
-	# docks row is opt-in, never the default.
+	# Dress for the rotation default: THEME_ORDER directly, with
+	# warlord swapped for the APEX ARENA on apex cycles (issue #5).
 	var rot_idx := (next_level_number - 1) % Dungeon.THEME_ORDER.size()
 	var rot_id: String = Dungeon.THEME_ORDER[rot_idx]
 	var rot_cycle := int((next_level_number - 1) / Dungeon.THEME_ORDER.size()) + 1
@@ -202,13 +160,19 @@ func _ready() -> void:
 	apply_dressing(rot_id)
 	if _linear_mode() and linear_destination() != "":
 		# Issue #201 (spec section 2): no vote, no timer — the
-		# lobby doors stand open and the depart lever is armed
-		# with the successor from the start. The lever pull and
-		# the door-close chain are the shipped ones, unchanged.
+		# cab departure is armed with the successor from the
+		# start; the cab button completes it.
 		_depart_theme = linear_destination()
 		_departing = true
-		if annex != null:
-			annex.set_lobby_doors(true)
+	elif not _linear_mode() and _current_theme() != "warlord" \
+			and not Dungeon.revealed:
+		# Issue #281: an axis-closed hub (legacy save) departs
+		# by cab to the rotation default — the same theme the
+		# dressing above resolved. Warlord's hub arms nothing
+		# (the clear is the exit); a revealed run's departures
+		# are retired.
+		_depart_theme = rot_id
+		_departing = true
 
 
 func _process(delta: float) -> void:
@@ -230,22 +194,6 @@ func _process(delta: float) -> void:
 	if not multiplayer.is_server():
 		return
 	_process_pending_vendor()
-	if not _departing and _timer_running:
-		_time_left -= delta
-		var sec := int(ceil(maxf(_time_left, 0.0)))
-		if sec != _last_sync_sec:
-			_last_sync_sec = sec
-			rpc("station_timer_sync", maxf(_time_left, 0.0))
-		if _time_left <= 0.0:
-			if _unanimous_theme() != "":
-				depart()
-			else:
-				# No unanimity: the train waits. Reset the clock, keep the
-				# votes (players may change them), and try again.
-				_time_left = DEPART_TIME
-				_last_sync_sec = -1
-				rpc("station_timer_sync", DEPART_TIME)
-				rpc("vote_reset_notice")
 
 
 ## Heal pad: every tick, living players on the pad get 15% max HP.
@@ -299,7 +247,7 @@ static func resolve_purchase(cash: int, stock: Array, item_id: String) -> Dictio
 	return {"ok": true, "price": price, "new_cash": cash - price}
 
 
-## Peer ids of living players (voters).
+## Peer ids of living players.
 func _living_peer_ids() -> Array:
 	var out := []
 	for n in get_tree().get_nodes_in_group("players"):
@@ -310,119 +258,19 @@ func _living_peer_ids() -> Array:
 	return out
 
 
-## Unanimous destination, or "" when the living players don't all agree on
-## one. living_override lets tests drive the flow without a scene tree of
-## players.
-func _unanimous_theme(living_override: Array = []) -> String:
-	var living := living_override if not living_override.is_empty() else _living_peer_ids()
-	return resolve_destination(votes, living)
-
-
-## Destination resolution (static for testability). Departure requires EVERY
-## living player to vote for the SAME destination; anything else returns ""
-## (no departure — the timer resets and voting continues).
-static func resolve_destination(p_votes: Dictionary, living: Array) -> String:
-	if living.is_empty():
-		return ""
-	var theme := ""
-	for pid in living:
-		if not p_votes.has(pid):
-			return ""
-		var t := str(p_votes[pid])
-		if theme == "":
-			theme = t
-		elif t != theme:
-			return ""
-	return theme
-
-
-## Recommended level for a theme at the upcoming level: informational only.
-static func recommended_level(theme_id: String, next_level: int) -> int:
-	var cycle := int((next_level - 1) / Dungeon.THEME_ORDER.size()) + 1
-	var idx := Dungeon.THEME_ORDER.find(theme_id)
-	if idx < 0:
-		# Opt-in destinations (misty_docks) target the upcoming level itself.
-		return next_level
-	return (cycle - 1) * Dungeon.THEME_ORDER.size() + (idx + 1)
-
-
 ## Theme display name from its .tres (falls back to capitalized id).
 static func theme_display_name(theme_id: String) -> String:
 	var t = load("res://data/levels/theme_%s.tres" % theme_id)
 	if t != null and str(t.get("display_name")) != "":
 		return str(t.get("display_name"))
 	# Issue #182: until P2 lands the vault's theme resource, the
-	# board shows its proper name (the capitalize fallback would
+	# name shows its proper name (the capitalize fallback would
 	# read "Mason Vault"). The .tres wins the day it exists.
 	if theme_id == "mason_vault":
 		return "The Mason's Vault"
 	return theme_id.capitalize()
 
 
-## Record a vote from a peer. Pure logic (no RPC): the cast_vote RPC wrapper
-## handles networking + the all-voted early departure. living_override lets
-## tests drive the flow without a scene tree. Returns {"ok": bool, ...}.
-func record_vote(peer_id: int, theme_id: String, living_override: Array = []) -> Dictionary:
-	# Issue #201 (spec section 2): in linear mode the vote is
-	# bypassed, not deleted — refused here, so no vote is ever
-	# recorded, the 45s timer never starts, and the destination
-	# popup (board-driven) never opens. Legacy flow untouched.
-	if _linear_mode():
-		return {"ok": false, "reason": "linear"}
-	# Issue #203 (P3): a revealed run's board is retired — votes
-	# are refused, so no departure can ever resolve from it.
-	if Dungeon.revealed:
-		return {"ok": false, "reason": "revealed"}
-	# Votes must name a destination the board actually offers: on apex cycles
-	# (issue #5) warlord is swapped for the APEX ARENA.
-	if not theme_id in Dungeon.board_destinations(next_level_number):
-		return {"ok": false, "reason": "bad_theme"}
-	var living := living_override if not living_override.is_empty() else _living_peer_ids()
-	if not peer_id in living:
-		return {"ok": false, "reason": "not_living"}
-	votes[peer_id] = theme_id
-	if not _timer_running:
-		# First board interaction starts the 45s departure countdown.
-		_timer_running = true
-		_time_left = DEPART_TIME
-		_last_sync_sec = -1
-	return {"ok": true}
-
-
-## Vote for a destination. Server records; every peer syncs for board UI.
-@rpc("any_peer", "call_local")
-func cast_vote(theme_id: String) -> void:
-	if not multiplayer.is_server():
-		return
-	var sender := multiplayer.get_remote_sender_id()
-	if sender == 0:
-		sender = multiplayer.get_unique_id()
-	var res: Dictionary = record_vote(sender, theme_id)
-	if not bool(res.get("ok", false)):
-		return
-	rpc("sync_votes", votes)
-	if not _departing and _unanimous_theme() != "":
-		depart()
-
-
-## Keep every peer's physical board in sync with the server's vote table.
-@rpc("any_peer", "call_local")
-func sync_votes(v: Dictionary) -> void:
-	votes = v.duplicate()
-	var board := get_tree().get_first_node_in_group("departure_board")
-	if board != null:
-		board.set_tallies(votes)
-		if board.has_method("set_my_vote"):
-			board.set_my_vote(str(votes.get(multiplayer.get_unique_id(), "")))
-	# Issue #29: refresh the 2D popup tallies if it's open.
-	var hud := get_tree().get_first_node_in_group("hud")
-	if hud != null and hud.has_method("refresh_destination_popup"):
-		hud.refresh_destination_popup(votes, str(votes.get(multiplayer.get_unique_id(), "")))
-
-
-## Vendor stock (Phase 4): 3 fixed potions + 3 rotating items.
-## Rotating picks exclude potions, supermarket_loot, and meta-locked items
-## unless the local save has them unlocked. New stock every station visit.
 func _roll_vendor_stock() -> void:
 	vendor_stock = build_vendor_stock()
 	rpc("sync_vendor_stock", vendor_stock)
@@ -538,109 +386,6 @@ func _process_pending_vendor() -> void:
 			_refund_vendor(int(rec.get("peer", 0)), rec)
 
 
-@rpc("any_peer", "call_local")
-func station_timer_sync(time_left: float) -> void:
-	var hud := get_tree().get_first_node_in_group("hud")
-	if hud != null and hud.has_method("show_station_timer"):
-		hud.show_station_timer(time_left)
-
-
-## Timer expired without unanimity: tell every peer the clock restarted and
-## the vote stays open.
-@rpc("any_peer", "call_local")
-func vote_reset_notice() -> void:
-	var hud := get_tree().get_first_node_in_group("hud")
-	if hud != null and hud.has_method("show_toast"):
-		hud.show_toast("No agreement — vote again.")
-
-
-## Server-authoritative departure (issue #93 Phase 3): resolve the
-## destination, re-dress, then open the lobby doors and wait for the depart
-## lever — player-paced, no timer. The lever pull completes the departure
-## via _complete_departure -> departure_resolved, and the dungeon's ride
-## begins. living_override lets tests drive the flow without a scene tree
-## of players.
-func depart(living_override: Array = []) -> void:
-	if _departing or not multiplayer.is_server():
-		return
-	# Issue #203 (P3): a revealed run has no departure — the
-	# board flow is retired for it, wherever this station sits.
-	if Dungeon.revealed:
-		return
-	var living := living_override if not living_override.is_empty() else _living_peer_ids()
-	var theme_id := resolve_destination(votes, living)
-	if theme_id == "":
-		return # No unanimity — the train doesn't leave.
-	# Issue #11 Phase 1: ASCEND — party-wide prestige reset, not a destination.
-	if theme_id == "ASCEND":
-		_departing = true
-		rpc("_do_ascend")
-		return
-	_departing = true
-	apply_dressing(theme_id)
-	_open_lobby_for_boarding(theme_id)
-
-
-## Issue #11 Phase 1: ASCEND execution. Each player increments their OWN
-## profile ascension_count (not host-inherited), wipes their run, and starts
-## a fresh Cycle 1. Server triggers, clients execute locally.
-@rpc("any_peer", "call_local", "reliable")
-func _do_ascend() -> void:
-	# Increment own ascension count.
-	var new_count := SaveManager.add_ascension()
-	print("[Ascension] Ascended! Count: %d (+%d%% XP)" % [new_count, int((SaveManager.get_ascension_xp_mult() - 1.0) * 100.0)])
-	# Issue #11 Phase 2: full run wipe. Clear the current run slot
-	# (same wipe path as death — inventory, level, gold, bounties gone;
-	# profile achievements/unlocks/collections/trophies untouched).
-	var mode := NetworkManager.active_run_mode
-	var slot := NetworkManager.active_run_slot
-	if mode != "" and slot >= 0:
-		SaveManager.clear_run(mode, slot)
-	# Reset local player to fresh Cycle 1 state (level 1).
-	var player := get_tree().get_first_node_in_group("players")
-	if player != null and player.is_multiplayer_authority():
-		player.set("level", 1)
-		player.set("xp", 0)
-		# Clear inventory via the player's reset (if available).
-		if player.has_method("clear_inventory"):
-			player.clear_inventory()
-	# Update the HUD ascension indicator.
-	var hud := get_tree().get_first_node_in_group("hud")
-	if hud != null and hud.has_method("_update_ascension_indicator"):
-		hud._update_ascension_indicator()
-	# Reset the vote state so the board can be used again for the fresh run.
-	if multiplayer.is_server():
-		votes.clear()
-		_departing = false
-		rpc("sync_votes", votes)
-
-
-## Vote resolved: open the lobby doors, announce ALL ABOARD, and wait for
-## the depart lever (issue #93 Phase 3). Player-paced — no timer, no roster.
-func _open_lobby_for_boarding(theme_id: String) -> void:
-	_depart_theme = theme_id
-	_depart_requested = false
-	rpc("announce_boarding", theme_id)
-	# Issue #93 Phase 2: vote resolve opens the lobby doors.
-	if annex != null:
-		annex.set_lobby_doors(true)
-
-
-## Record a depart-lever pull from a peer. Pure logic (no RPC): the
-## request_depart RPC wrapper handles networking. The vote must have
-## resolved and no depart may already be in flight.
-## living_override lets tests drive the flow without a scene tree.
-## Returns {"ok": bool, ...}.
-func record_depart(peer_id: int, living_override: Array = []) -> Dictionary:
-	if not _departing or _depart_requested:
-		return {"ok": false, "reason": "not_ready"}
-	var living := living_override if not living_override.is_empty() else _living_peer_ids()
-	if not peer_id in living:
-		return {"ok": false, "reason": "not_living"}
-	_depart_requested = true
-	return {"ok": true}
-
-
 ## Is a station-local point inside the cab volume?
 func _point_in_cab(local: Vector3) -> bool:
 	return local.x >= CAB_X_MIN and local.x <= CAB_X_MAX \
@@ -669,7 +414,10 @@ func _living_outside_cab(living: Array) -> Array:
 ## outside_override lets tests drive the rule without a scene
 ## tree of players. Returns {"ok": bool, ...}.
 func record_cab_depart(peer_id: int, living_override: Array = [], outside_override: Variant = null) -> Dictionary:
-	if not _linear_mode():
+	# Issue #281: the cab is the only vehicle. At Warlord's the
+	# button stays inert (Jesse 2026-10-28: the way out is the
+	# clear, never a ride); a revealed run has no departures.
+	if _current_theme() == "warlord" or Dungeon.revealed:
 		return {"ok": false, "reason": "not_linear"}
 	if not _departing or _depart_requested:
 		return {"ok": false, "reason": "not_ready"}
@@ -723,26 +471,6 @@ func request_vault_entry() -> void:
 	_begin_departure_close()
 
 
-## Depart lever pulled in the lobby. Server validates; any living player may
-## pull it. Stragglers outside are pulled into the lobby by the ride.
-@rpc("any_peer", "call_local")
-func request_depart() -> void:
-	if not multiplayer.is_server():
-		return
-	var sender := multiplayer.get_remote_sender_id()
-	if sender == 0:
-		sender = multiplayer.get_unique_id()
-	var res: Dictionary = record_depart(sender)
-	if not bool(res.get("ok", false)):
-		return
-	AudioManager.sfx("board_chime")
-	# Issue #201 (spec section 2): station texts retire in Act 1 —
-	# the board label position carries nothing in linear mode.
-	if _board_label != null and not _linear_mode():
-		_board_label.text = "DEPARTING"
-	_begin_departure_close()
-
-
 ## Cab button pressed (Jesse 2026-10-27). Server validates;
 ## on success the cab doors close and the departure resolves
 ## through the same chain the lever uses. A press with
@@ -786,9 +514,9 @@ func _apply_cab_close() -> void:
 	set_cab_doors(false)
 
 
-## Lever accepted: close the lobby doors, wait out the 2s door-close
-## animation, then complete the departure and hand off to the dungeon's
-## ride chain.
+## Departure accepted (vault door): wait out the 2s window,
+## then complete the departure and hand off to the dungeon's
+## hop chain.
 func _begin_departure_close() -> void:
 	_apply_depart_close()
 	await get_tree().create_timer(DEPART_CLOSE_TIME).timeout
@@ -796,81 +524,19 @@ func _begin_departure_close() -> void:
 
 
 ## Door-close half of the departure (split out so tests can drive the door
-## state without the 2s timer).
+## state without the 2s timer). Issue #281: the lobby is gone —
+## nothing closes here; the wait in _begin_departure_close is the
+## whole beat.
 func _apply_depart_close() -> void:
-	if annex != null:
-		annex.set_lobby_doors(false)
+	pass
 
 
-## Doors are shut: lock up, resolve the departure. The dungeon drives the
-## whistle / pull-aboard / fade ride and hops to the train interior.
+## Doors are shut: lock up, resolve the departure. The dungeon
+## saves and hops to the elevator cab.
 ## Split out so tests can drive completion without the 2s timer.
 func _complete_departure() -> void:
 	AudioManager.sfx("door_lock")
 	departure_resolved.emit(_depart_theme)
-
-
-## ALL ABOARD banner on every peer, retargeted to the lobby doors opening
-## (issue #93 Phase 3): the vote resolved, walk in at your own pace.
-@rpc("any_peer", "call_local")
-func announce_boarding(theme_id: String) -> void:
-	AudioManager.sfx("all_aboard")
-	var hud := get_tree().get_first_node_in_group("hud")
-	if hud != null and hud.has_method("announce"):
-		hud.announce("ALL ABOARD!")
-	# Issue #71: the SELECT DESTINATION popup must not linger past the vote
-	# — it covered the doorway instruction.
-	if hud != null and hud.has_method("close_destination_popup"):
-		hud.close_destination_popup()
-	if hud != null and hud.has_method("show_now_boarding"):
-		hud.show_now_boarding(theme_id)
-	if _board_label != null:
-		_board_label.text = "NOW BOARDING: " + theme_id.to_upper()
-
-
-## Departure ride for the annex (issue #2 Phase 3): re-dress for the
-## resolved theme, whistle, pull stragglers aboard, chug + rumble, fade to
-## black. Called on all peers via the dungeon's begin_annex_departure rpc.
-func play_departure_ride(theme_id: String, spots: Dictionary) -> void:
-	# Issue #201 (spec section 2): the annex re-dress to the
-	# DEPARTURE theme is legacy-only; in linear mode the hub
-	# keeps the current level's dressing through the ride.
-	if not _linear_mode():
-		apply_dressing(theme_id)
-	# Jesse's whistle recording (train_whistle.mp3, file-override) — legacy
-	# only under #201: the Act 1 beat has no whistle, chug or rumble.
-	if not _linear_mode():
-		AudioManager.sfx("train_whistle")
-	pull_aboard(spots) # moves players, toasts "All aboard!", hides the timer
-	var hud := get_tree().get_first_node_in_group("hud")
-	if hud != null and hud.has_method("fade_out"):
-		hud.fade_out(1.2)
-	await get_tree().create_timer(1.0).timeout
-	if TrainInterior.USE_SYNTH_TRAIN_CUES and not _linear_mode():
-		AudioManager.sfx("train_chug")
-		AudioManager.sfx("rumble")
-
-
-@rpc("any_peer", "call_local")
-func pull_aboard(spots: Dictionary) -> void:
-	# Anyone mid-vote steps away from the board first.
-	for n in get_tree().get_nodes_in_group("players"):
-		if n.has_method("exit_reading"):
-			n.exit_reading()
-	var me := _my_player()
-	if me != null:
-		# Fallback is station-relative (hall coordinates).
-		var fallback: Vector3 = to_global(Vector3(0, 0.1, 2.0))
-		var spot: Vector3 = spots.get(multiplayer.get_unique_id(), fallback)
-		me.global_position = spot
-	var hud := get_tree().get_first_node_in_group("hud")
-	if hud != null:
-		# Issue #201 (spec section 7): the "All aboard!" toast is
-		# retired in Act 1 — the pull itself is unchanged.
-		if hud.has_method("toast") and not _linear_mode():
-			hud.toast("All aboard!")
-		if hud.has_method("hide_station_timer"):
-			hud.hide_station_timer()
 
 
 # --- Players (the dungeon owns spawning; the station only looks players up) ---
@@ -941,83 +607,36 @@ func _cyl(parent: Node3D, r_top: float, r_bot: float, h: float, pos: Vector3, ma
 	return mi
 
 
-## Annex-hall content layout (issue #2 Phase 2): train along the north side,
-## departures board facing the corridor entrance (+z), vendor east, heal pad
+## Annex-hall content layout (issue #2 Phase 2): elevator bank along
+## the north side, vendor east, heal pad
 ## west. All coordinates are local to the station node, which the dungeon
 ## places at the hall center. No floor/environment/lamps/Players of its own
 ## — the annex shell and the dungeon provide those.
 func _build_station_embedded() -> void:
 	var dark := _mat(Color(0.16, 0.15, 0.17))
 	var steel := _mat(Color(0.35, 0.36, 0.40))
-	var wood := _mat(Color(0.45, 0.32, 0.20))
-	var wood_dark := _mat(Color(0.32, 0.22, 0.14))
-	var train_green := _mat(Color(0.10, 0.28, 0.16))
-	var win_glow := _mat(Color(1.0, 0.75, 0.35), Color(1.0, 0.65, 0.25), 2.5)
 	var lamp_glow := _mat(Color(1.0, 0.85, 0.55), Color(1.0, 0.75, 0.40), 3.0)
 	var heal_glow := _mat(Color(0.25, 0.95, 0.45), Color(0.20, 0.90, 0.40), 2.0)
 	var ring_gold := _mat(Color(1.0, 0.80, 0.30), Color(1.0, 0.70, 0.20), 1.8)
 
 	# North strip. Legacy: two steel rails + wooden sleepers.
-	# Issue #201 (spec section 4): in an Act 1 hub a plain elevator
-	# bank stands in an unadorned wall where the tracks were.
-	if _elevator_dressed():
-		_build_elevator_bank()
-	else:
-		_box(self, Vector3(19, 0.14, 0.14), Vector3(-1.5, 0.10, -5.3), steel)
-		_box(self, Vector3(19, 0.14, 0.14), Vector3(-1.5, 0.10, -3.7), steel)
-		var sleepers := Node3D.new()
-		sleepers.name = "Sleepers"
-		add_child(sleepers)
-		for x in range(-11, 9, 2):
-			_box(sleepers, Vector3(0.5, 0.08, 3.4), Vector3(x, 0.05, -4.5), wood_dark)
+	# Issue #201 (spec section 4): a plain elevator bank stands
+	# in an unadorned wall where the tracks were. Issue #281:
+	# every hub — the rails/sleepers dressing is gone.
+	_build_elevator_bank()
 
-	# Issue #97: old green-box train prop removed (Jesse). The #93 rework
-	# retired the old boarding flow; the prop was never deleted.
-
-	# Doorway marker: gold pulse ring + destination signage at the lobby
-	# doorway (issue #93). Issue #99: doorway moved to the SOUTH wall —
-	# ring/label follow it. Probed LobbyDoorBlocker AABB: doorway center at
-	# hall-local z=3.25 (wall plane). The marker sits 0.25 inside the lobby
-	# at z=3.0 — the same interior-face offset the original had (old marker
-	# z=-2.0 vs old wall plane -2.25); at the raw wall plane the label
-	# embeds in the lintel and is invisible (verified via Xvfb shots). The
-	# label rides a further 0.05 inside to clear the lintel face cleanly
-	# (coplanar placement z-fights as a dark bar in captures).
-	# The ring is pure ambience; the label shows NOW BOARDING once the vote
-	# resolves.
+	# Gold pulse ring at the cab doorway — pure ambience.
 	_ring = MeshInstance3D.new()
 	var torus := TorusMesh.new()
 	torus.inner_radius = 2.2
 	torus.outer_radius = 2.5
 	torus.material = ring_gold
 	_ring.mesh = torus
-	# Issue #239: in a no-lobby (linear) hub there is no lobby
-	# doorway to straddle — the ring moves to the cab doorway,
-	# centered on the cab with its north arc at the threshold.
-	# Legacy and Warlord hubs keep the doorway spot. One
-	# predicate (StationAnnex.is_linear_hub), read live like the
-	# station's other mode tests.
-	_ring.position = Vector3(-1.5, 0.06, -3.6) \
-		if StationAnnex.is_linear_hub() else Vector3(-1, 0.06, 3.0)
+	# Issue #239: the ring sits at the cab doorway, centered on
+	# the cab with its north arc at the threshold (issue #281:
+	# the lobby doorway spot is gone with the lobby).
+	_ring.position = Vector3(-1.5, 0.06, -3.6)
 	add_child(_ring)
-	# Issue #201 slice 2, gate amendment: the BOARD HERE label is NOT
-	# built in an Act 1 hub — under Jesse's no-clues rule there is no
-	# boarding in Act 1, and "board" is the root of the forbidden
-	# token family. The ring (pure ambience) stays; the legacy marker
-	# is untouched (its writers null-guard _board_label).
-	if not _linear_mode():
-		var board_label := Label3D.new()
-		board_label.text = "BOARD HERE"
-		board_label.font_size = 96
-		board_label.modulate = Color(1.0, 0.85, 0.40)
-		board_label.outline_size = 12
-		# resolves the lintel-face z-fighting the coplanar 3.0 placement showed
-		# in Xvfb captures; visually identical in-game.
-		board_label.position = Vector3(-1, 2.8, 2.95)
-		board_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		add_child(board_label)
-		_board_label = board_label
-
 	# Heal pad (Phase 4): glowing green disc + REST sign + heal trigger.
 	_cyl(self, 2.0, 2.0, 0.10, Vector3(-9.5, 0.06, 3.5), heal_glow)
 	var rest_label := Label3D.new()
@@ -1054,16 +673,6 @@ func _build_station_embedded() -> void:
 	vault.position = Vector3(-10, 0, -0.5)
 	add_child(vault)
 
-	# Departure board (Phase 2): faces the corridor entrance (+z).
-	# Issue #201 (spec sections 2/5): in linear mode the board is
-	# not built at all — no votes, no popup, no Vault row; the
-	# hub door below replaces the row.
-	if not _linear_mode():
-		var board := DepartureBoardScript.new()
-		board.name = "DepartureBoard"
-		board.position = Vector3(7, 0, 4.2)
-		add_child(board)
-
 	# Issue #201 (spec section 5): Mason's Vault hub door — a
 	# plain, unsigned door in the hub's north wall, present only
 	# while the gate is open (visibility follows the verdict in
@@ -1082,20 +691,6 @@ func _build_station_embedded() -> void:
 	bounty_board.name = "BountyBoard"
 	bounty_board.position = Vector3(3.2, 0, 4.2)
 	add_child(bounty_board)
-
-	# NOW BOARDING sign (Phase 5): big gold label above the train.
-	# Issue #63: wide enough for full destination names (no truncation).
-	# Issue #201 (spec sections 4/7): not built in an Act 1 hub at all —
-	# apply_dressing's write is null-guarded.
-	if not _linear_mode():
-		_boarding_sign = Label3D.new()
-		_boarding_sign.font_size = 84
-		_boarding_sign.width = 1200.0
-		_boarding_sign.modulate = Color(1.0, 0.82, 0.35)
-		_boarding_sign.outline_size = 12
-		_boarding_sign.position = Vector3(-1, 3.9, -3.6)
-		_boarding_sign.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		add_child(_boarding_sign)
 
 	# Per-theme dressing props (Phase 5); only the active set is visible.
 	_build_dressing()
@@ -1121,14 +716,13 @@ func _build_elevator_bank() -> void:
 		# Frame + indicator lamp for every pair.
 		_box(bank, Vector3(2.7, 2.95, 0.14), Vector3(dx, 1.475, -5.32), dark)
 		_box(bank, Vector3(0.18, 0.18, 0.06), Vector3(dx, 3.12, -5.28), lamp_glow)
-		# Closed slabs — except the middle pair in a cab hub,
-		# whose doors are the walk-in cab's real sliding doors.
-		if _cab_hub() and dx == -1.5:
+		# Closed slabs — except the middle pair, whose doors
+		# are the walk-in cab's real sliding doors.
+		if dx == -1.5:
 			continue
 		_box(bank, Vector3(1.16, 2.75, 0.10), Vector3(dx - 0.60, 1.375, -5.26), steel)
 		_box(bank, Vector3(1.16, 2.75, 0.10), Vector3(dx + 0.60, 1.375, -5.26), steel)
-	if _cab_hub():
-		_build_cab(bank)
+	_build_cab(bank)
 
 
 ## One cab solid: a collision shape on the given body plus an
@@ -1147,8 +741,7 @@ func _cab_solid(body: StaticBody3D, size: Vector3, pos: Vector3, mat: Material, 
 ## The walk-in cab behind the bank's middle pair (Jesse
 ## 2026-10-27): a plain car whose sliding doors stand open,
 ## panel collision so the fake pairs stay solid, and the
-## button that departs. Cab hubs only (see _cab_hub) —
-## legacy banks stay visual exactly as built above. At
+## button that departs (issue #281: every hub). At
 ## Warlord's the button is unarmed furniture (Jesse
 ## 2026-10-28). No text anywhere (the bank's no-signage
 ## rule stands; the button's prompt is dynamic, at the
@@ -1247,9 +840,10 @@ func _apply_cab_doors(open: bool) -> void:
 		shape.set_deferred("disabled", open)
 
 
-## Dress the station for a destination theme: tint the lamps, show that
-## theme's prop set, set the NOW BOARDING sign. Unknown ids fall back to
-## village. Called on load (rotation default) and again when a vote resolves.
+## Dress the station for a theme: tint the lamps, show that
+## theme's prop set. Unknown ids fall back to village. Called on
+## load (the current level's theme in linear mode, else the
+## rotation default).
 func apply_dressing(theme_id: String) -> void:
 	# The apex arena (issue #5) and misty docks (issue #102) are board
 	# destinations, not THEME_ORDER entries — allow them explicitly.
@@ -1263,8 +857,6 @@ func apply_dressing(theme_id: String) -> void:
 	if _dressing != null:
 		for child in _dressing.get_children():
 			child.visible = (child.name == tid)
-	if _boarding_sign != null:
-		_boarding_sign.text = "NOW BOARDING: %s" % [Station.theme_display_name(tid).to_upper()]
 
 
 ## Prop set builder: one Node3D per theme under Dressing. All procedural,

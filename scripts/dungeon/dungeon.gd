@@ -69,16 +69,10 @@ static func apex_boss_id(cycle_number: int) -> String:
 	return APEX_BOSS_IDS[idx]
 
 
-## Destinations offered on the departure board for the upcoming level: the
-## five themes, with warlord swapped for the APEX ARENA on apex cycles.
-## The swap plays the apex_announce sting once per apex cycle (issue #5) —
-## not on every call, since vote validation re-queries this on each vote.
-static var _last_apex_announce_cycle := -1
-
 ## Issue #182 (Mason's Vault P1): the vault gate verdict, mirrored
 ## from NetworkManager's host computation by the lan_sync handler
-## on every peer. board_destinations() reads ONLY this static:
-## when it is false the vault does not exist anywhere a player
+## on every peer. When it is false the vault does not exist
+## anywhere a player
 ## can see (secrecy is structural).
 static var vault_gate_open := false
 
@@ -919,30 +913,18 @@ static func warlord_solo_ai_count(level_number: int) -> int:
 static func puzzle_key_count_for(base_keys: int, level_number: int) -> int:
 	return mini(8, base_keys + loop_index_for(level_number))
 
-static func board_destinations(next_level: int) -> Array[String]:
-	var out: Array[String] = []
-	var cycle := int((next_level - 1) / THEME_ORDER.size()) + 1
-	var apex := is_apex_cycle(cycle)
-	for tid in THEME_ORDER:
-		if apex and tid == "warlord":
-			out.append("apex")
-		else:
-			out.append(tid)
-	# Issue #102: misty docks is an opt-in 6th destination — never enters
-	# THEME_ORDER, so the rotation and cycle math are untouched.
-	out.append("misty_docks")
-	# Issue #182 (Mason's Vault P1): the vault appends after the
-	# docks ONLY when the gate is open — its presence in this list
-	# is the sole board signal. Closed, the list is byte-identical
-	# to the pre-vault list. Like the docks it never enters
-	# THEME_ORDER, so it rides the opt-in flow (incl. no cycle
-	# advance) exactly.
-	if vault_gate_open:
-		out.append("mason_vault")
-	if apex and _last_apex_announce_cycle != cycle:
-		_last_apex_announce_cycle = cycle
-		AudioManager.sfx("apex_announce")
-	return out
+## The rotation theme at a level number: THEME_ORDER directly,
+## with warlord swapped for the APEX ARENA on apex cycles
+## (issue #5). The axis-closed hub's cab destination and the
+## save-display / pause-save readers resolve through this
+## (issue #281: replaces the departure board's destination list).
+static func rotation_theme_at(level_number: int) -> String:
+	var idx := (level_number - 1) % THEME_ORDER.size()
+	var tid: String = THEME_ORDER[idx]
+	var cycle := loop_index_for(level_number) + 1
+	if tid == "warlord" and is_apex_cycle(cycle):
+		return "apex"
+	return tid
 
 
 ## Boss spawn scaling (issue #5): normal bosses get danger x host difficulty;
@@ -1002,7 +984,6 @@ static var saved_player_states: Dictionary = {}
 ## dungeon-entry arrival beat skips the brake + banner (the car already
 ## played them at the platform) — the fade-in stays.
 static var spawn_in_annex := false
-static var arrived_by_train := false
 ## Issue #201 (spec section 3): the elevator cab's disembark sets this
 ## instead — the dungeon-entry beat treats it like a train arrival
 ## (the cab already showed the name-alone banner), and Act 2's train
@@ -2015,27 +1996,19 @@ func _do_spawn(peer_id: int, class_id: String, pos: Vector3, steam_id: int = 0) 
 		_local_hud = HudScene.instantiate()
 		add_child(_local_hud)
 		_local_hud.setup(p)
-		# Arrival: fade in from the train ride. When stepping out of the car
-		# (issue #3 Phase 3) the platform already played the brake screech +
-		# NOW ARRIVING banner — the dungeon entry just fades in.
+		# Arrival: fade in from the cab ride.
 		_local_hud.fade_in(1.5)
-		if arrived_by_train:
-			arrived_by_train = false
-		elif arrived_by_elevator:
+		if arrived_by_elevator:
 			# Issue #201 (spec section 3): the cab already announced
 			# the destination's name alone at its arrival — no second
-			# banner, no brake here.
+			# banner here.
 			arrived_by_elevator = false
-		elif act1_step >= 0:
-			# Issue #201 (fork 4): a direct Act 1 entry (run start,
+		else:
+			# Issue #201 (fork 4): a direct entry (run start,
 			# continue) announces the level's display name alone —
-			# no verb around it, and no train brake in Act 1.
+			# no verb around it.
 			_local_hud.announce(theme.display_name,
 				Dungeon.arrival_tint(theme.theme_id))
-		else:
-			_local_hud.announce("NOW ARRIVING: %s" % [theme.display_name],
-				Dungeon.arrival_tint(theme.theme_id))
-			AudioManager.sfx("train_brake")
 	if multiplayer.is_server():
 		# Bounty Board (issue #7): fresh progress for the new level, before
 		# the forfeit snapshot so entry state includes it. Team goals: the
@@ -5111,10 +5084,7 @@ func _on_station_departure_resolved(theme_id: String) -> void:
 	# the save written below stores the pin (its continues re-enter
 	# the baked scene; see select_baked).
 	seed = fresh_seed_for(theme_id, new_level, seed)
-	rpc("begin_annex_departure", theme_id, _boarding_spots())
-	# 3.5s ride: 1.2s fade + ~1s black, whistle into chug. No moving-train
-	# gameplay (scope control).
-	await get_tree().create_timer(3.5).timeout
+	rpc("begin_annex_departure", theme_id)
 	# Save point (moved here from the old station's depart()): persist the
 	# run so it can be continued from the menu. Server-only.
 	# Issue #201 (census site 9): the deepest-cycle write reads the
@@ -5200,40 +5170,12 @@ func _apply_forfeits() -> void:
 			child.rpc_id(pid, "apply_forfeit_net")
 
 
-## Boarding spots near the train doors (global), one per connected player.
-## The server assigns; every peer moves its own player (see pull_aboard).
-## Straggler pull spots (issue #93 Phase 3): players outside the lobby at
-## depart time are pulled INTO the lobby. The server assigns; every peer
-## moves its own player (see pull_aboard).
-func _boarding_spots() -> Dictionary:
-	var spots := {}
-	var station := get_node_or_null("Station")
-	var annex := get_node_or_null("StationAnnex") as StationAnnex
-	var locals: Array = []
-	if annex != null and annex.has_method("lobby_spawn_spots"):
-		locals = annex.lobby_spawn_spots()
-		# Lobby spots sit at y=0; lift to boot height.
-		locals = locals.map(func(s): var v: Vector3 = s; v.y = 0.1; return v)
-	if locals.is_empty():
-		# Fallback grid (Jesse 2026-10-10): 12 spots, was 4.
-		for r in 3:
-			for c in 4:
-				locals.append(Vector3(-3.5 + c * 2.0, 0.1, -2.5 + r * 2.0))
-	var i := 0
-	var holders := get_node_or_null("Players")
-	if holders != null:
-		for child in holders.get_children():
-			var pid := child.get_multiplayer_authority()
-			var lp: Vector3 = locals[i % locals.size()]
-			spots[pid] = station.to_global(lp) if station != null else lp
-			i += 1
-	return spots
-
-
-## Departure ride (all peers): the station plays whistle/pull-aboard/
-## chug+rumble/fade locally.
+## Departure beat (all peers): leaving the supermarket
+## confiscates its loot. (Issue #281: the annex ride leg —
+## whistle/pull-aboard/fade — is gone; the cab hop follows
+## immediately.)
 @rpc("any_peer", "call_local")
-func begin_annex_departure(theme_id: String, spots: Dictionary) -> void:
+func begin_annex_departure(theme_id: String) -> void:
 	# Leaving the supermarket: confiscate supermarket loot (potions stay).
 	# Cash persists across the run — only loot is taken. Each peer strips
 	# its own player (moved here from the old go_to_station_net).
@@ -5248,9 +5190,6 @@ func begin_annex_departure(theme_id: String, spots: Dictionary) -> void:
 				if not bool(item.get("supermarket_loot")):
 					kept.append(entry)
 			me.set("inventory", kept)
-	var station := get_node_or_null("Station")
-	if station != null and station.has_method("play_departure_ride"):
-		station.play_departure_ride(theme_id, spots)
 
 
 ## Train interior boarding (issue #3 Phase 1, all peers): capture each peer's
@@ -5315,37 +5254,25 @@ func board_train_interior(theme_id: String, new_seed: int, new_level: int, class
 		Dungeon.act1_step = act1_step_next
 	else:
 		Dungeon.act1_step = derive_act1_step(theme_id, new_level)
-	# Issue #201 (spec section 3): the vehicle is chosen by the
-	# DESTINATION's axis state, resolved just above — an Act 1 hop
-	# boards the elevator cab; a legacy hop (axis closed, incl. every
-	# departure out of the Warlord hub) boards the train interior,
-	# whose script and scene stay in-tree untouched for the interim
-	# flow and Act 2's real train. Both vehicles expose the same
-	# statics, so the handoff below is vehicle-agnostic.
-	# Runtime load: the vehicle scripts reference the Dungeon class,
-	# so a parse-time reference here would be a cyclic dependency
-	# (same pattern as the station.gd runtime load in _build_station_annex_content).
-	var to_cab := Dungeon.act1_step >= 0
+	# Issue #281: the elevator cab is the only between-level
+	# vehicle (the Act 1 train is removed; Act 2's world train
+	# boards through NetworkManager's grant, never here).
+	# Runtime load: the vehicle script references the Dungeon
+	# class, so a parse-time reference here would be a cyclic
+	# dependency (same pattern as the station.gd runtime load in
+	# _build_station_annex_content).
 	var InteriorScript: GDScript = load(
-		"res://scripts/station/elevator_cab.gd" if to_cab
-		else "res://scripts/station/train_interior.gd")
+		"res://scripts/station/elevator_cab.gd")
 	InteriorScript.passenger_classes = classes
 	InteriorScript.passenger_steam_ids = peer_steam_ids.duplicate()
 	InteriorScript.ride_theme_id = theme_id
 	# Fresh trip: the interior's late-_ready ride check must not see a stale
 	# ride_active from the previous ride (issue #3 Phase 3).
 	InteriorScript.ride_active = false
-	if not to_cab:
-		# Issue #244 T3: a hub ride is never a world ride
-		# (the world flow sets this on its own grant).
-		InteriorScript.world_ride = false
-	# Issue #93 Phase 3: the depart lever completes the departure — the
-	# car doors stay closed + locked for the ride.
+	# The departure completes with the doors closed + locked
+	# for the ride.
 	InteriorScript.doors_locked = true
-	if to_cab:
-		get_tree().call_deferred("change_scene_to_file", "res://scenes/station/elevator_cab.tscn")
-	else:
-		get_tree().call_deferred("change_scene_to_file", "res://scenes/station/train_interior.tscn")
+	get_tree().call_deferred("change_scene_to_file", "res://scenes/station/elevator_cab.tscn")
 
 
 ## Train disembark (issue #93 Phase 3): the party steps out of the car into

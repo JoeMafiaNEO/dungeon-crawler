@@ -146,7 +146,6 @@ const KEYBIND_ACTIONS := [
 	["pause", "Pause"],
 ]
 const CLOSE_HINT_TEMPLATE := "{close_keys} — close"
-const DEST_HINT_TEMPLATE := "{choose} a destination to vote. Unanimous vote departs the train.  ({close_keys_tight} closes)"
 
 
 func _track_prompt_label(l: Label, template: String) -> void:
@@ -1647,9 +1646,6 @@ func _pad_back() -> bool:
 		# the mouse and Esc both reach.
 		(_quit_dialog.get_cancel_button() as Button).pressed.emit()
 		return true
-	if dest_popup_open and _cipher_grace <= 0.0:
-		close_destination_popup()
-		return true
 	if cipher_popup_open and _cipher_grace <= 0.0:
 		close_cipher_popup()
 		return true
@@ -1679,13 +1675,6 @@ func _input(event: InputEvent) -> void:
 		if _pad_back():
 			get_viewport().set_input_as_handled()
 			return
-	if dest_popup_open and _cipher_grace <= 0.0:
-		if event is InputEventKey:
-			var dk := event as InputEventKey
-			if dk.pressed and not dk.echo and (dk.physical_keycode == KEY_E or dk.physical_keycode == KEY_ESCAPE):
-				close_destination_popup()
-				get_viewport().set_input_as_handled()
-				return
 	if not cipher_popup_open or _cipher_grace > 0.0:
 		return
 	if event is InputEventKey:
@@ -1751,164 +1740,10 @@ func close_cipher_popup() -> void:
 	_release_focus()
 
 
-## Destination board popup (issue #29): 2D menu replacing the 3D
-## walk-up-and-read interaction. Lists destinations, click to vote.
-## Voting/unanimous rules unchanged — only the surface changed.
+## Issue #281: the destination board popup is removed with the
+## Act 1 train. dest_popup_open stays (player.gd's input gates
+## read it) — permanently false.
 var dest_popup_open := false
-var _dest_popup: Control = null
-var _dest_list: VBoxContainer = null
-var _dest_station: Node = null
-var _dest_destinations: Array = []
-var _dest_next_level := 1
-
-
-func open_destination_popup(station: Node, destinations: Array, next_level: int) -> void:
-	close_destination_popup()
-	_cipher_grace = 0.3
-	dest_popup_open = true
-	_dest_station = station
-	_dest_destinations = destinations.duplicate()
-	_dest_next_level = next_level
-	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-	var root := Control.new()
-	root.set_anchors_preset(Control.PRESET_FULL_RECT)
-	var bg := ColorRect.new()
-	bg.color = Color(0, 0, 0, 0.55)
-	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
-	root.add_child(bg)
-	var center := CenterContainer.new()
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
-	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(520, 0)
-	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 8)
-	panel.add_child(vb)
-	var title := Label.new()
-	title.text = "SELECT DESTINATION"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_size_override("font_size", 22)
-	title.add_theme_color_override("font_color", Color(1.0, 0.85, 0.4))
-	vb.add_child(title)
-	var hint := Label.new()
-	hint.text = PromptText.resolve(DEST_HINT_TEMPLATE)
-	_track_prompt_label(hint, DEST_HINT_TEMPLATE)
-	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	hint.add_theme_font_size_override("font_size", 13)
-	hint.add_theme_color_override("font_color", Color(0.75, 0.75, 0.75))
-	vb.add_child(hint)
-	_dest_list = VBoxContainer.new()
-	_dest_list.add_theme_constant_override("separation", 4)
-	vb.add_child(_dest_list)
-	center.add_child(panel)
-	root.add_child(center)
-	_dest_popup = root
-	add_child(root)
-	_refresh_destination_list()
-	AudioManager.sfx("ui_click")
-	# Issue #152 (§2.3): the destination rows are chained Buttons and
-	# the first row takes focus — this popup IS the pad route.
-	FocusChain.apply(root, null)
-
-
-func close_destination_popup() -> void:
-	if _dest_popup != null and is_instance_valid(_dest_popup):
-		_dest_popup.queue_free()
-	_dest_popup = null
-	_dest_list = null
-	_dest_station = null
-	dest_popup_open = false
-	if not is_paused and not cipher_popup_open:
-		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
-	# Issue #191 (section A): the popup closes over gameplay —
-	# focus is released.
-	_release_focus()
-
-
-## Rebuild the destination buttons with current vote tallies.
-## Called on open and whenever sync_votes arrives.
-func refresh_destination_popup(votes: Dictionary, my_vote: String) -> void:
-	if not dest_popup_open:
-		return
-	_refresh_destination_list(votes, my_vote)
-
-
-func _refresh_destination_list(votes: Dictionary = {}, my_vote: String = "") -> void:
-	if _dest_list == null:
-		return
-	for c in _dest_list.get_children():
-		c.queue_free()
-	# Pull live votes from the station if not supplied.
-	if votes.is_empty() and _dest_station != null:
-		var sv = _dest_station.get("votes")
-		if sv is Dictionary:
-			votes = sv
-	# Count votes per destination.
-	var tallies := {}
-	for tid in _dest_destinations:
-		tallies[tid] = 0
-	for peer_id in votes:
-		var tid := str(votes[peer_id])
-		if tallies.has(tid):
-			tallies[tid] = int(tallies[tid]) + 1
-	for tid in _dest_destinations:
-		var btn := Button.new()
-		var row_text := DepartureBoard.row_base_text(tid, _dest_next_level)
-		var n := int(tallies.get(tid, 0))
-		var label := row_text
-		if n > 0:
-			label += "   [%d vote%s]" % [n, "" if n == 1 else "s"]
-		if tid == my_vote:
-			label = ">> " + label
-		btn.text = label
-		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		btn.add_theme_font_size_override("font_size", 15)
-		if tid == my_vote:
-			btn.add_theme_color_override("font_color", Color(1.0, 0.85, 0.4))
-		var theme_id: String = str(tid)
-		btn.pressed.connect(_on_destination_chosen.bind(theme_id))
-		_dest_list.add_child(btn)
-	# Issue #11 Phase 1: ASCEND gold row (fixed 6th row, zero-scroll preserved).
-	# Uses the same unanimous-vote flow with special id "ASCEND".
-	var ascend_btn := Button.new()
-	var asc_count := SaveManager.get_ascension_count()
-	var asc_label := "ASCEND — Reset to Cycle 1 (+%d%% XP, %d ascensions)" % [
-		int((SaveManager.get_ascension_xp_mult() - 1.0) * 100.0), asc_count]
-	var asc_votes := 0
-	for peer_id in votes:
-		if str(votes[peer_id]) == "ASCEND":
-			asc_votes += 1
-	if asc_votes > 0:
-		asc_label += "   [%d vote%s]" % [asc_votes, "" if asc_votes == 1 else "s"]
-	if my_vote == "ASCEND":
-		asc_label = ">> " + asc_label
-	ascend_btn.text = asc_label
-	ascend_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	ascend_btn.add_theme_font_size_override("font_size", 15)
-	ascend_btn.add_theme_color_override("font_color", Color(1.0, 0.85, 0.3))
-	ascend_btn.pressed.connect(_on_destination_chosen.bind("ASCEND"))
-	_dest_list.add_child(ascend_btn)
-	# Issue #152: rows were just rebuilt (freed + recreated) — re-chain
-	# and re-seed if the focused row died in the rebuild.
-	if dest_popup_open and _dest_popup != null:
-		FocusChain.apply(_dest_popup, null)
-
-
-func _on_destination_chosen(theme_id: String) -> void:
-	if _dest_station == null or not is_instance_valid(_dest_station):
-		return
-	# Issue #11 Phase 1: Solo ASCEND gets a confirm modal.
-	if theme_id == "ASCEND":
-		var players := get_tree().get_nodes_in_group("players")
-		if players.size() <= 1:
-			_show_quit_confirm(
-				"Reset this run to Cycle 1? You keep nothing but +5% XP forever.",
-				func() -> void: _dest_station.rpc("cast_vote", "ASCEND"))
-			return
-	_dest_station.rpc("cast_vote", theme_id)
-	AudioManager.sfx("ui_click")
-	# Refresh to show my vote highlight; the server sync_votes will
-	# refresh again with the authoritative tallies.
-	_refresh_destination_list()
 
 
 ## Poem popup: verse + cipher + shift hint. Game keeps running.
@@ -2121,10 +1956,10 @@ func _capture_pause_save_snapshot() -> Dictionary:
 	if in_station and station != null:
 		snap["at_station"] = true
 		var nl := Station.next_level_number
-		# board_destinations() swaps warlord for the APEX ARENA on apex
-		# cycles (issue #5) so the saved next theme agrees with the board.
-		var dests := Dungeon.board_destinations(nl)
-		snap["theme_id"] = dests[(nl - 1) % dests.size()]
+		# The rotation theme at the next level (apex swap
+		# included) — the cab's destination in an axis-closed
+		# hub; in Act 1 the axis derives the theme on continue.
+		snap["theme_id"] = Dungeon.rotation_theme_at(nl)
 		snap["level_number"] = nl
 		snap["seed"] = int(station.get("departure_seed"))
 	elif dungeon != null:
@@ -2925,27 +2760,9 @@ func fade_in(dur: float) -> void:
 
 # --- Train station (Phase 1) ---
 
-## Top-center gold countdown, driven by the server's station_timer_sync.
-func show_station_timer(sec: float) -> void:
-	var s := int(ceil(maxf(sec, 0.0)))
-	%StationTimerLabel.text = "TRAIN DEPARTS IN %d:%02d — BOARD!" % [s / 60, s % 60]
-	%StationTimerLabel.visible = true
-
-
 func hide_station_timer() -> void:
 	%StationTimerLabel.visible = false
 	_boarding_active = false
-
-
-## Boarding status (issue #93 Phase 3): the vote resolved, the lobby doors
-## are open, and the party is waiting on the depart lever. Reuses the
-## station timer label — no new UI chrome. Hide via hide_station_timer.
-func show_now_boarding(theme_id: String) -> void:
-	%StationTimerLabel.text = "NOW BOARDING: %s — pull the depart lever" % theme_id.to_upper()
-	%StationTimerLabel.visible = true
-	# Issue #62: boarding started — hide the wave button immediately.
-	_boarding_active = true
-	%NextWaveButton.visible = false
 
 
 ## Ride status (issue #3 Phase 3): destination + arrival countdown. Reuses

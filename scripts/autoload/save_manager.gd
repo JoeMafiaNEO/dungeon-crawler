@@ -1228,8 +1228,7 @@ func run_summary(run: Dictionary) -> String:
 	var display_level := int(run.get("level_number", 1))
 	if at_station and display_level > 1:
 		var cleared := display_level - 1
-		var dests := Dungeon.board_destinations(cleared)
-		display_theme_id = dests[(cleared - 1) % dests.size()]
+		display_theme_id = Dungeon.rotation_theme_at(cleared)
 		display_level = cleared
 	var display_theme_name := display_theme_id.capitalize()
 	match display_theme_id:

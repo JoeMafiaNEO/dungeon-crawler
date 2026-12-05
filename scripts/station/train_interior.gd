@@ -1,17 +1,16 @@
 class_name TrainInterior
 extends Node3D
-## Physical train-car interior — the party rides here between levels.
+## Physical train-car interior — Act 2's world train car (issue
+## #244). (Issue #281: the Act 1 hub ride is removed — this scene
+## is loaded only for world rides now; the between-level vehicle
+## is the elevator cab.)
 ##
-## Phase 1: deterministic car shell (floor/walls/ceiling, window frames,
-## bench seats, sliding end doors + SFX, lamps), 4 aisle spawn points.
-## Phase 2: boarding is over when the scene loads (doors_locked) — the
-## dungeon's ALL ABOARD flow drove per-player boarding first.
-## Phase 3: the real ride — 25s server-authoritative timer, scrolling window
-## scenery (procedural, seeded), chug/rumble loop,
-## background load of the next dungeon, arrival (brake screech, platform
-## visible through the windows, doors open + unlock), then disembark through
-## the car door into the next dungeon's annex (a late-loading peer recovers
-## the arrival via the ride-state pull — issue #135).
+## Deterministic car shell (floor/walls/ceiling, window frames,
+## bench seats, sliding end doors + SFX, lamps), 4 aisle spawn
+## points, scrolling window scenery, the GPS terminal, and the
+## disembark/walk-out zones. The ride's clock and beats are the
+## world train state's (NetworkManager carries them); the
+## presentation machinery (ride-start/arrival) is shared.
 
 ## Handoff statics (set by the dungeon before change_scene_to_file).
 static var passenger_classes: Dictionary = {} # peer_id -> class_id
@@ -20,16 +19,13 @@ static var ride_theme_id: String = "village" # destination theme
 ## Issue #3 Phase 2: the dungeon locks the car doors when boarding completes
 ## (all aboard or timer expiry) — nobody re-opens them during the ride.
 static var doors_locked := false
-## Ride state (issue #3 Phase 3): the server sets these when the ride
-## starts. Reset by board_train_interior. NOTE (issue #135): statics are
-## process-local — a client can never see the server's copies, so they
-## cannot re-sync a late-loading peer; clients pull the live state from
-## the server instead (request_ride_state / ride_state_sync below).
+## Ride presentation state: set by apply_world_departure when a
+## world leg starts. NOTE (issue #135): statics are process-local
+## — a client can never see the server's copies; late loaders
+## recover via NetworkManager's train-state pull.
 static var ride_active := false
 static var ride_dest_name := ""
 static var ride_seconds := 25.0
-## Test/driver override: when > 0 the ride lasts this long instead.
-static var ride_seconds_override := 0.0
 
 ## Issue #244 Phase T3: world-ride mode. Set by
 ## NetworkManager's board grant for the Act 2 train (hub
@@ -49,11 +45,6 @@ static var world_dest_key := ""
 ## the train soundscape later.
 const USE_SYNTH_TRAIN_CUES := false
 
-## Full ride length. Rides run their full length (Amendment 2,
-## Jesse's order 2026-11-06); the only way out mid-ride is the
-## caboose walk-out (§4.5).
-const RIDE_SECONDS := 25.0
-const DUNGEON_SCENE := "res://scenes/dungeon/dungeon.tscn"
 
 const CAR_L := 16.0
 const CAR_W := 5.0
@@ -117,7 +108,7 @@ var _walkout_area: Area3D = null
 ## Issue #244 T4 (spec §5): the in-train GPS terminal —
 ## the primary chart surface (Jesse's flow: enter the
 ## train, find the terminal). Live only on world rides;
-## the hub car has no network to chart.
+## (issue #281: world rides only now).
 class TrainGPS extends Node3D:
 	var interior: TrainInterior = null
 
@@ -143,65 +134,20 @@ func _ready() -> void:
 		_local_hud.fade_in(1.5)
 	if not doors_locked:
 		open_doors()
-	if world_ride:
-		# Issue #244 T3: the world ride's clock lives in the
-		# train state (NetworkManager), not in this scene —
-		# no _run_ride, and the late-load recovery pull is
-		# the NM-hosted one. The world scene background-loads
-		# for the disembark hop, and a rider waiting at the
-		# station may simply walk back out (the exit zone is
-		# live while the train stands).
-		add_to_group("train_interior")
-		ResourceLoader.load_threaded_request(Dungeon.WORLD_SCENE)
-		_disembark_area.monitoring = true
-		NetworkManager.train_pull_state()
-		return
-	# Background-load the next dungeon during the ride so disembark is instant.
-	ResourceLoader.load_threaded_request(DUNGEON_SCENE)
-	# Issue #135: a client that finishes loading after the server's
-	# one-shot ride_started / begin_arrival broadcasts used to sit in a
-	# sealed car forever — the late-apply that used to live here read
-	# the ride_active static, which is never true on a client at
-	# _ready time (boarding resets it, and only the server's _run_ride
-	# or the ride_started handler itself can set it). Pull instead.
-	if not multiplayer.is_server():
-		_pull_ride_state()
-	if multiplayer.is_server():
-		_run_ride()
+	# Issue #244 T3: the world ride's clock lives in the train
+	# state (NetworkManager), not in this scene — the late-load
+	# recovery pull is the NM-hosted one. The world scene
+	# background-loads for the disembark hop, and a rider waiting
+	# at the station may simply walk back out (the exit zone is
+	# live while the train stands).
+	add_to_group("train_interior")
+	ResourceLoader.load_threaded_request(Dungeon.WORLD_SCENE)
+	_disembark_area.monitoring = true
+	NetworkManager.train_pull_state()
 
 
 func is_riding() -> bool:
 	return _riding and not _arrived
-
-
-## Server drives the ride clock; every peer ticks its own copy in _process
-## (scenery easing + HUD). Arrival is an RPC.
-func _run_ride() -> void:
-	ride_active = true
-	ride_dest_name = _dest_display_name()
-	ride_seconds = ride_seconds_override if ride_seconds_override > 0.0 else RIDE_SECONDS
-	_ride_left = ride_seconds
-	# Let every peer finish loading the car before the ride starts.
-	await get_tree().create_timer(1.0).timeout
-	if not ride_active:
-		return
-	rpc("ride_started", ride_dest_name, ride_seconds)
-	while ride_active and _ride_left > 0.0:
-		await get_tree().create_timer(0.5).timeout
-	if ride_active:
-		rpc("begin_arrival")
-
-
-## Ride begins (all peers): HUD status, scenery rolls, chug/rumble loop.
-@rpc("any_peer", "call_local")
-func ride_started(dest_name: String, seconds: float) -> void:
-	var sender := multiplayer.get_remote_sender_id()
-	if sender != 0 and sender != NetworkManager.server_peer_id:
-		return
-	ride_active = true
-	ride_dest_name = dest_name
-	ride_seconds = seconds
-	_apply_ride_started()
 
 
 func _apply_ride_started() -> void:
@@ -261,87 +207,8 @@ func _show_ride_hud() -> void:
 	hud.show_ride_status(title, _ride_left)
 
 
-## Issue #135: ride-state pull. A client whose car finished loading
-## after the server's one-shot broadcasts asks for the live state;
-## the server answers the requester only. Applying the answer is
-## idempotent, so a healthy client that also got the broadcasts is
-## unaffected.
-@rpc("any_peer", "call_local")
-func request_ride_state() -> void:
-	if not multiplayer.is_server():
-		return
-	var sender := multiplayer.get_remote_sender_id()
-	if sender == 0:
-		return
-	rpc_id(sender, "ride_state_sync", _arrived, _riding, _ride_dest, _ride_left)
 
-
-@rpc("any_peer", "call_local")
-func ride_state_sync(arrived: bool, riding: bool, dest_name: String, seconds_left: float) -> void:
-	var sender := multiplayer.get_remote_sender_id()
-	if sender != 0 and sender != NetworkManager.server_peer_id:
-		return
-	_apply_ride_state(arrived, riding, dest_name, seconds_left)
-
-
-## The sync application itself (no multiplayer access — tests drive
-## this directly on a bare car).
-func _apply_ride_state(arrived: bool, riding: bool, dest_name: String, seconds_left: float) -> void:
-	if _arrived or _disembarked_local:
-		return
-	if arrived:
-		_ride_dest = dest_name
-		_apply_arrival()
-	elif riding:
-		ride_dest_name = dest_name
-		ride_seconds = seconds_left
-		_apply_ride_started()
-		_watch_arrival_deadline(seconds_left)
-
-
-func _pull_ride_state() -> void:
-	if multiplayer.is_server() or _arrived or _disembarked_local:
-		return
-	rpc_id(NetworkManager.server_peer_id, "request_ride_state")
-	_watch_pull_reply()
-
-
-## If the answer never comes (the server's car wasn't loaded when we
-## asked, so the request hit no node) or the ride hadn't started yet,
-## ask again shortly. Stops once the ride is under way locally.
-func _watch_pull_reply() -> void:
-	if not is_inside_tree():
-		return
-	await get_tree().create_timer(2.5).timeout
-	if not is_inside_tree() or _arrived or _disembarked_local or multiplayer.is_server():
-		return
-	if not _riding:
-		_pull_ride_state()
-
-
-## A client that joined the ride mid-flight via sync re-pulls when
-## the server's clock should have run out, in case the one-shot
-## begin_arrival broadcast missed it too.
-func _watch_arrival_deadline(seconds_left: float) -> void:
-	if not is_inside_tree():
-		return
-	await get_tree().create_timer(seconds_left + 2.0).timeout
-	if is_inside_tree() and not _arrived and not _disembarked_local and not multiplayer.is_server():
-		_pull_ride_state()
-
-
-## Arrival (all peers): brake screech, banner, scenery -> platform, doors
-## open + unlock, disembark zone live. A client that missed this one-shot
-## broadcast applies the same state via the ride-state pull (issue #135).
-@rpc("any_peer", "call_local")
-func begin_arrival() -> void:
-	var sender := multiplayer.get_remote_sender_id()
-	if sender != 0 and sender != NetworkManager.server_peer_id:
-		return
-	_apply_arrival()
-
-
-## The arrival state itself, shared by the broadcast and the pull.
+## The arrival state itself (world arrival beat).
 ## Idempotent: the _arrived guard makes a second application (a sync
 ## reply landing after the broadcast, or vice versa) a no-op.
 func _apply_arrival() -> void:
@@ -372,10 +239,8 @@ func _apply_arrival() -> void:
 		_walkout_area.monitoring = false
 	# Disembark is local and voluntary (issue #92): every peer walks
 	# through the open door on its own schedule and hops via
-	# do_disembark() directly — the dungeon scene was background-loaded
-	# during the ride, so the hop is instant. (Issue #135: the pull
-	# above recovers the ARRIVAL state for late loaders; the walk-out
-	# itself stays voluntary.)
+	# do_world_disembark() directly — the world scene was
+	# background-loaded during the ride, so the hop is instant.
 
 
 ## --- Issue #244 T3: world-ride appliers ------------------
@@ -399,7 +264,7 @@ func apply_world_departure(dest_label: String,
 	_ride_left = seconds_left
 	# Issue #247 C1: the caboose door goes live with the
 	# ride — a rider may walk out mid-leg (spec §4.5).
-	# World rides only; the hub car's rear door is the
+	# World rides only.
 	# annex exit and never a walk-out.
 	if world_ride and _walkout_area != null:
 		_walkout_area.monitoring = true
@@ -572,48 +437,9 @@ func _on_disembark_body_entered(body: Node3D) -> void:
 		return
 	if int(body.get_multiplayer_authority()) != multiplayer.get_unique_id():
 		return
-	if world_ride:
-		# Arrival disembark: out onto the destination
-		# station's platform in the world scene.
-		do_world_disembark(world_dest_key)
-		return
-	# Local hop (issue #92): no server RPC. The server's train may already be
-	# gone (host disembarked), which used to strand clients here.
-	do_disembark()
-
-
-## Disembark (local, voluntary): capture state, flag the dungeon to spawn in
-## the annex, and hop to the background-loaded scene. Every peer calls this
-## directly when its player walks through the open car door (issue #92).
-func do_disembark() -> void:
-	if _disembarked_local:
-		return
-	_disembarked_local = true
-	# Scrub our player node from the train on all peers (Jesse 2026-10-08):
-	# without this a ghost body is left at the exit, blocking the door for
-	# everyone still aboard. The multiplayer peer outlives the scene change,
-	# so the RPC flushes even as we hop.
-	rpc("scrub_passenger", multiplayer.get_unique_id())
-	# State capture (per peer, local): without this the hop wipes progression.
-	var me := _my_player()
-	if me != null:
-		Dungeon.saved_player_state = me.get_state()
-	Dungeon.spawn_in_annex = true
-	Dungeon.arrived_by_train = true
-	var ps: PackedScene = ResourceLoader.load_threaded_get(DUNGEON_SCENE) as PackedScene
-	if ps != null and ps.can_instantiate():
-		get_tree().call_deferred("change_scene_to_packed", ps)
-	else:
-		get_tree().call_deferred("change_scene_to_file", DUNGEON_SCENE)
-
-
-## Remove a disembarked peer's player node from the train (all peers).
-## Called via RPC by the departing peer before its scene hop.
-@rpc("any_peer", "call_local")
-func scrub_passenger(peer_id: int) -> void:
-	var node := get_node_or_null("Player_%d" % peer_id)
-	if node != null:
-		node.queue_free()
+	# Arrival disembark: out onto the destination station's
+	# platform in the world scene.
+	do_world_disembark(world_dest_key)
 
 
 func _dest_display_name() -> String:
@@ -990,7 +816,7 @@ func _build_dressing() -> void:
 ## Dress the car for a destination theme: tint the lamps, wall trim and
 ## seats, show that theme's prop set, set the NOW ARRIVING placard. Unknown
 ## ids fall back to village. Called on ride start (all peers, via the
-## server-originated ride_started RPC) — one call path, no divergence.
+## apply_world_departure) — one call path, no divergence.
 func apply_dressing(theme_id: String) -> void:
 	var tid := theme_id if (theme_id in Dungeon.THEME_ORDER or theme_id == "apex") else "village"
 	_dress_tint = Station.DRESSING_LAMPS.get(tid, Color.WHITE)
@@ -1077,7 +903,7 @@ func _make_scenery_texture() -> ImageTexture:
 
 
 ## Arrival platform (issue #3 Phase 3): slab, lamps, crates, and a
-## theme-tinted destination sign. Hidden until begin_arrival swaps the
+## theme-tinted destination sign. Hidden until the arrival swaps the
 ## scrolling scenery for it.
 func _build_platform() -> void:
 	_platform_root = Node3D.new()
@@ -1132,7 +958,7 @@ func _build_platform() -> void:
 
 ## The GPS terminal prop (issue #244 T4): a pedestal +
 ## tilted glowing screen at the car's front end.
-## Invisible (hence uninteractable) on hub rides — the
+## Invisible (hence uninteractable) off world rides — the
 ## network exists only in the world.
 func _build_gps_terminal() -> void:
 	var gps := TrainGPS.new()

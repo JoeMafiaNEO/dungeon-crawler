@@ -13,7 +13,6 @@ SCREEN_SHAKE,Screen shake,Sacudida de pantalla,Tremblement d'écran,Bildschirmwa
 FULLSCREEN,Fullscreen,Pantalla completa,Plein écran,Vollbild
 CLOSE,Close,Cerrar,Fermer,Schließen
 SELECT_DESTINATION,SELECT DESTINATION,ELIGE DESTINO,CHOISIR DESTINATION,ZIEL WÄHLEN
-CLICK_TO_VOTE,Click a destination to vote. Unanimous vote departs the train.  (E/Esc closes),Haz clic en un destino para votar. El voto unánime hace partir el tren. (E/Esc cierra),Cliquez sur une destination pour voter. Un vote unanime fait partir le train. (E/Échap ferme),"Klicke auf ein Ziel, um abzustimmen. Einstimmige Abstimmung lässt den Zug abfahren. (E/Esc schließt)"
 CONTINUE,Continue,Continuar,Continuer,Fortsetzen
 START_GAME,Start Game,Iniciar juego,Commencer,Spiel starten
 LORE_CODEX,Lore Codex,Códice de historia,Codex d'histoire,Lore-Kodex
@@ -41,8 +40,6 @@ TROPHIES,TROPHIES,TROFEOS,TROPHÉES,TROPHÄEN
 LOCKED,LOCKED,BLOQUEADO,VERROUILLÉ,GESPERRT
 UNEQUIP,UNEQUIP,DESEQUIPAR,DÉSÉQUIPER,ABLEGEN
 EQUIP,EQUIP,EQUIPAR,ÉQUIPER,AUSRÜSTEN
-SELECT_DESTINATION_2,SELECT DESTINATION,ELIGE DESTINO,CHOISIR DESTINATION,ZIEL WÄHLEN
-CLICK_DESTINATION_VOTE_UNANIMOUS,Click a destination to vote. Unanimous vote departs the train.  (E/Esc closes),Haz clic en un destino para votar. El voto unánime hace partir el tren. (E/Esc cierra),Cliquez sur une destination pour voter. Un vote unanime fait partir le train. (E/Échap ferme),"Klicke auf ein Ziel, um abzustimmen. Einstimmige Abstimmung lässt den Zug abfahren. (E/Esc schließt)"
 OLD_NOTE_FRAGMENT,Old Note — fragment %d/8,Nota antigua — fragmento %d/8,Vieille note — fragment %d/8,Alte Notiz — Fragment %d/8
 THE_MASON_SHIFTS_HIS,(the mason shifts his letters forward — count back %d),(el albañil desplaza sus letras hacia adelante — cuenta atrás %d),(le maçon décale ses lettres vers l'avant — comptez à rebours %d),(der Maurer verschiebt seine Buchstaben nach vorn — zähle %d zurück)
 BRASS_LOCKBOX,Brass Lockbox,Caja de latón,Coffret en laiton,Messingkassette
@@ -85,8 +82,6 @@ WAITING_FOR_HOST,Waiting for host...,Esperando al anfitrión...,En attente de l'
 MOBS_LEFT,Mobs left: %d,Enemigos restantes: %d,Ennemis restants : %d,Gegner übrig: %d
 KEYS,Keys: %d/%d,Llaves: %d/%d,Clés : %d/%d,Schlüssel: %d/%d
 CLEARED,Cleared!,¡Despejado!,Nettoyé !,Gesäubert!
-TRAIN_DEPARTS_BOARD,TRAIN DEPARTS IN %d:%02d — BOARD!,EL TREN PARTE EN %d:%02d — ¡SUBE!,LE TRAIN PART DANS %d:%02d — MONTEZ !,ZUG FÄHRT IN %d:%02d — EINSTEIGEN!
-ALL_ABOARD_TRAIN_LEAVES,ALL ABOARD — TRAIN LEAVES IN %d:%02d (%d/%d),¡TODOS A BORDO — EL TREN SALE EN %d:%02d (%d/%d),TOUT LE MONDE À BORD — DÉPART DANS %d:%02d (%d/%d),ALLE EINSTEIGEN — ABFAHRT IN %d:%02d (%d/%d)
 STR_877,%s — %d:%02d,%s — %d:%02d,%s — %d:%02d,%s — %d:%02d
 DOWNED_TEAMMATE_REVIVE_BLEED,DOWNED\nTeammate revive or bleed-out in %ds,"¡CAÍDO!
 Un compañero te revive o mueres en %ds","À TERRE !
