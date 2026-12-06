@@ -318,6 +318,7 @@ func _run() -> void:
 	_test_memory_release_282()
 	_test_projectile_rts_283()
 	_test_ability_rts_283()
+	_test_hygiene_280()
 	_print_results()
 	quit()
 
@@ -7228,6 +7229,75 @@ func _wc_snapshot_bak_250() -> void:
 		wf.close()
 
 
+## Issue #280: the #278 FLAG B sidecar pattern, generalized
+## by tag for the four sibling snapshot sites (#252 vista
+## rail, #273 reveal async, #253 cache warmer, #256 boot
+## warmer). Same contract as the _250 helpers: heal a
+## previous abort's sidecar before snapshotting, keep a
+## durable sidecar copy beside the in-memory snapshot,
+## drop the sidecar only after a successful restore, and
+## never remove_absolute the original cache.
+func _wc_bak(tag: String) -> String:
+	return "user://world_cache_bak_" + tag
+
+
+func _wc_drop_bak(tag: String) -> void:
+	var bak := _wc_bak(tag)
+	var bda := DirAccess.open(bak)
+	if bda == null:
+		return
+	for fn in bda.get_files():
+		bda.remove(fn)
+	DirAccess.remove_absolute(
+		ProjectSettings.globalize_path(bak))
+
+
+func _wc_heal(tag: String) -> void:
+	var bak := _wc_bak(tag)
+	var bda := DirAccess.open(bak)
+	if bda == null:
+		return
+	if DirAccess.open("user://world_cache") == null:
+		DirAccess.make_dir_recursive_absolute(
+			ProjectSettings.globalize_path("user://world_cache"))
+	var keep := {}
+	for fn in bda.get_files():
+		keep[fn] = true
+		var rf := FileAccess.open(bak + "/" + fn,
+			FileAccess.READ)
+		var bytes := rf.get_buffer(rf.get_length())
+		rf.close()
+		var wf := FileAccess.open("user://world_cache/" + fn,
+			FileAccess.WRITE)
+		wf.store_buffer(bytes)
+		wf.close()
+	var cda := DirAccess.open("user://world_cache")
+	if cda != null:
+		for fn in cda.get_files():
+			if not keep.has(fn):
+				cda.remove(fn)
+	_wc_drop_bak(tag)
+
+
+func _wc_snapshot_bak(tag: String) -> void:
+	var bak := _wc_bak(tag)
+	_wc_drop_bak(tag)
+	DirAccess.make_dir_recursive_absolute(
+		ProjectSettings.globalize_path(bak))
+	var cda := DirAccess.open("user://world_cache")
+	if cda == null:
+		return
+	for fn in cda.get_files():
+		var rf := FileAccess.open("user://world_cache/" + fn,
+			FileAccess.READ)
+		var bytes := rf.get_buffer(rf.get_length())
+		rf.close()
+		var wf := FileAccess.open(bak + "/" + fn,
+			FileAccess.WRITE)
+		wf.store_buffer(bytes)
+		wf.close()
+
+
 func _test_vista_follow_250() -> void:
 	print("[Playtest] Vista living edge (issue #250)...")
 	var DungeonScript := load("res://scripts/dungeon/dungeon.gd")
@@ -7405,6 +7475,7 @@ func _test_vista_rail_252() -> void:
 	var saved_cities: Array = (DungeonScript.get("act2_train_cities") as Array).duplicate()
 	SM.call("set_setting", "world", "load_radius", 1)
 	var cache_dir := "user://world_cache"
+	_wc_heal("252")
 	var cache_snap := {}
 	var cda := DirAccess.open(cache_dir)
 	if cda != null:
@@ -7413,6 +7484,7 @@ func _test_vista_rail_252() -> void:
 			var rf := FileAccess.open(rp, FileAccess.READ)
 			cache_snap[fn] = rf.get_buffer(rf.get_length())
 			rf.close()
+	_wc_snapshot_bak("252")
 	var a1: Dictionary = DungeonScript.compute_home_anchor(96.0)
 	DungeonScript.set("home_anchor", a1)
 	var ax := float(a1["anchor_x"])
@@ -7536,6 +7608,7 @@ func _test_vista_rail_252() -> void:
 				FileAccess.WRITE)
 			wf.store_buffer(cache_snap[fn])
 			wf.close()
+	_wc_drop_bak("252")
 	DungeonScript.set("home_anchor", saved_anchor)
 	DungeonScript.set("act2_train_cities", saved_cities)
 	(SM.get("_settings") as ConfigFile).erase_section_key("world",
@@ -7604,6 +7677,7 @@ func _test_reveal_async_273() -> void:
 	var saved_cities: Array = (DungeonScript.get("act2_train_cities") as Array).duplicate()
 	SM.call("set_setting", "world", "load_radius", 1)
 	var cache_dir := "user://world_cache"
+	_wc_heal("273")
 	var cache_snap := {}
 	var cda := DirAccess.open(cache_dir)
 	if cda != null:
@@ -7612,6 +7686,7 @@ func _test_reveal_async_273() -> void:
 			var rf := FileAccess.open(rp, FileAccess.READ)
 			cache_snap[fn] = rf.get_buffer(rf.get_length())
 			rf.close()
+	_wc_snapshot_bak("273")
 	var a48: Dictionary = DungeonScript.compute_home_anchor(48.0)
 	DungeonScript.set("home_anchor", a48)
 	DungeonScript.set("act2_train_cities", [])
@@ -7670,6 +7745,7 @@ func _test_reveal_async_273() -> void:
 				FileAccess.WRITE)
 			wf.store_buffer(cache_snap[fn])
 			wf.close()
+	_wc_drop_bak("273")
 	DungeonScript.set("home_anchor", saved_anchor)
 	DungeonScript.set("act2_train_cities", saved_cities)
 	(SM.get("_settings") as ConfigFile).erase_section_key("world",
@@ -7698,6 +7774,7 @@ func _test_cache_warmer_253() -> void:
 	var saved_cities: Array = (DungeonScript.get("act2_train_cities") as Array).duplicate()
 	var saved_revealed: bool = bool(DungeonScript.get("revealed"))
 	var cache_dir := "user://world_cache"
+	_wc_heal("253")
 	var cache_snap := {}
 	var cda := DirAccess.open(cache_dir)
 	if cda != null:
@@ -7706,6 +7783,7 @@ func _test_cache_warmer_253() -> void:
 			var rf := FileAccess.open(rp, FileAccess.READ)
 			cache_snap[fn] = rf.get_buffer(rf.get_length())
 			rf.close()
+		_wc_snapshot_bak("253")
 		for fn in cda.get_files():
 			cda.remove(fn)
 	var a1: Dictionary = DungeonScript.compute_home_anchor(96.0)
@@ -7832,6 +7910,7 @@ func _test_cache_warmer_253() -> void:
 				FileAccess.WRITE)
 			wf.store_buffer(cache_snap[fn])
 			wf.close()
+	_wc_drop_bak("253")
 	DungeonScript.set("home_anchor", saved_anchor)
 	DungeonScript.set("act2_train_cities", saved_cities)
 	DungeonScript.set("revealed", saved_revealed)
@@ -8712,6 +8791,7 @@ func _test_boot_warmer_256() -> void:
 	var cache_dir := "user://world_cache"
 	# Byte snapshot of the cache dir (the #253 hygiene):
 	# this section empties and refills it wholesale.
+	_wc_heal("256")
 	var cache_snap := {}
 	var cda := DirAccess.open(cache_dir)
 	if cda != null:
@@ -8720,6 +8800,7 @@ func _test_boot_warmer_256() -> void:
 				FileAccess.READ)
 			cache_snap[fn] = rf.get_buffer(rf.get_length())
 			rf.close()
+	_wc_snapshot_bak("256")
 	var empty_cache = func() -> void:
 		var d := DirAccess.open(cache_dir)
 		if d != null:
@@ -8862,6 +8943,7 @@ func _test_boot_warmer_256() -> void:
 			FileAccess.WRITE)
 		wf.store_buffer(cache_snap[fn])
 		wf.close()
+	_wc_drop_bak("256")
 	DungeonScript.set("home_anchor", saved_anchor)
 	print("[Playtest] Boot loading screen (issue #256) done.")
 
@@ -11474,6 +11556,77 @@ func _test_hygiene_278() -> void:
 	DirAccess.remove_absolute(
 		ProjectSettings.globalize_path(probe))
 	print("[Playtest] Test hygiene (issue #278) done.")
+
+
+## Issue #280: the four sibling snapshot sites (#252,
+## #273, #253, #256) carry the #278 FLAG B sidecar
+## pattern — heal before snapshot, durable sidecar,
+## drop only after restore.
+func _test_hygiene_280() -> void:
+	print("[Playtest] Test hygiene siblings (issue #280)...")
+	var src: String = FileAccess.get_file_as_string(
+		"res://tests/playtest.gd")
+	var sites := {
+		"_test_vista_rail_252": "252",
+		"_test_reveal_async_273": "273",
+		"_test_cache_warmer_253": "253",
+		"_test_boot_warmer_256": "256",
+	}
+	for fname in sites:
+		var tag: String = sites[fname]
+		var body := _bughunt_body(src, fname)
+		var heal_i := body.find("_wc_heal(\"%s\")" % tag)
+		var snap_i := body.find("cache_snap[fn] =")
+		var rest_i := body.find("wf.store_buffer(cache_snap[fn])")
+		var drop_i := body.rfind("_wc_drop_bak(\"%s\")" % tag)
+		_assert(heal_i >= 0 and snap_i >= 0 and heal_i < snap_i,
+			"280: #%s heals before its snapshot" % tag)
+		_assert(rest_i >= 0 and drop_i > rest_i,
+			"280: #%s drops its sidecar only after the restore" % tag)
+		_assert(body.contains("_wc_snapshot_bak(\"%s\")" % tag),
+			"280: #%s takes the durable sidecar" % tag)
+	# Behavioral heal legs per tag, on the real cache dir.
+	if not has_method("_wc_snapshot_bak"):
+		_assert(false, "280: generalized sidecar helpers exist")
+		print("[Playtest] Test hygiene siblings (issue #280) done.")
+		return
+	if DirAccess.open("user://world_cache") == null:
+		DirAccess.make_dir_recursive_absolute(
+			ProjectSettings.globalize_path("user://world_cache"))
+	for tag in ["252", "273", "253", "256"]:
+		var probe := "user://world_cache/hygiene280_probe.bin"
+		var extra := "user://world_cache/hygiene280_extra.bin"
+		var wf := FileAccess.open(probe, FileAccess.WRITE)
+		wf.store_buffer(PackedByteArray([1, 2, 3, 4]))
+		wf.close()
+		call("_wc_snapshot_bak", tag)
+		# Simulate the abort: polluted cache, sidecar left.
+		wf = FileAccess.open(probe, FileAccess.WRITE)
+		wf.store_buffer(PackedByteArray([9, 9, 9]))
+		wf.close()
+		wf = FileAccess.open(extra, FileAccess.WRITE)
+		wf.store_buffer(PackedByteArray([7]))
+		wf.close()
+		call("_wc_heal", tag)
+		var rf := FileAccess.open(probe, FileAccess.READ)
+		var back := rf.get_buffer(rf.get_length())
+		rf.close()
+		_assert(back == PackedByteArray([1, 2, 3, 4]),
+			"280: #%s heal restores the snapshot bytes" % tag)
+		_assert(not FileAccess.file_exists(extra),
+			"280: #%s heal drops files the aborted run created" % tag)
+		_assert(DirAccess.open("user://world_cache_bak_" + tag) == null,
+			"280: #%s sidecar is gone after the heal" % tag)
+		# Heal with no sidecar is a no-op.
+		call("_wc_heal", tag)
+		rf = FileAccess.open(probe, FileAccess.READ)
+		back = rf.get_buffer(rf.get_length())
+		rf.close()
+		_assert(back == PackedByteArray([1, 2, 3, 4]),
+			"280: #%s sidecar-less heal leaves the cache alone" % tag)
+		DirAccess.remove_absolute(
+			ProjectSettings.globalize_path(probe))
+	print("[Playtest] Test hygiene siblings (issue #280) done.")
 
 
 ## Issue #277: client_set_break must reject client-
