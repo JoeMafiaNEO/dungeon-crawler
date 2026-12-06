@@ -316,6 +316,7 @@ func _run() -> void:
 	# earlier sections (244T3's published bundle, 256(b)'s
 	# cache-file census) legitimately depend on.
 	_test_memory_release_282()
+	_test_projectile_rts_283()
 	_print_results()
 	quit()
 
@@ -6494,6 +6495,155 @@ func _test_memory_release_282() -> void:
 	else:
 		DirAccess.remove_absolute(bin_path)
 	print("[Playtest] Memory release on building entry done.")
+
+
+## Issue #283: player projectiles (fireball, frost shard,
+## thrown dagger, meteor) damage hostile RTS units and
+## buildings through their server-validated path, with
+## player melee's faction rule (same faction = no hit).
+## Enemy arrows are enemy-owned and stay out of scope.
+func _test_projectile_rts_283() -> void:
+	print("[Playtest] Projectiles vs RTS targets (issue #283)...")
+	for pf in ["fireball", "frost_shard", "thrown_dagger", "meteor"]:
+		var psrc := FileAccess.get_file_as_string(
+			"res://scripts/combat/%s.gd" % pf)
+		_assert(psrc.contains("\"rts_units\"")
+			and psrc.contains("\"rts_buildings\"")
+			and psrc.contains("rpc_take_damage"),
+			"283: %s scans RTS groups and routes rpc_take_damage" % pf)
+	# Fixture: bare dungeon + scripted mage (faction 0).
+	for gname in ["rts_units", "rts_buildings", "mobs"]:
+		for n in get_nodes_in_group(gname):
+			n.get_parent().remove_child(n)
+			n.free()
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	var prev_scene = current_scene
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var PlayerScene: PackedScene = load("res://scenes/player/player.tscn")
+	var pc = PlayerScene.instantiate()
+	pc.set("class_id", "mage")
+	pc.name = "Player_1"
+	dgn.get_node("Players").add_child(pc)
+	pc.set("rts_faction", 0)
+	dgn.set("_layout", null)
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var foe = UnitScript.new()
+	holder.add_child(foe)
+	foe.setup(1, &"footman", null)
+	foe.add_to_group("rts_units")
+	foe.global_position = Vector3(5, 0, 0)
+	foe.set("hp", 44.0)
+	foe.set("max_hp", 44.0)
+	var friend = UnitScript.new()
+	holder.add_child(friend)
+	friend.setup(0, &"footman", null)
+	friend.add_to_group("rts_units")
+	friend.global_position = Vector3(5, 0, 2)
+	friend.set("hp", 44.0)
+	friend.set("max_hp", 44.0)
+	var bld = BuildingScript.new()
+	holder.add_child(bld)
+	bld.setup(1, "barracks", null)
+	bld.global_position = Vector3(6, 0, 0)
+	bld.set("hp", 500.0)
+	bld.set("max_hp", 500.0)
+	# Fireball AoE: hostile unit + building take the blast,
+	# the same-faction unit does not.
+	var FbScript: GDScript = load("res://scripts/combat/fireball.gd")
+	var fb = FbScript.new()
+	fb.setup(Vector3.ZERO, 25.0, 1)
+	holder.add_child(fb)
+	fb.global_position = Vector3(5, 1.45, 0)
+	fb.call("_explode")
+	_assert(float(foe.get("hp")) == 19.0,
+		"283: fireball blast damages an RTS unit (44 -> %s)" % str(foe.get("hp")))
+	_assert(float(bld.get("hp")) < 500.0,
+		"283: fireball blast damages an RTS building (500 -> %s)" % str(bld.get("hp")))
+	_assert(float(friend.get("hp")) == 44.0,
+		"283: same-faction RTS unit is not friendly-fired")
+	if is_instance_valid(fb):
+		fb.free()
+	# Fireball fuse: an RTS unit in the flight path detonates it.
+	foe.set("hp", 44.0)
+	var fb2 = FbScript.new()
+	fb2.setup(Vector3.ZERO, 25.0, 1)
+	holder.add_child(fb2)
+	fb2.global_position = Vector3(5, 1.45, 0)
+	fb2.call("_physics_process", 0.0)
+	_assert(bool(fb2.get("_exploded")),
+		"283: fireball fuses on an RTS unit in its path")
+	if is_instance_valid(fb2):
+		fb2.free()
+	# Frost shard: single-target RTS hit.
+	foe.set("hp", 44.0)
+	var FsScript: GDScript = load("res://scripts/combat/frost_shard.gd")
+	var fs = FsScript.new()
+	fs.setup(Vector3.ZERO, 15.0, 1)
+	holder.add_child(fs)
+	fs.global_position = Vector3(5, 1.45, 0)
+	fs.call("_physics_process", 0.0)
+	_assert(float(foe.get("hp")) == 29.0,
+		"283: frost shard damages an RTS unit (44 -> %s)" % str(foe.get("hp")))
+	# Thrown dagger: once per leg against RTS too.
+	foe.set("hp", 44.0)
+	var DgScript: GDScript = load("res://scripts/combat/thrown_dagger.gd")
+	var dg = DgScript.new()
+	dg.setup(Vector3.ZERO, 12.0, 1)
+	holder.add_child(dg)
+	dg.global_position = Vector3(5, 1.45, 0)
+	dg.call("_check_mob_hits")
+	_assert(float(foe.get("hp")) == 32.0,
+		"283: thrown dagger damages an RTS unit (44 -> %s)" % str(foe.get("hp")))
+	dg.call("_check_mob_hits")
+	_assert(float(foe.get("hp")) == 32.0,
+		"283: dagger per-leg hit set covers RTS units (no double hit)")
+	dg.free()
+	# Meteor: blast hits RTS unit + building, spares friendly.
+	foe.set("hp", 44.0)
+	bld.set("hp", 500.0)
+	var MtScript: GDScript = load("res://scripts/combat/meteor.gd")
+	var mt = MtScript.new()
+	mt.setup(Vector3(5, 0, 0), 30.0, 1)
+	holder.add_child(mt)
+	mt.call("_impact")
+	_assert(float(foe.get("hp")) < 44.0,
+		"283: meteor blast damages an RTS unit (44 -> %s)" % str(foe.get("hp")))
+	_assert(float(bld.get("hp")) < 500.0,
+		"283: meteor blast damages an RTS building (500 -> %s)" % str(bld.get("hp")))
+	_assert(float(friend.get("hp")) == 44.0,
+		"283: meteor spares the same-faction RTS unit")
+	# Mob behavior unchanged: the blast still hurts mobs.
+	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")
+	var sdata: Resource = load("res://data/mobs/slime.tres")
+	var slime = MobScene.instantiate()
+	slime.setup(1, sdata, 2.5, 1.5, false, 1.0)
+	holder.add_child(slime)
+	slime.global_position = Vector3(5, 0, 0)
+	var mob_hp_before := float(slime.get("hp"))
+	var fb3 = FbScript.new()
+	fb3.setup(Vector3.ZERO, 25.0, 1)
+	holder.add_child(fb3)
+	fb3.global_position = Vector3(5, 1.45, 0)
+	fb3.call("_explode")
+	_assert(float(slime.get("hp")) < mob_hp_before,
+		"283: mob damage path unchanged by the RTS branch")
+	if is_instance_valid(fb3):
+		fb3.free()
+	slime.free()
+	foe.free()
+	friend.free()
+	bld.free()
+	holder.free()
+	root.remove_child(dgn)
+	dgn.free()
+	current_scene = prev_scene
+	print("[Playtest] Projectiles vs RTS targets done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing

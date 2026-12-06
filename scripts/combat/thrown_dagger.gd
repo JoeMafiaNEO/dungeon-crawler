@@ -188,6 +188,36 @@ func _check_mob_hits() -> void:
 				var cast_id := "thrown_%d" % get_instance_id()
 				owner.gain_affinity_capped("precision", 1.0, mob.get_instance_id(), cast_id, 8.0)
 			# Don't despawn on hit — the dagger passes through (both legs hit).
+	# Issue #283: hostile RTS units/buildings take the
+	# thrown hit too (once per leg, same hit set; direct
+	# rpc_take_damage on the server — the trusted local
+	# path melee uses; marked/edge bonuses stay mob-only).
+	var downer2 := _owner_node()
+	var cf := int(downer2.get("rts_faction")) if downer2 != null else -1
+	for node in get_tree().get_nodes_in_group("rts_units"):
+		if not bool(node.get("alive")) \
+				or int(node.get("faction")) == cf:
+			continue
+		var nid := node.get_instance_id()
+		if _hit_mobs.has(nid):
+			continue
+		var a := Vector2(node.global_position.x, node.global_position.z)
+		var b := Vector2(global_position.x, global_position.z)
+		if a.distance_to(b) < 0.9:
+			_hit_mobs[nid] = true
+			node.rpc_take_damage(damage, owner_peer)
+	for node in get_tree().get_nodes_in_group("rts_buildings"):
+		if bool(node.get("destroyed")) \
+				or int(node.get("faction")) == cf:
+			continue
+		var nid := node.get_instance_id()
+		if _hit_mobs.has(nid):
+			continue
+		var a := Vector2(node.global_position.x, node.global_position.z)
+		var b := Vector2(global_position.x, global_position.z)
+		if a.distance_to(b) < 0.9:
+			_hit_mobs[nid] = true
+			node.rpc_take_damage(damage, owner_peer)
 
 
 ## Auto-catch: dagger returns to hand.

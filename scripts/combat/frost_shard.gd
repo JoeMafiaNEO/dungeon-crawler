@@ -142,6 +142,33 @@ func _physics_process(delta: float) -> void:
 				AudioManager.sfx("frost_hit", global_position)
 				_shatter()
 				return
+		# Issue #283: hostile RTS units/buildings shatter
+		# the shard too (damage only — RTS targets have
+		# no slow system; direct rpc_take_damage on the
+		# server is the trusted local path melee uses).
+		var cf := int(caster.get("rts_faction")) if caster != null else -1
+		for node in get_tree().get_nodes_in_group("rts_units"):
+			if not bool(node.get("alive")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var a := Vector2(node.global_position.x, node.global_position.z)
+			var b := Vector2(global_position.x, global_position.z)
+			if a.distance_to(b) < 1.3:
+				node.rpc_take_damage(damage, owner_peer)
+				AudioManager.sfx("frost_hit", global_position)
+				_shatter()
+				return
+		for node in get_tree().get_nodes_in_group("rts_buildings"):
+			if bool(node.get("destroyed")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var a := Vector2(node.global_position.x, node.global_position.z)
+			var b := Vector2(global_position.x, global_position.z)
+			if a.distance_to(b) < 1.3:
+				node.rpc_take_damage(damage, owner_peer)
+				AudioManager.sfx("frost_hit", global_position)
+				_shatter()
+				return
 
 
 func _shatter() -> void:

@@ -19,6 +19,18 @@ func setup(p_velocity: Vector3, p_damage: float, p_owner: int, p_skill := "fireb
 	skill_tag = p_skill
 
 
+## Issue #283: the caster's RTS faction for friendly-fire
+## gating (-1 = factionless, hostile to all — mirrors
+## _srv_validate_hit's rule and player melee's skip).
+func _caster_faction() -> int:
+	var dungeon := get_tree().get_first_node_in_group("dungeon")
+	if dungeon != null and dungeon.has_method("get_player_node"):
+		var caster = dungeon.get_player_node(owner_peer)
+		if caster != null:
+			return int(caster.get("rts_faction"))
+	return -1
+
+
 ## True if the projectile is inside a wall/obstacle cell.
 func _is_in_wall() -> bool:
 	var dungeons := get_tree().get_nodes_in_group("dungeon")
@@ -127,6 +139,27 @@ func _physics_process(delta: float) -> void:
 			if a.distance_to(b) < 1.3:
 				_explode()
 				return
+		# Issue #283: hostile RTS units/buildings fuse the
+		# shell too (same XZ rule).
+		var cf := _caster_faction()
+		for node in get_tree().get_nodes_in_group("rts_units"):
+			if not bool(node.get("alive")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var a := Vector2(node.global_position.x, node.global_position.z)
+			var b := Vector2(global_position.x, global_position.z)
+			if a.distance_to(b) < 1.3:
+				_explode()
+				return
+		for node in get_tree().get_nodes_in_group("rts_buildings"):
+			if bool(node.get("destroyed")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var a := Vector2(node.global_position.x, node.global_position.z)
+			var b := Vector2(global_position.x, global_position.z)
+			if a.distance_to(b) < 1.3:
+				_explode()
+				return
 
 
 func _explode() -> void:
@@ -202,6 +235,29 @@ func _explode() -> void:
 						caster.gain_affinity_capped("barrage", 1.0, mob.get_instance_id(), cast_id, 6.0)
 					else:
 						caster.gain_affinity_capped("fireball", 2.0, mob.get_instance_id(), cast_id, 10.0)
+		# Issue #283: the blast damages hostile RTS
+		# units/buildings through their server-validated
+		# path — a direct rpc_take_damage call on the
+		# server (sender 0, the trusted local path player
+		# melee uses; kill attribution resolves the
+		# caster's faction from owner_peer). Mob-only
+		# systems (burn/brand/affinity) stay mob-only.
+		var cf := int(caster.get("rts_faction")) if caster != null else -1
+		var fb := Vector2(global_position.x, global_position.z)
+		for node in get_tree().get_nodes_in_group("rts_units"):
+			if not bool(node.get("alive")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var na := Vector2(node.global_position.x, node.global_position.z)
+			if na.distance_to(fb) < radius:
+				node.rpc_take_damage(damage, owner_peer)
+		for node in get_tree().get_nodes_in_group("rts_buildings"):
+			if bool(node.get("destroyed")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var na := Vector2(node.global_position.x, node.global_position.z)
+			if na.distance_to(fb) < radius:
+				node.rpc_take_damage(damage, owner_peer)
 		rpc("explode_fx")
 	else:
 		# Clients wait for the server's fx; time out just in case.

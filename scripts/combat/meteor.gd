@@ -218,6 +218,27 @@ func _impact() -> void:
 			if Combo.check_meteor_kill(target, dm, totems):
 				Combo.apply_team_heal(get_tree())
 				Combo.announce_finisher(get_tree(), "reciprocity_surge")
+		# Issue #283: the blast damages hostile RTS
+		# units/buildings (XZ distance — buildings are
+		# tall; the ground target is the referent; direct
+		# rpc_take_damage on the server — the trusted
+		# local path melee uses; burn/combo stay mob-only).
+		var cf := int(caster.get("rts_faction")) if caster != null else -1
+		var txz := Vector2(target.x, target.z)
+		for node in get_tree().get_nodes_in_group("rts_units"):
+			if not bool(node.get("alive")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var na := Vector2(node.global_position.x, node.global_position.z)
+			if na.distance_to(txz) < radius:
+				node.rpc_take_damage(dmg, owner_peer)
+		for node in get_tree().get_nodes_in_group("rts_buildings"):
+			if bool(node.get("destroyed")) \
+					or int(node.get("faction")) == cf:
+				continue
+			var na := Vector2(node.global_position.x, node.global_position.z)
+			if na.distance_to(txz) < radius:
+				node.rpc_take_damage(dmg, owner_peer)
 		for fid in combo["triggered"]:
 			Combo.announce_finisher(get_tree(), str(fid))
 		# Affinity: +8 if the impact hit at least one enemy (single grant).
