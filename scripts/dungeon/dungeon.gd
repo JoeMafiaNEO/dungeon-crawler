@@ -3891,6 +3891,18 @@ func demolish_structures(owner: int) -> void:
 						mob.take_damage(dmg, owner, st.global_position)
 					else:
 						mob.rpc_id(NetworkManager.server_peer_id, "take_damage", dmg, owner, st.global_position)
+			# Issue #283: the demolition blast hits hostile
+			# RTS targets in the same radius.
+			var demo_caster = get_player_node(owner)
+			var demo_cf := int(demo_caster.get("rts_faction")) if demo_caster != null else -1
+			for n in get_tree().get_nodes_in_group("rts_units"):
+				if bool(n.get("alive")) and int(n.get("faction")) != demo_cf \
+						and n.global_position.distance_to(st.global_position) < demo_radius:
+					n.rpc_take_damage(dmg, owner)
+			for n in get_tree().get_nodes_in_group("rts_buildings"):
+				if not bool(n.get("destroyed")) and int(n.get("faction")) != demo_cf \
+						and n.global_position.distance_to(st.global_position) < demo_radius:
+					n.rpc_take_damage(dmg, owner)
 		st.demolish()
 
 

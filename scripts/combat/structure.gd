@@ -252,10 +252,22 @@ func _tick_turret(delta: float) -> void:
 		interval /= owner.atk_spd_mult()
 	_fire_tick = interval
 	var target := _pick_target()
-	if target == null:
+	var rts_target := _pick_rts_target()
+	if target == null and rts_target == null:
 		return
+	# Issue #283: the nearer hostile wins; a marked mob
+	# keeps its priority (Rogue synergy).
+	var use_rts := false
+	if rts_target != null:
+		if target == null:
+			use_rts = true
+		elif not target.is_marked() and global_position.distance_to(
+				rts_target.global_position) < global_position.distance_to(
+				target.global_position):
+			use_rts = true
+	var aim_node: Node3D = rts_target if use_rts else target
 	var muzzle := global_position + Vector3(0, 1.6, 0)
-	var aim: Vector3 = target.global_position + Vector3(0, 0.9, 0)
+	var aim: Vector3 = aim_node.global_position + Vector3(0, 0.9, 0)
 	_spawn_tracer(muzzle, aim)
 	Effects.burst(get_parent(), aim, Color(1.0, 0.7, 0.3), 6, 3.0)
 	AudioManager.sfx("bow_shot", global_position, 1.2, 0.5)
@@ -268,10 +280,17 @@ func _tick_turret(delta: float) -> void:
 		dmg *= oc.tree_structure_mod("sentry_turret",
 			"dmg_mult", 1.0)
 		var siege := oc.tree_structure_behavior("siege_mind")
-		if siege > 0.0 and (target.is_elite or (
+		if not use_rts and siege > 0.0 and (target.is_elite or (
 				target.data != null and target.data.is_boss)):
 			dmg *= 1.0 + siege / 100.0
-	if multiplayer.is_server():
+	if use_rts:
+		# Issue #283: RTS targets take the bolt through
+		# their server-validated path.
+		rts_target.rpc_take_damage(dmg, owner_peer)
+		if oc != null and oc.tree_structure_variant(
+				"sentry_turret") == "twin_bolts":
+			rts_target.rpc_take_damage(dmg * 0.6, owner_peer)
+	elif multiplayer.is_server():
 		target.take_damage(dmg, owner_peer, target.global_position)
 		if oc != null and oc.tree_structure_variant(
 				"sentry_turret") == "twin_bolts":
@@ -310,6 +329,54 @@ func _pick_target() -> Mob:
 	return marked_best if marked_best != null else best
 
 
+## Issue #283: nearest hostile RTS unit/building in the
+## turret's range (same range_add read; faction skip vs
+## the owner's rts_faction, per melee).
+func _pick_rts_target() -> Node3D:
+	var rng := TURRET_RANGE
+	var oc := _caster()
+	if oc != null:
+		rng += oc.tree_structure_mod("sentry_turret",
+			"range_add", 0.0)
+	var cf := int(oc.get("rts_faction")) if oc != null else -1
+	var best: Node3D = null
+	var best_d := rng
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		if not bool(n.get("alive")) or int(n.get("faction")) == cf:
+			continue
+		var d: float = global_position.distance_to(n.global_position)
+		if d < best_d:
+			best_d = d
+			best = n
+	for n in get_tree().get_nodes_in_group("rts_buildings"):
+		if bool(n.get("destroyed")) or int(n.get("faction")) == cf:
+			continue
+		var d: float = global_position.distance_to(n.global_position)
+		if d < best_d:
+			best_d = d
+			best = n
+	return best
+
+
+## Issue #283: damage hostile RTS units/buildings within
+## radius through their server-validated path (direct
+## rpc_take_damage — callers are server-side; faction
+## skip vs the owner's rts_faction, per melee).
+func _damage_rts_in_radius(center: Vector3, radius: float, dmg: float) -> void:
+	var oc := _caster()
+	var cf := int(oc.get("rts_faction")) if oc != null else -1
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		if not bool(n.get("alive")) or int(n.get("faction")) == cf:
+			continue
+		if n.global_position.distance_to(center) < radius:
+			n.rpc_take_damage(dmg, owner_peer)
+	for n in get_tree().get_nodes_in_group("rts_buildings"):
+		if bool(n.get("destroyed")) or int(n.get("faction")) == cf:
+			continue
+		if n.global_position.distance_to(center) < radius:
+			n.rpc_take_damage(dmg, owner_peer)
+
+
 func _spawn_tracer(from: Vector3, to: Vector3) -> void:
 	var length := from.distance_to(to)
 	if length < 0.1:
@@ -331,44 +398,64 @@ func _spawn_tracer(from: Vector3, to: Vector3) -> void:
 func _tick_trap() -> void:
 	if _triggered:
 		return
+	var sprung := false
 	for n in get_tree().get_nodes_in_group("mobs"):
 		var m := n as Mob
-		if m == null or not m.alive:
-			continue
-		if m.global_position.distance_to(global_position) > TRAP_RADIUS:
-			continue
-		_triggered = true
-		Effects.burst(get_parent(), global_position + Vector3(0, 0.5, 0), Color(0.7, 0.7, 0.75), 20, 5.0)
-		AudioManager.sfx("explosion", global_position, 1.3, 0.6)
-		if multiplayer.is_server():
-			var dmg := _owner_damage() * 1.5 * _rank_mult()
-			# Issue #210: dmg_pct and the AOE radius_add.
-			var oc3 := _caster()
-			var aoe := TRAP_AOE
-			if oc3 != null:
-				dmg *= oc3.tree_structure_mod("spike_trap",
-					"dmg_mult", 1.0)
-				aoe += oc3.tree_structure_mod("spike_trap",
-					"radius_add", 0.0)
-			for n2 in get_tree().get_nodes_in_group("mobs"):
-				var m2 := n2 as Mob
-				if m2 == null or not m2.alive:
-					continue
-				if m2.global_position.distance_to(global_position) < aoe:
-					if multiplayer.is_server():
-						m2.take_damage(dmg, owner_peer, global_position)
-					else:
-						m2.rpc_id(NetworkManager.server_peer_id, "take_damage", dmg, owner_peer, global_position)
-					m2.apply_slow(3.0, 0.6)
-		# Issue #210 (Cluster Trap): hold for the second
-		# detonation instead of freeing.
-		var oc4 := _caster()
-		if oc4 != null and oc4.tree_structure_variant(
-				"spike_trap") == "cluster_trap":
-			_cluster_at = Time.get_ticks_msec() + 500
-		else:
-			queue_free()
+		if m != null and m.alive and m.global_position.distance_to(global_position) <= TRAP_RADIUS:
+			sprung = true
+			break
+	if not sprung:
+		# Issue #283: hostile RTS targets spring the
+		# trap too.
+		var oc0 := _caster()
+		var cf0 := int(oc0.get("rts_faction")) if oc0 != null else -1
+		for n in get_tree().get_nodes_in_group("rts_units"):
+			if bool(n.get("alive")) and int(n.get("faction")) != cf0 \
+					and n.global_position.distance_to(global_position) <= TRAP_RADIUS:
+				sprung = true
+				break
+		if not sprung:
+			for n in get_tree().get_nodes_in_group("rts_buildings"):
+				if not bool(n.get("destroyed")) and int(n.get("faction")) != cf0 \
+						and n.global_position.distance_to(global_position) <= TRAP_RADIUS:
+					sprung = true
+					break
+	if not sprung:
 		return
+	_triggered = true
+	Effects.burst(get_parent(), global_position + Vector3(0, 0.5, 0), Color(0.7, 0.7, 0.75), 20, 5.0)
+	AudioManager.sfx("explosion", global_position, 1.3, 0.6)
+	if multiplayer.is_server():
+		var dmg := _owner_damage() * 1.5 * _rank_mult()
+		# Issue #210: dmg_pct and the AOE radius_add.
+		var oc3 := _caster()
+		var aoe := TRAP_AOE
+		if oc3 != null:
+			dmg *= oc3.tree_structure_mod("spike_trap",
+				"dmg_mult", 1.0)
+			aoe += oc3.tree_structure_mod("spike_trap",
+				"radius_add", 0.0)
+		for n2 in get_tree().get_nodes_in_group("mobs"):
+			var m2 := n2 as Mob
+			if m2 == null or not m2.alive:
+				continue
+			if m2.global_position.distance_to(global_position) < aoe:
+				if multiplayer.is_server():
+					m2.take_damage(dmg, owner_peer, global_position)
+				else:
+					m2.rpc_id(NetworkManager.server_peer_id, "take_damage", dmg, owner_peer, global_position)
+				m2.apply_slow(3.0, 0.6)
+		# Issue #283: the blast hits hostile RTS targets
+		# in the same radius (slow stays mob-only).
+		_damage_rts_in_radius(global_position, aoe, dmg)
+	# Issue #210 (Cluster Trap): hold for the second
+	# detonation instead of freeing.
+	var oc4 := _caster()
+	if oc4 != null and oc4.tree_structure_variant(
+			"spike_trap") == "cluster_trap":
+		_cluster_at = Time.get_ticks_msec() + 500
+	else:
+		queue_free()
 
 
 ## Issue #210 (Cluster Trap): the second detonation at
@@ -392,6 +479,9 @@ func _detonate_cluster() -> void:
 			if m.global_position.distance_to(global_position) < aoe:
 				m.take_damage(dmg, owner_peer, global_position)
 				m.apply_slow(3.0, 0.6)
+		# Issue #283: the second blast hits hostile RTS
+		# targets too (slow stays mob-only).
+		_damage_rts_in_radius(global_position, aoe, dmg)
 	queue_free()
 
 
@@ -452,6 +542,9 @@ func take_structure_damage(amount: float, from_peer: int) -> void:
 							continue
 						if pm.global_position.distance_to(global_position) <= 2.5:
 							pm.take_damage(pdmg, owner_peer, global_position)
+					# Issue #283: the pulse hits hostile
+					# RTS targets in the same 2.5 m.
+					_damage_rts_in_radius(global_position, 2.5, pdmg)
 	if hp <= 0.0:
 		# Issue #210 (Salvage): the refund routes to the
 		# owner's copy before the break broadcast.

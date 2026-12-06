@@ -317,6 +317,7 @@ func _run() -> void:
 	# cache-file census) legitimately depend on.
 	_test_memory_release_282()
 	_test_projectile_rts_283()
+	_test_ability_rts_283()
 	_print_results()
 	quit()
 
@@ -6644,6 +6645,133 @@ func _test_projectile_rts_283() -> void:
 	dgn.free()
 	current_scene = prev_scene
 	print("[Playtest] Projectiles vs RTS targets done.")
+
+
+## Issue #283 follow-up: chain lightning, architect
+## turrets, and the specials census (fan, inferno,
+## tempest, hammer smash, holy light, blizzard, shadow
+## step pulse, spike traps, thornwall pulse, demolish,
+## doom herald) damage hostile RTS units/buildings
+## through the server-validated path, melee faction
+## rules. Mob-only riders stay mob-only.
+func _test_ability_rts_283() -> void:
+	print("[Playtest] Abilities vs RTS targets (issue #283)...")
+	var psrc := FileAccess.get_file_as_string(
+		"res://scripts/player/player.gd")
+	_assert(psrc.contains("_pick_chain_target")
+		and psrc.contains("_nearest_rts")
+		and psrc.contains("_damage_rts_in_radius"),
+		"283f: player abilities carry the RTS branch")
+	var ssrc := FileAccess.get_file_as_string(
+		"res://scripts/combat/structure.gd")
+	_assert(ssrc.contains("_pick_rts_target")
+		and ssrc.contains("_damage_rts_in_radius"),
+		"283f: structures carry the RTS branch")
+	var tsrc := FileAccess.get_file_as_string(
+		"res://scripts/combat/totem.gd")
+	_assert(tsrc.contains("\"rts_units\""),
+		"283f: totem herald pulse scans RTS groups")
+	var dsrc := FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	var demo_body := _bughunt_body(dsrc, "demolish_structures")
+	_assert(demo_body.contains("\"rts_units\""),
+		"283f: demolish blast scans RTS groups")
+	# Fixture: bare dungeon + scripted mage (faction 0).
+	# Totems/structures purged too: a leaked warhorn
+	# totem would trigger Stormcall inside the chain.
+	for gname in ["rts_units", "rts_buildings", "mobs", "totems", "structures"]:
+		for n in get_nodes_in_group(gname):
+			n.get_parent().remove_child(n)
+			n.free()
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	var prev_scene = current_scene
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var PlayerScene: PackedScene = load("res://scenes/player/player.tscn")
+	var pc = PlayerScene.instantiate()
+	pc.set("class_id", "mage")
+	pc.name = "Player_1"
+	dgn.get_node("Players").add_child(pc)
+	pc.set("rts_faction", 0)
+	pc.set("damage", 20.0)
+	pc.global_position = Vector3(0, 0, 0)
+	dgn.set("_layout", null)
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var foe = UnitScript.new()
+	holder.add_child(foe)
+	foe.setup(1, &"footman", null)
+	foe.add_to_group("rts_units")
+	foe.global_position = Vector3(5, 0, 0)
+	foe.set("hp", 44.0)
+	foe.set("max_hp", 44.0)
+	var friend = UnitScript.new()
+	holder.add_child(friend)
+	friend.setup(0, &"footman", null)
+	friend.add_to_group("rts_units")
+	friend.global_position = Vector3(6, 0, 0)
+	friend.set("hp", 44.0)
+	friend.set("max_hp", 44.0)
+	var bld = BuildingScript.new()
+	holder.add_child(bld)
+	bld.setup(1, "barracks", null)
+	bld.global_position = Vector3(8, 0, 0)
+	bld.set("hp", 500.0)
+	bld.set("max_hp", 500.0)
+	# Chain lightning: zaps the hostile unit, chains to
+	# the building, skips the same-faction unit.
+	pc.call("_execute_chain_lightning", 20.0)
+	_assert(float(foe.get("hp")) == 24.0,
+		"283f: chain lightning zaps an RTS unit (44 -> %s)" % str(foe.get("hp")))
+	_assert(float(bld.get("hp")) == 485.0,
+		"283f: chain lightning chains to an RTS building (500 -> %s)" % str(bld.get("hp")))
+	_assert(float(friend.get("hp")) == 44.0,
+		"283f: chain lightning skips the same-faction unit")
+	# Sentry turret: shoots the hostile unit.
+	foe.set("hp", 44.0)
+	foe.global_position = Vector3(5, 0, 5)
+	var StructureScript: GDScript = load("res://scripts/combat/structure.gd")
+	var turret = StructureScript.new()
+	turret.setup("sentry_turret", 1)
+	holder.add_child(turret)
+	turret.global_position = Vector3(0, 0, 5)
+	turret.call("_tick_turret", 2.0)
+	_assert(float(foe.get("hp")) < 44.0,
+		"283f: sentry turret damages an RTS unit (44 -> %s)" % str(foe.get("hp")))
+	_assert(float(friend.get("hp")) == 44.0,
+		"283f: sentry turret ignores the same-faction unit")
+	turret.free()
+	# Fan of Knives: cuts hostile RTS + mob, spares friendly.
+	foe.set("hp", 44.0)
+	foe.global_position = Vector3(3, 0, 0)
+	friend.global_position = Vector3(3, 0, 2)
+	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")
+	var sdata: Resource = load("res://data/mobs/slime.tres")
+	var slime = MobScene.instantiate()
+	slime.setup(1, sdata, 2.5, 1.5, false, 1.0)
+	holder.add_child(slime)
+	slime.global_position = Vector3(3, 0, 1)
+	var mob_hp_before := float(slime.get("hp"))
+	pc.call("_activate_fan")
+	_assert(float(foe.get("hp")) < 44.0,
+		"283f: fan of knives damages an RTS unit (44 -> %s)" % str(foe.get("hp")))
+	_assert(float(friend.get("hp")) == 44.0,
+		"283f: fan of knives spares the same-faction unit")
+	_assert(float(slime.get("hp")) < mob_hp_before,
+		"283f: mob damage path unchanged by the RTS branch")
+	slime.free()
+	foe.free()
+	friend.free()
+	bld.free()
+	holder.free()
+	root.remove_child(dgn)
+	dgn.free()
+	current_scene = prev_scene
+	print("[Playtest] Abilities vs RTS targets done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
@@ -34280,6 +34408,13 @@ func _test_deep_tree_b1_210() -> void:
 		if stale is Node:
 			(stale as Node).get_parent().remove_child(stale)
 			(stale as Node).free()
+	# Issue #283: the chain also strikes hostile RTS
+	# targets now — purge leaked RTS fixtures too.
+	for gname in ["rts_units", "rts_buildings"]:
+		for stale in get_nodes_in_group(gname):
+			if stale is Node:
+				(stale as Node).get_parent().remove_child(stale)
+				(stale as Node).free()
 	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")
 	var sdata: Resource = load("res://data/mobs/slime.tres")
 	var mobs: Array = []

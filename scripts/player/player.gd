@@ -3183,6 +3183,9 @@ func _activate_shadow_step() -> void:
 					m.take_damage(sdmg, me_step, global_position)
 				else:
 					m.rpc_id(NetworkManager.server_peer_id, "take_damage", sdmg, me_step, global_position)
+		# Issue #283: the landing pulse hits hostile RTS
+		# targets in the same 2 m.
+		_damage_rts_in_radius(global_position, 2.0, sdmg, me_step)
 	# Unseen trait: next attack after the blink crits.
 	if has_trait("unseen"):
 		unseen_crit_ready = true
@@ -3270,6 +3273,9 @@ func _activate_fan() -> void:
 					Effects.burst(get_parent(), m.global_position + Vector3(0, 1.0, 0), Color(0.7, 0.9, 1.0), 30, 6.0)
 					AudioManager.sfx("frost_hit", m.global_position)
 					Combo.announce_finisher(get_tree(), "shatter_cascade")
+		# Issue #283: the fan cuts hostile RTS targets in
+		# the same radius (shuriken extras stay mob-only).
+		_damage_rts_in_radius(global_position, fan_radius, dmg, from)
 	else:
 		rpc("fan_fx", global_position)
 	if hud != null:
@@ -3370,6 +3376,9 @@ func cast_inferno(point: Vector3, dmg: float, owner: int, seq: int) -> void:
 					else:
 						m.rpc_id(NetworkManager.server_peer_id, "take_damage", dmg, owner, point)
 					m.apply_burn(3.0, dmg * 0.3, owner)
+			# Issue #283: the firestorm ticks hostile RTS
+			# targets in the same 8 m (burn stays mob-only).
+			_damage_rts_in_radius(point, 8.0, dmg, owner)
 			# Phoenix Pyre (issue #206 variant): the tick also
 			# heals allies in the radius for a fraction of its
 			# damage (the Holy Light precedent). Heal fraction
@@ -3491,22 +3500,36 @@ func cast_tempest(dmg: float, owner: int, seq: int) -> void:
 				var m := n as Mob
 				if m != null and m.alive and m.global_position.distance_to(global_position) < radius:
 					candidates.append(m)
+			# Issue #283: hostile RTS targets join the
+			# strike pool.
+			var cf_t := _rts_faction_for_peer(owner)
+			for n in get_tree().get_nodes_in_group("rts_units"):
+				if bool(n.get("alive")) and int(n.get("faction")) != cf_t \
+						and n.global_position.distance_to(global_position) < radius:
+					candidates.append(n)
+			for n in get_tree().get_nodes_in_group("rts_buildings"):
+				if not bool(n.get("destroyed")) and int(n.get("faction")) != cf_t \
+						and n.global_position.distance_to(global_position) < radius:
+					candidates.append(n)
 			if candidates.is_empty():
 				continue
-			var target: Mob = candidates[randi() % candidates.size()]
+			var target: Node3D = candidates[randi() % candidates.size()]
 			var sky: Vector3 = target.global_position + Vector3(0, 8.0, 0)
 			var hit_pos: Vector3 = target.global_position + Vector3(0, 1.0, 0)
-			if multiplayer.is_server():
-				target.take_damage(dmg, owner, global_position)
+			if target is Mob:
+				if multiplayer.is_server():
+					target.take_damage(dmg, owner, global_position)
+				else:
+					target.rpc_id(NetworkManager.server_peer_id, "take_damage", dmg, owner, global_position)
 			else:
-				target.rpc_id(NetworkManager.server_peer_id, "take_damage", dmg, owner, global_position)
+				target.rpc_take_damage(dmg, owner)
 			rpc("chain_fx", sky, hit_pos)
 			AudioManager.sfx("lightning_zap", hit_pos)
 	# Eye of the Storm (issue #210): when the channel ends,
 	# a final strike at 200% on the nearest target.
 	if multiplayer.is_server() and is_inside_tree() \
 			and _tree_variant("tempest") == "eye_of_the_storm":
-		var nearest: Mob = null
+		var nearest: Node3D = null
 		var best := radius
 		for n in get_tree().get_nodes_in_group("mobs"):
 			var m := n as Mob
@@ -3516,8 +3539,28 @@ func cast_tempest(dmg: float, owner: int, seq: int) -> void:
 			if d < best:
 				best = d
 				nearest = m
+		# Issue #283: the final strike can land on a
+		# hostile RTS target too.
+		var cf_e := _rts_faction_for_peer(owner)
+		for n in get_tree().get_nodes_in_group("rts_units"):
+			if not bool(n.get("alive")) or int(n.get("faction")) == cf_e:
+				continue
+			var d: float = n.global_position.distance_to(global_position)
+			if d < best:
+				best = d
+				nearest = n
+		for n in get_tree().get_nodes_in_group("rts_buildings"):
+			if bool(n.get("destroyed")) or int(n.get("faction")) == cf_e:
+				continue
+			var d: float = n.global_position.distance_to(global_position)
+			if d < best:
+				best = d
+				nearest = n
 		if nearest != null:
-			nearest.take_damage(dmg * 2.0, owner, global_position)
+			if nearest is Mob:
+				nearest.take_damage(dmg * 2.0, owner, global_position)
+			else:
+				nearest.rpc_take_damage(dmg * 2.0, owner)
 			rpc("chain_fx", nearest.global_position + Vector3(0, 8.0, 0), nearest.global_position + Vector3(0, 1.0, 0))
 			AudioManager.sfx("lightning_zap", nearest.global_position)
 
@@ -4593,6 +4636,56 @@ func _damage_rts_targets(fwd: Vector3, from: int) -> void:
 				multiplayer.get_unique_id())
 
 
+## Issue #283: the RTS faction of the player behind a
+## peer id (-1 = factionless, hostile to all — mirrors
+## _srv_validate_hit's rule and melee's skip).
+func _rts_faction_for_peer(peer: int) -> int:
+	if peer == int(get_multiplayer_authority()):
+		return rts_faction
+	var dungeon := get_tree().get_first_node_in_group("dungeon")
+	if dungeon != null and dungeon.has_method("get_player_node"):
+		var p = dungeon.get_player_node(peer)
+		if p != null:
+			return int(p.get("rts_faction"))
+	return -1
+
+
+## Issue #283: damage hostile RTS units/buildings within
+## radius of center through their server-validated path —
+## direct rpc_take_damage on the server (the trusted
+## local path melee uses), rpc_id to the server from a
+## client (validated there). Same-faction skip per
+## melee; mob-only riders (slow/burn/stun/affinity)
+## stay with the mob loops at each call site.
+func _damage_rts_in_radius(center: Vector3, radius: float, dmg: float, from: int, flat: bool = false) -> void:
+	var cf := _rts_faction_for_peer(from)
+	for node in get_tree().get_nodes_in_group("rts_units"):
+		if not bool(node.get("alive")) \
+				or int(node.get("faction")) == cf:
+			continue
+		var d: float = Vector2(node.global_position.x - center.x,
+			node.global_position.z - center.z).length() if flat \
+			else node.global_position.distance_to(center)
+		if d < radius:
+			if multiplayer.is_server():
+				node.rpc_take_damage(dmg, from)
+			else:
+				node.rpc_id(NetworkManager.server_peer_id,
+					"rpc_take_damage", dmg, from)
+	for node in get_tree().get_nodes_in_group("rts_buildings"):
+		if bool(node.get("destroyed")) \
+				or int(node.get("faction")) == cf:
+			continue
+		var d: float = Vector2(node.global_position.x - center.x,
+			node.global_position.z - center.z).length() if flat \
+			else node.global_position.distance_to(center)
+		if d < radius:
+			if multiplayer.is_server():
+				node.rpc_take_damage(dmg, from)
+			else:
+				node.rpc_id(NetworkManager.server_peer_id,
+					"rpc_take_damage", dmg, from)
+
 
 ## Echoes (issue #9 Phase 2): log an ability cast to the recorder.
 ## Runtime autoload lookup avoids compile-time dependencies.
@@ -4863,6 +4956,9 @@ func request_hammer_smash(claimed_damage: float) -> void:
 			m.take_damage(claimed_damage, attacker, global_position)
 			if m.alive:
 				m.apply_stun(SMASH_STUN_TIME)
+	# Issue #283: the smash hits hostile RTS targets in
+	# the same radius (stun stays mob-only).
+	_damage_rts_in_radius(global_position, SMASH_RADIUS, claimed_damage, attacker)
 	# Issue #210 (Seismic Smash): a ring at 50% damage
 	# beyond the smash's own area, damage only.
 	if _tree_variant("hammer_smash") == "seismic_smash":
@@ -4875,6 +4971,21 @@ func request_hammer_smash(claimed_damage: float) -> void:
 			if rd > SMASH_RADIUS and rd <= SMASH_RADIUS * 1.5:
 				rm.take_damage(claimed_damage * 0.5,
 					attacker, global_position)
+		# Issue #283: the seismic ring reaches hostile
+		# RTS targets at the same 50%.
+		var cf_s := _rts_faction_for_peer(attacker)
+		for n in get_tree().get_nodes_in_group("rts_units"):
+			if not bool(n.get("alive")) or int(n.get("faction")) == cf_s:
+				continue
+			var rd: float = n.global_position.distance_to(global_position)
+			if rd > SMASH_RADIUS and rd <= SMASH_RADIUS * 1.5:
+				n.rpc_take_damage(claimed_damage * 0.5, attacker)
+		for n in get_tree().get_nodes_in_group("rts_buildings"):
+			if bool(n.get("destroyed")) or int(n.get("faction")) == cf_s:
+				continue
+			var rd: float = n.global_position.distance_to(global_position)
+			if rd > SMASH_RADIUS and rd <= SMASH_RADIUS * 1.5:
+				n.rpc_take_damage(claimed_damage * 0.5, attacker)
 	rpc("hammer_smash_fx", global_position)
 
 
@@ -5110,6 +5221,9 @@ func _hl_server_tick(delta: float) -> void:
 					var flat := Vector2(mob.global_position.x - aim.x, mob.global_position.z - aim.z)
 					if flat.length() <= 4.0:
 						mob.take_damage(dmg, owner_id, aim)
+				# Issue #283: the beam column burns hostile
+				# RTS targets too (flat 4 m).
+				_damage_rts_in_radius(aim, 4.0, dmg, owner_id, true)
 			# Heal: 15% max HP to allies within 15m of the beam point.
 			for n in get_tree().get_nodes_in_group("players"):
 				var p := n as Player
@@ -5660,7 +5774,7 @@ func _execute_chain_lightning(dmg: float) -> void:
 	_cast_seq += 1
 	var from := int(get_multiplayer_authority())
 	var hit: Array = []
-	var current := _nearest_mob(global_position, 18.0, hit)
+	var current: Node3D = _pick_chain_target(global_position, 18.0, hit)
 	var last_pos := global_position + Vector3(0, 1.2, 0)
 	var cast_id := "lightning_%d" % _cast_seq
 	# Arc Conduit: lightning chains +1 target.
@@ -5702,26 +5816,36 @@ func _execute_chain_lightning(dmg: float) -> void:
 			zap_dmg *= 1.0 + static_bloom / 100.0
 		# Arcing Brand (Amendment 1): a branded target
 		# takes the stored amp on a storm hit — the brand
-		# is not consumed.
-		if brand_amp > 0.0:
-			zap_dmg *= 1.0 + current.brand_amp_now()
-		# _execute only ever runs on the server.
-		current.take_damage(zap_dmg, from, global_position)
+		# is not consumed. (Mob-only system, #283.)
+		if brand_amp > 0.0 and current is Mob:
+			zap_dmg *= 1.0 + (current as Mob).brand_amp_now()
+		# _execute only ever runs on the server. Issue
+		# #283: RTS targets take the zap through their
+		# server-validated path.
+		if current is Mob:
+			(current as Mob).take_damage(zap_dmg, from, global_position)
+		else:
+			current.rpc_take_damage(zap_dmg, from)
 		# Forked Sky (issue #210): the first target is
 		# struck twice, the second strike at 70%.
 		if i == 0 and forked:
-			current.take_damage(zap_dmg * 0.7, from,
-				global_position)
+			if current is Mob:
+				(current as Mob).take_damage(zap_dmg * 0.7, from,
+					global_position)
+			else:
+				current.rpc_take_damage(zap_dmg * 0.7, from)
 			rpc("chain_fx", last_pos, mob_pos)
 		# The hit brands its target for the next 3 s.
-		if brand_amp > 0.0:
+		if brand_amp > 0.0 and current is Mob:
 			current.apply_brand(3.0, brand_amp, from)
 		# Affinity: +2 per enemy zapped, max +8/cast.
-		gain_affinity_capped("lightning", 2.0, current.get_instance_id(), cast_id, 8.0)
+		# (Mob zaps only — RTS hits grant none, per melee.)
+		if current is Mob:
+			gain_affinity_capped("lightning", 2.0, current.get_instance_id(), cast_id, 8.0)
 		rpc("chain_fx", last_pos, mob_pos)
 		last_pos = mob_pos
 		dmg *= 0.75
-		current = _nearest_mob(mob_pos, 8.0, hit)
+		current = _pick_chain_target(mob_pos, 8.0, hit)
 	if hit.is_empty():
 		rpc("chain_fx", last_pos, last_pos + Vector3(0, 0.1, 0))
 
@@ -5738,6 +5862,40 @@ func _nearest_mob(pos: Vector3, max_dist: float, exclude: Array) -> Mob:
 			best_d = d
 			best = m
 	return best
+
+
+## Issue #283: nearest hostile RTS unit/building, LOS-
+## gated like _nearest_mob (same-faction skip per melee).
+func _nearest_rts(pos: Vector3, max_dist: float, exclude: Array) -> Node3D:
+	var best: Node3D = null
+	var best_d := max_dist
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		if not bool(n.get("alive")) or int(n.get("faction")) == rts_faction or n in exclude:
+			continue
+		var d: float = pos.distance_to(n.global_position)
+		if d < best_d and _has_los(pos, n.global_position + Vector3(0, 1.0, 0)):
+			best_d = d
+			best = n
+	for n in get_tree().get_nodes_in_group("rts_buildings"):
+		if bool(n.get("destroyed")) or int(n.get("faction")) == rts_faction or n in exclude:
+			continue
+		var d: float = pos.distance_to(n.global_position)
+		if d < best_d and _has_los(pos, n.global_position + Vector3(0, 1.0, 0)):
+			best_d = d
+			best = n
+	return best
+
+
+## Issue #283: the chain's next target — nearest mob or
+## hostile RTS unit/building.
+func _pick_chain_target(pos: Vector3, max_dist: float, exclude: Array) -> Node3D:
+	var nm := _nearest_mob(pos, max_dist, exclude)
+	var nr := _nearest_rts(pos, max_dist, exclude)
+	if nm == null:
+		return nr
+	if nr == null:
+		return nm
+	return nm if pos.distance_to(nm.global_position) <= pos.distance_to(nr.global_position) else nr
 
 
 ## Line-of-sight check: true if no wall cells block the segment.
@@ -5925,6 +6083,10 @@ func cast_blizzard(point: Vector3, dmg: float, owner: int, seq: int) -> void:
 					if caster != null and not granted_mobs.has(m.get_instance_id()):
 						granted_mobs[m.get_instance_id()] = true
 						caster.gain_affinity("blizzard", 2.0, m.get_instance_id())
+			# Issue #283: the blizzard ticks hostile RTS
+			# targets in the same radius (slow/shatterglass
+			# stay mob-only).
+			_damage_rts_in_radius(point, radius, tick_dmg, owner)
 	get_parent().get_tree().create_timer(0.5).timeout.connect(storm.queue_free)
 
 

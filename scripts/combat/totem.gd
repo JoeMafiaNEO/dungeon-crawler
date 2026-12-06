@@ -283,6 +283,19 @@ func _apply_aura() -> void:
 					m.doom_vuln = dvuln
 					if herald:
 						m.take_damage(12.0 * strength, owner_peer, global_position)
+			# Issue #283: the herald pulse damages hostile
+			# RTS targets in the same radius (doom vuln
+			# stays mob-only).
+			if herald:
+				var cf := int(caster.get("rts_faction")) if caster != null else -1
+				for n in get_tree().get_nodes_in_group("rts_units"):
+					if bool(n.get("alive")) and int(n.get("faction")) != cf \
+							and n.global_position.distance_to(global_position) < r:
+						n.rpc_take_damage(12.0 * strength, owner_peer)
+				for n in get_tree().get_nodes_in_group("rts_buildings"):
+					if not bool(n.get("destroyed")) and int(n.get("faction")) != cf \
+							and n.global_position.distance_to(global_position) < r:
+						n.rpc_take_damage(12.0 * strength, owner_peer)
 
 
 ## The placing player (server-side authoritative copy).
