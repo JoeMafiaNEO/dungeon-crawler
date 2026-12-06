@@ -18,6 +18,12 @@ extends RefCounted
 ## destination is a theorem of this derivation, not a
 ## hope. Interchanges are the nodes themselves. Routing
 ## is Dijkstra over edge lengths, identical on any peer.
+##
+## NOTE (superseded by #261): the "2 nearest neighbours"
+## edge rule above is the original #244 spec text. The
+## shipped derivation is a descent-parent backbone plus
+## 3-nearest lattice links (see _graph below); this header
+## paragraph is kept as the design record, not the rule.
 
 const WorldGen := preload("res://scripts/world/world_gen.gd")
 
@@ -1352,6 +1358,33 @@ static func pump_bundle() -> void:
 		# save carries the merged record.
 		_persist_save()
 	_kick_wanted()
+
+
+## Issue #282: release every in-memory derived structure —
+## the bundle/graph/route caches and the frozen-geometry
+## record — so train data does not linger while the player
+## is inside a building. The on-disk record
+## (train_network.bin) is the persistence layer and is NOT
+## touched: a dirty record is flushed first, and the next
+## use reloads it via _persist_ensure (measured ~0.6 s for
+## a warm re-derive in the VM; the cold path is unchanged).
+## An in-flight derivation is left running — its publish
+## merges into the cleared caches (at most one bundle),
+## which is the correct state for the next world entry.
+static func release_in_memory() -> void:
+	_persist_save()
+	_bundle_cache.clear()
+	_graph_cache.clear()
+	_route_memo.clear()
+	_entries.clear()
+	_platforms_rec.clear()
+	_parent_cache.clear()
+	_link_cache.clear()
+	_persist.clear()
+	route_failures.clear()
+	_persist_loaded = false
+	_async_wanted = {}
+	CrashLog.breadcrumb("train bundle released (world exit)")
 
 
 static func _kick_wanted() -> void:

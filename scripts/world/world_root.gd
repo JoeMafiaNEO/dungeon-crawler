@@ -76,6 +76,17 @@ var _started := false
 var _entry_arm_outcome := ""
 
 
+## Issue #282: leaving the world scene (entering a building)
+## releases the in-memory train derivation — chunk data
+## frees with the streamer (its own _exit_tree), and the
+## bundle/graph/frozen-record statics drop here. Re-entry
+## reloads the frozen record from disk and re-derives async
+## behind the entry gate (the request_bundle/pump path in
+## _process), exactly as a cold session does.
+func _exit_tree() -> void:
+	TrainNetwork.release_in_memory()
+
+
 func _ready() -> void:
 	# Issue #237: the record funnel samples street
 	# positions only while a world scene is live on the

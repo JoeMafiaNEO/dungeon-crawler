@@ -628,6 +628,20 @@ func _exit_tree() -> void:
 		WorkerThreadPool.wait_for_task_completion(
 			int(_pending[k]["task"]))
 	_pending.clear()
+	# Issue #282: drop every chunk-data reference now, not
+	# whenever the scene teardown gets to it — built chunk
+	# records, generated-but-unbuilt data, scatter meshes,
+	# and the track dressing sets all release on world exit.
+	_active.clear()
+	_ready_data.clear()
+	_scouts.clear()
+	_desired_since.clear()
+	_watchdog_next.clear()
+	_watchdog_gap.clear()
+	_vis.clear()
+	_track_points.clear()
+	_track_deleted_set.clear()
+	_scatter_meshes.clear()
 
 
 ## Issue #231: the desired-but-unbuilt chunks sharing a

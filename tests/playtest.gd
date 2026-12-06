@@ -311,6 +311,11 @@ func _run() -> void:
 	_test_train_skip_removed_248()
 	_test_world_place_249()
 	_test_rts_build_complete_251()
+	# Issue #282 runs LAST: its release deliberately empties
+	# the train caches and rewrites the record file, which
+	# earlier sections (244T3's published bundle, 256(b)'s
+	# cache-file census) legitimately depend on.
+	_test_memory_release_282()
 	_print_results()
 	quit()
 
@@ -6373,6 +6378,124 @@ func _test_act1_train_removed_281() -> void:
 	holder.free()
 	print("[Playtest] Act 1 train removed done.")
 
+## Issue #282: entering a building frees the world's
+## in-memory data — streamer chunk records on streamer exit,
+## the derived train bundle + frozen record on world exit.
+## The on-disk caches (world_cache chunks, train_network.bin)
+## are by design and stay; re-entry reloads/re-derives.
+func _test_memory_release_282() -> void:
+	print("[Playtest] Memory release on building entry (issue #282)...")
+	var TN = load("res://scripts/world/train_network.gd")
+	var tnsrc := FileAccess.get_file_as_string(
+		"res://scripts/world/train_network.gd")
+	var rel := _bughunt_body(tnsrc, "release_in_memory")
+	_assert(rel != "", "282: TrainNetwork.release_in_memory exists")
+	_assert(rel.contains("_bundle_cache.clear()")
+		and rel.contains("_graph_cache.clear()")
+		and rel.contains("_route_memo.clear()")
+		and rel.contains("_entries.clear()")
+		and rel.contains("_platforms_rec.clear()")
+		and rel.contains("_persist_loaded = false"),
+		"282: release clears bundle/graph/route/record caches")
+	_assert(rel.find("_persist_save()") >= 0
+		and rel.find("_persist_save()") < rel.find("_bundle_cache.clear()"),
+		"282: release flushes a dirty record to disk before clearing")
+	_assert(tnsrc.contains("superseded by #261"),
+		"279: train_network header carries the superseded-by-#261 note")
+	var wrsrc := FileAccess.get_file_as_string(
+		"res://scripts/world/world_root.gd")
+	_assert(_bughunt_body(wrsrc, "_exit_tree").contains("release_in_memory"),
+		"282: world exit releases the train derivation")
+	var wssrc := FileAccess.get_file_as_string(
+		"res://scripts/world/world_streamer.gd")
+	var sexit := _bughunt_body(wssrc, "_exit_tree")
+	_assert(sexit.contains("_active.clear()")
+		and sexit.contains("_ready_data.clear()")
+		and sexit.contains("_scatter_meshes.clear()"),
+		"282: streamer exit drops chunk records/data/meshes")
+	if not TN.has_method("release_in_memory"):
+		_assert(false, "282: release_in_memory callable (behavioral legs)")
+		print("[Playtest] Memory release on building entry done.")
+		return
+	# Behavioral: derive the grown fixture, release, re-derive.
+	var bin_path := "user://world_cache/train_network.bin"
+	var bin_existed := FileAccess.file_exists(bin_path)
+	var bin_bytes := PackedByteArray()
+	if bin_existed:
+		var bf := FileAccess.open(bin_path, FileAccess.READ)
+		if bf != null:
+			bin_bytes = bf.get_buffer(bf.get_length())
+			bf.close()
+	var hc := Vector2(-89.74, 385.87)
+	var hs := Vector2(-41.84, 398.71)
+	var discovered := ["home", "0,-2", "0,2", "7,0", "6,1", "7,1", "9,1"]
+	TN.call("request_bundle", 20261023, discovered, hc, hs)
+	var guard := 0
+	while not bool(TN.call("bundle_ready", 20261023, discovered, hc, hs)) \
+			and guard < 3600:
+		TN.call("pump_bundle")
+		OS.delay_msec(50)
+		guard += 1
+	_assert(bool(TN.call("bundle_ready", 20261023, discovered, hc, hs)),
+		"282: fixture bundle derived (guard %d)" % guard)
+	var bc = TN.get("_bundle_cache")
+	_assert(bc is Dictionary and bc.size() >= 1,
+		"282: bundle cache populated before release")
+	var ent = TN.get("_entries")
+	_assert(ent is Dictionary and ent.size() >= 1,
+		"282: frozen record populated before release")
+	TN.call("release_in_memory")
+	for cname in ["_bundle_cache", "_graph_cache", "_route_memo",
+			"_entries", "_platforms_rec", "_parent_cache", "_link_cache"]:
+		var cv = TN.get(cname)
+		_assert(cv is Dictionary and cv.is_empty(),
+			"282: %s empty after release" % cname)
+	_assert(TN.get("_persist_loaded") == false,
+		"282: persist flag reset (next use reloads from disk)")
+	_assert(not bool(TN.call("bundle_ready", 20261023, discovered, hc, hs)),
+		"282: bundle no longer ready after release")
+	# Re-entry: async re-derive publishes again.
+	TN.call("request_bundle", 20261023, discovered, hc, hs)
+	guard = 0
+	while not bool(TN.call("bundle_ready", 20261023, discovered, hc, hs)) \
+			and guard < 3600:
+		TN.call("pump_bundle")
+		OS.delay_msec(50)
+		guard += 1
+	_assert(bool(TN.call("bundle_ready", 20261023, discovered, hc, hs)),
+		"282: re-entry re-derives the bundle (guard %d)" % guard)
+	# Warm sync leg: after a release, a synchronous getter
+	# reloads the frozen record from disk and answers.
+	TN.call("release_in_memory")
+	var pts = TN.call("station_points", 20261023, discovered, hc, hs)
+	_assert(pts is Dictionary and pts.size() == 7,
+		"282: warm sync getter answers after release (7 stations)")
+	# Streamer leg: exit drops the chunk registry.
+	var StreamerRes = load("res://scripts/world/world_streamer.gd")
+	var s = StreamerRes.new()
+	root.add_child(s)
+	s.call("_build_chunk", -1, 3)
+	var act = s.get("_active")
+	_assert(act is Dictionary and act.size() == 1,
+		"282: streamer holds the built chunk before exit")
+	root.remove_child(s)
+	act = s.get("_active")
+	var rdy = s.get("_ready_data")
+	_assert(act is Dictionary and act.is_empty()
+		and rdy is Dictionary and rdy.is_empty(),
+		"282: streamer exit empties chunk registry + ready data")
+	s.free()
+	# Restore the record file's prior state.
+	if bin_existed:
+		var wf := FileAccess.open(bin_path, FileAccess.WRITE)
+		if wf != null:
+			wf.store_buffer(bin_bytes)
+			wf.close()
+	else:
+		DirAccess.remove_absolute(bin_path)
+	print("[Playtest] Memory release on building entry done.")
+
+
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
 # ProceduralSkyMaterial, driven by LevelTheme fields whose defaults
 # equal the pre-#202 effective values — so untouched themes render
@@ -8379,6 +8502,11 @@ func _test_boot_warmer_256() -> void:
 	var cdb := DirAccess.open(cache_dir)
 	if cdb != null:
 		for fn in cdb.get_files():
+			# Issue #282: train_network.bin shares this dir
+			# but is the train record, not a chunk cache file
+			# — the census pins chunk generations only.
+			if fn == "train_network.bin":
+				continue
 			mtimes[fn] = FileAccess.get_modified_time(
 				cache_dir + "/" + fn)
 	var boot2 = mk_boot.call()
@@ -29801,6 +29929,23 @@ func _test_train_ride_244() -> void:
 	_assert(not bool(NM.call("train_confirm_server", 1,
 			["home", "7,0"])),
 		"244T3(D): confirm refuses an undiscovered node")
+	# Issue #282: a world exit since the last publish (303's
+	# WorldRoot fixture free) released the bundle; the
+	# confirm gate refuses while unpublished by design
+	# (#264) — re-publish first, as the live flow does via
+	# the chart's plotting bar.
+	var hb_d: Dictionary = DungeonScript.home_building()
+	var rhc_d := Vector2((hb_d["origin"] as Vector3).x,
+		(hb_d["origin"] as Vector3).z)
+	var rhs_d := Vector2((hb_d["doorstep"] as Vector3).x,
+		(hb_d["doorstep"] as Vector3).z)
+	TN.request_bundle(seed, ["0,-2", "0,2"], rhc_d, rhs_d)
+	var guard_d := 0
+	while not TN.bundle_ready(seed, ["0,-2", "0,2"], rhc_d, rhs_d) \
+			and guard_d < 3600:
+		TN.pump_bundle()
+		OS.delay_msec(50)
+		guard_d += 1
 	_assert(bool(NM.call("train_confirm_server", 1,
 			["home", "0,-2"])),
 		"244T3(D): a rider's valid course departs the train with whoever is aboard")
