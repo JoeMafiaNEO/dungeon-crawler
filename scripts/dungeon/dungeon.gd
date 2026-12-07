@@ -3579,7 +3579,10 @@ func _mobs_alive() -> int:
 	var count := 0
 	for m in $Mobs.get_children():
 		var mob := m as Mob
-		if mob != null and mob.alive:
+		# Issue #286 P3: a converted mob is not hostile while
+		# alive, so it does not count toward room-clear; on
+		# revert it counts again.
+		if mob != null and mob.alive and mob.team == Mob.TEAM_HOSTILE:
 			count += 1
 	return count
 
@@ -3735,9 +3738,9 @@ func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0
 ## Fires an enemy arrow on all peers. Each peer simulates its own copy;
 ## only the server applies damage (see EnemyArrow).
 @rpc("any_peer", "call_local")
-func spawn_arrow(origin: Vector3, dir: Vector3, damage: float, speed: float, shooter_name: String = "Goblin Archer") -> void:
+func spawn_arrow(origin: Vector3, dir: Vector3, damage: float, speed: float, shooter_name: String = "Goblin Archer", shooter_team: int = 0, shooter_attacker: int = 0) -> void:
 	var arrow := EnemyArrow.new()
-	arrow.setup(dir.normalized() * speed, damage)
+	arrow.setup(dir.normalized() * speed, damage, shooter_team, shooter_attacker)
 	arrow.attacker_name = shooter_name
 	add_child(arrow)
 	arrow.global_position = origin

@@ -6901,6 +6901,39 @@ func proc_on_kill(mob: Node, attacker: int) -> void:
 	# (its damage can kill again) — not as direct damage.
 	if float(agg.get("detonation", 0.0)) > 0.0 and mob != null:
 		request_proc_chain(_chain_snapshot("kill", mob, 0.0))
+	# Issue #286 P3: Conversion resolves directly (a team flip,
+	# not damage) — it does not join the damage chain. Direct
+	# resolution matches soul_harvest/bloodfeast/executioner above.
+	var conv := float(agg.get("conversion", 0.0))
+	if conv > 0.0 and mob != null:
+		if randf() < conv:
+			_proc_convert_nearby(mob, attacker)
+
+
+## Issue #286 P3: Conversion (on-kill) — turn the nearest other
+## living hostile mob within CONVERT_SEARCH_RADIUS of the killed
+## mob to the killer's side. The killed mob itself is already
+## dead when proc_on_kill fires, so conversion never resurrects
+## it; the nearest survivor flips instead (nearest-other-mob
+## semantics). Server-side; the flip replicates via the mob's
+## snapshot mask. Chains are possible (a converted mob's kill
+## can roll Conversion again), bounded by the chance roll and
+## the 15 s conversion timer.
+func _proc_convert_nearby(mob: Node, attacker: int) -> void:
+	var best: Node = null
+	var best_d := Mob.CONVERT_SEARCH_RADIUS
+	for n in get_tree().get_nodes_in_group("mobs"):
+		if n == mob or n.get("alive") != true:
+			continue
+		if int(n.get("team")) != Mob.TEAM_HOSTILE:
+			continue
+		var d := (n as Node3D).global_position.distance_to(
+			(mob as Node3D).global_position)
+		if d < best_d:
+			best_d = d
+			best = n
+	if best != null and best.has_method("convert_to_side"):
+		best.call("convert_to_side", attacker)
 
 
 ## Issue #285 (procedural items P2, spec §6): threaded

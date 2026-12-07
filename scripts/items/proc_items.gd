@@ -47,6 +47,14 @@ const AFFIXES: Array = [
 		"theme": "", "flavor": "warrior", "channel": "",
 		"band": [0.10, 0.25], "prefix": "Executioner's", "suffix": "the Headsman",
 		"lottery_only": false},
+	# Issue #286 P3: Conversion (weird shelf, spec Appendix A) —
+	# on kill, a chance to turn the nearest other living hostile
+	# mob to the killer's side for 15 s (Mob.CONVERT_DURATION).
+	# The band is a placeholder chance; Jesse owns balance.
+	{"id": "conversion", "hook": "on_kill", "family": "weird",
+		"theme": "", "flavor": "", "channel": "",
+		"band": [0.05, 0.15], "prefix": "Converting", "suffix": "the Turncoat",
+		"lottery_only": false},
 	# --- on-crit ---
 	{"id": "deadeye", "hook": "on_crit", "family": "precision",
 		"theme": "", "flavor": "rogue", "channel": "",

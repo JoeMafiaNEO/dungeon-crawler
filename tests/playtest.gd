@@ -189,6 +189,7 @@ func _run() -> void:
 	_test_client_state_164_167()
 	_test_revive_race_163()
 	_test_mob_status_rings_173()
+	_test_mob_conversion_286()
 	_test_seed_tiering_155()
 	_test_focus_hygiene_156()
 	_test_weapon_model_coverage_113()
@@ -18799,6 +18800,45 @@ class RelicDungeonStub extends Node:
 		return null
 
 
+## Stub dungeon for mob-conversion tests (#286 P3): routes kill
+## credit to a stub player, records bounty kills and pickups.
+class ConvertDungeonStub extends Node:
+	var pickups: Array = []
+	var bounty_kills: Array = []
+	var players_by_peer := {}
+
+	func get_player_node(peer_id: int) -> Node:
+		return players_by_peer.get(peer_id)
+
+	func notify_bounty_kill(peer_id: int, mob_id: String, elite: bool) -> void:
+		bounty_kills.append([peer_id, mob_id, elite])
+
+	func is_floor_replay() -> bool:
+		return false
+
+	@rpc("any_peer", "call_local")
+	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
+		pickups.append([item_id, pos, value_mult])
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		pickups.append(["proc", record, pos, value_mult])
+
+
+## Stub player for mob-conversion tests (#286 P3): alive +
+## stealthed flags so _nearest_player() sees it like a real
+## player, plus an XP ledger so kill credit is observable
+## without a full Player scene.
+class ConvertPlayerStub extends Node3D:
+	var alive := true
+	var stealthed := false
+	var xp_gained := 0
+
+	@rpc("any_peer", "call_local")
+	func gain_xp(amount: int) -> void:
+		xp_gained += amount
+
+
 ## Stub player for lobby MP sims: just alive + a peer id, so
 ## Station._living_peer_ids() sees it without a full Player scene.
 class FakeLobbyPeer extends Node3D:
@@ -23310,6 +23350,13 @@ class _DungeonStub146:
 	@rpc("any_peer", "call_local")
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		spawns.append([item_id, count])
+
+	# Issue #286 P3 (harness fix, same latent gap as RelicDungeonStub):
+	# _drop_and_reward's P1 proc branch calls spawn_proc_pickup_allocated;
+	# without it a proc drop roll aborts the reward mid-function.
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		spawns.append(["proc", record, pos, value_mult])
 
 
 ## Issue #146: sections modeling IN-LEVEL play need a dungeon
@@ -33376,6 +33423,218 @@ func _test_mob_status_rings_173() -> void:
 	print("[Playtest] Mob status rings (issue #173) done")
 
 
+## Issue #286 P3: dungeon mob conversion (spec §8) — team field,
+## team-aware targeting, mob-vs-mob damage, aura team respect,
+## golden-ring presentation (derived from the snapshot mask),
+## timed conversion with refresh, kill credit, server-decided flips.
+## Literals throughout: team 0 = hostile (today's only side),
+## team 1 = player-aligned; STATUS_CONVERT bit = 64 (slot 6, gold).
+func _test_mob_conversion_286() -> void:
+	print("[Playtest] Dungeon mob conversion (issue #286 P3)...")
+	# Cross-section hygiene (the P1 pattern, made synchronous):
+	# earlier sections queue_free their fixtures, but deferred
+	# frees never execute during _run — the nodes linger in
+	# their groups and hijack _pick_target/_nearest_player
+	# scans (green-run 286(i)/(ii) failures) and break later
+	# sections' group iterations (the bounty int(null)). Free
+	# them NOW; they are finished sections' garbage.
+	for g in ["mobs", "players", "dungeon", "decoys", "structures"]:
+		for n in get_nodes_in_group(g):
+			(n as Node).free()
+	var holder := Node3D.new()
+	holder.name = "MobConversion286Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")
+	var slime_data: Resource = load("res://data/mobs/slime.tres")
+	var ward_data: Resource = load("res://data/mobs/gravewarden.tres")
+	var make_mob := func(pos: Vector3, mob_data: Resource) -> Node:
+		var m = MobScene.instantiate()
+		m.setup(60, mob_data)
+		holder.add_child(m)
+		m.global_position = pos
+		return m
+	# --- Red-before gate: the conversion API must exist. On the
+	# unmodified tree this assert fails and the section stops here —
+	# no mob can target another mob (spec §13 P3 red-before).
+	var probe = make_mob.call(Vector3(400, 0, 400), slime_data)
+	if not probe.has_method("convert_to_side"):
+		_assert(false, "286(i) RED-BEFORE: Mob has no convert_to_side — no mob can target another mob on the unmodified tree")
+		holder.free()
+		print("[Playtest] Dungeon mob conversion (issue #286 P3) done.")
+		return
+	# --- (vi) defaults: fresh mobs are team 0, mask 0 ----------
+	_assert(int(probe.get("team")) == 0, "286(vi): a fresh mob is team 0 (today's only side)")
+	_assert(int(probe.call("status_mask")) == 0, "286(vi): a fresh mob's status mask is 0")
+	# Conversion affix data entry (Appendix A pattern).
+	var ProcItems: GDScript = load("res://scripts/items/proc_items.gd")
+	var cdef: Dictionary = ProcItems.call("affix_def", "conversion")
+	_assert(not cdef.is_empty() and str(cdef.get("hook", "")) == "on_kill", "286: Conversion affix data entry exists on the on-kill hook")
+	_assert((cdef.get("band", []) as Array) == [0.05, 0.15], "286: Conversion band is the 5–15% chance placeholder")
+	# --- (i) a converted mob targets former allies, never players --
+	var conv = make_mob.call(Vector3(0, 0, 0), slime_data)
+	var foe = make_mob.call(Vector3(3, 0, 0), slime_data)
+	var ply = ConvertPlayerStub.new()
+	ply.name = "ConvPlayer"
+	holder.add_child(ply)
+	ply.add_to_group("players")
+	ply.global_position = Vector3(1, 0, 0)  # CLOSER than the foe
+	_assert(bool(conv.call("convert_to_side", 1)) == true, "286(i): convert_to_side accepts a living hostile mob")
+	_assert(int(conv.get("team")) == 1, "286(i): the converted mob is team 1")
+	_assert(int(conv.call("status_mask")) == 64, "286: a converted mob's mask carries STATUS_CONVERT (bit 64)")
+	var tgt = conv.call("_pick_target")
+	_assert(tgt == foe, "286(i): a converted mob targets a former ally (nearest hostile mob)")
+	_assert(tgt != ply, "286(i): a converted mob never targets a player, even the closest one")
+	conv.set("_target", foe)
+	var foe_hp0: float = float(foe.get("hp"))
+	conv.call("_do_attack")
+	_assert(float(foe.get("hp")) < foe_hp0, "286(i): the converted mob's attack damages its former ally")
+	# --- (ii) team-0 prioritizes players over converted mobs -----
+	var hunter = make_mob.call(Vector3(20, 0, 0), slime_data)
+	ply.global_position = Vector3(1, 0, 0)
+	conv.global_position = Vector3(22, 0, 0)  # 2m from hunter, player 19m
+	_assert(hunter.call("_pick_target") == ply, "286(ii): a team-0 mob prioritizes the player over a nearer converted mob")
+	ply.set("stealthed", true)
+	_assert(hunter.call("_pick_target") == conv, "286(ii): with no player in range, a team-0 mob targets the converted mob")
+	ply.set("stealthed", false)
+	ply.set("alive", false)
+	_assert(hunter.call("_pick_target") == conv, "286(ii): with the player dead, a team-0 mob targets the converted mob")
+	ply.set("alive", true)
+	# --- (iii) expiry: the timer reverts the team --------------
+	conv.call("_tick_convert", 7.0)
+	_assert(int(conv.get("team")) == 1, "286(iii): conversion survives 7s of its 15s duration")
+	conv.call("_tick_convert", 8.0)
+	_assert(int(conv.get("team")) == 0, "286(iii): conversion expires at 15s and the mob reverts to team 0")
+	_assert(int(conv.call("status_mask")) == 0, "286(iii): the ring bit clears on revert")
+	conv.call("convert_to_side", 1)
+	conv.call("_tick_convert", 10.0)
+	conv.call("convert_to_side", 1)  # refresh
+	conv.call("_tick_convert", 10.0)
+	_assert(int(conv.get("team")) == 1, "286(iii): re-conversion refreshes the timer (10s + 10s < 15s after refresh)")
+	conv.call("_tick_convert", 6.0)
+	_assert(int(conv.get("team")) == 0, "286(iii): the refreshed timer still expires")
+	# --- (iii) room-clear: converted mobs don't count -----------
+	# Bare-dungeon pattern (the wave-stall watchdog harness):
+	# the scene carries no $Mobs child (it is built by _ready),
+	# so the holder is made by hand and the dungeon is never
+	# added to the tree (keeps the "dungeon" group clean).
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var dun = DungeonScript.new()
+	var mobs_node := Node3D.new()
+	mobs_node.name = "Mobs"
+	dun.add_child(mobs_node)
+	var c1 = MobScene.instantiate()
+	c1.setup(61, slime_data)
+	mobs_node.add_child(c1)
+	var c2 = MobScene.instantiate()
+	c2.setup(62, slime_data)
+	mobs_node.add_child(c2)
+	_assert(int(dun.call("_mobs_alive")) == 2, "286(iii): two living hostile mobs count toward room-clear")
+	# Team set directly: the mobs are off-tree (the bare-dungeon
+	# pattern), so convert_to_side's server check cannot run here
+	# (multiplayer is null off-tree). The flip itself is pinned
+	# on in-tree mobs in the timer leg above; this leg pins the
+	# _mobs_alive counting site only.
+	c1.set("team", 1)
+	_assert(int(dun.call("_mobs_alive")) == 1, "286(iii): a converted mob does not count toward room-clear while alive")
+	c1.set("team", 0)
+	_assert(int(dun.call("_mobs_alive")) == 2, "286(iii): a reverted mob counts toward room-clear again")
+	dun.free()
+	# --- (iv) a converted mob's kills credit the converter -------
+	var stub_dgn = ConvertDungeonStub.new()
+	stub_dgn.add_to_group("dungeon")
+	root.add_child(stub_dgn)
+	var credit = ConvertPlayerStub.new()
+	credit.name = "CreditPlayer"
+	holder.add_child(credit)
+	stub_dgn.players_by_peer[1] = credit
+	var killer = make_mob.call(Vector3(10, 0, 10), slime_data)
+	var victim = make_mob.call(Vector3(12, 0, 10), slime_data)
+	killer.call("convert_to_side", 1)
+	killer.set("_target", victim)
+	for i in 5:
+		killer.call("_do_attack")
+	_assert(not bool(victim.get("alive")), "286(iv): the converted mob's attacks kill its former ally")
+	_assert(int(credit.get("xp_gained")) == 10, "286(iv): the kill credits the converting player (slime XP 10)")
+	_assert((stub_dgn.get("bounty_kills") as Array) == [[1, "slime", false]], "286(iv): the bounty kill is recorded for the converter")
+	# No double-dip: the converted mob's own death pays once.
+	var xp_before: int = int(credit.get("xp_gained"))
+	killer.call("take_damage", 999.0, 1, killer.global_position)
+	_assert(int(credit.get("xp_gained")) == xp_before + 10, "286(iv): the converted mob's own death pays its own drop roll once, no double-dip")
+	stub_dgn.free()
+	# --- (v) the Gravewarden aura heals same-team only ----------
+	var ward = make_mob.call(Vector3(60, 0, 60), ward_data)
+	var w0 = make_mob.call(Vector3(62, 0, 60), slime_data)
+	var w1 = make_mob.call(Vector3(64, 0, 60), slime_data)
+	w0.set("hp", 10.0)
+	w1.set("hp", 10.0)
+	w1.call("convert_to_side", 1)
+	ward.call("_support_tick")
+	_assert(absf(float(w0.get("hp")) - 13.0) < 0.001, "286(v): the team-0 aura heals a team-0 ally (+3.0 per 0.5s tick)")
+	_assert(absf(float(w1.get("hp")) - 10.0) < 0.001, "286(v): the team-0 aura does NOT heal a converted mob")
+	_assert(float(w0.get("_support_dmg_t")) > 0.0, "286(v): the healed ally gets the aura damage buff")
+	_assert(float(w1.get("_support_dmg_t")) == 0.0, "286(v): the unhealed mob gets no aura buff")
+	ward.call("convert_to_side", 1)
+	w0.set("hp", 10.0)
+	w1.set("hp", 10.0)
+	ward.call("_support_tick")
+	_assert(absf(float(w1.get("hp")) - 13.0) < 0.001, "286(v): a converted Gravewarden heals its converted ally")
+	_assert(absf(float(w0.get("hp")) - 10.0) < 0.001, "286(v): a converted Gravewarden does NOT heal team-0 mobs")
+	# --- Conversion affix handler: the real proc_on_kill ---------
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	pl.set("equipped_proc", {0: {"kind": "proc", "base": "worn_dagger", "rarity": 0, "affixes": [{"id": "conversion", "value": 1.0}], "seed": 1, "lottery": false, "ctx": {}}})
+	var dead = make_mob.call(Vector3(30, 0, 30), slime_data)
+	dead.set("alive", false)
+	var near = make_mob.call(Vector3(33, 0, 30), slime_data)
+	pl.call("proc_on_kill", dead, 1)
+	_assert(int(near.get("team")) == 1, "286: Conversion on-kill (chance 1.0) converts the nearest other living hostile mob")
+	pl.set("equipped_proc", {0: {"kind": "proc", "base": "worn_dagger", "rarity": 0, "affixes": [{"id": "conversion", "value": 0.0}], "seed": 1, "lottery": false, "ctx": {}}})
+	var dead2 = make_mob.call(Vector3(50, 0, 50), slime_data)
+	dead2.set("alive", false)
+	var near2 = make_mob.call(Vector3(53, 0, 50), slime_data)
+	pl.call("proc_on_kill", dead2, 1)
+	_assert(int(near2.get("team")) == 0, "286: Conversion on-kill (chance 0.0) converts nothing")
+	dgn.free()
+	# --- (vi) arrows: team-0 never damages a mob; converted does --
+	var archer_data: Resource = load("res://data/mobs/archer.tres")
+	var arc = make_mob.call(Vector3(80, 0, 80), archer_data)
+	var tgt0 = make_mob.call(Vector3(81, 0, 80), slime_data)
+	var arr = load("res://scripts/combat/enemy_arrow.gd").new()
+	arr.setup(Vector3.ZERO, 8.0, 0, 0)
+	holder.add_child(arr)
+	arr.global_position = Vector3(81, 1.0, 80)
+	arr.call("_physics_process", 0.016)
+	_assert(absf(float(tgt0.get("hp")) - 30.0) < 0.001, "286(vi): a team-0 arrow never damages a team-0 mob (same-team skip)")
+	var arc1 = make_mob.call(Vector3(90, 0, 90), archer_data)
+	arc1.call("convert_to_side", 1)
+	var tgt1 = make_mob.call(Vector3(91, 0, 90), slime_data)
+	var arr1 = load("res://scripts/combat/enemy_arrow.gd").new()
+	arr1.setup(Vector3.ZERO, 8.0, 1, 1)
+	holder.add_child(arr1)
+	arr1.global_position = Vector3(91, 1.0, 90)
+	arr1.call("_physics_process", 0.016)
+	_assert(float(tgt1.get("hp")) < 30.0, "286(i): a converted archer's arrow damages a former ally")
+	# --- Source pins: the wiring that the behavior pins ride on ---
+	var mob_src: String = (load("res://scripts/mobs/mob.gd") as GDScript).source_code
+	_assert(mob_src.contains("func convert_to_side"), "286: mob.gd defines convert_to_side")
+	_assert(mob_src.contains("_tick_convert(delta)"), "286: _physics_process ticks the conversion timer")
+	_assert(mob_src.contains("STATUS_CONVERT"), "286: mob.gd carries the STATUS_CONVERT ring bit")
+	_assert(mob_src.contains("TEAM_HOSTILE"), "286: mob.gd names the hostile team")
+	var dgn_src: String = (load("res://scripts/dungeon/dungeon.gd") as GDScript).source_code
+	_assert(dgn_src.contains("team == Mob.TEAM_HOSTILE"), "286: _mobs_alive counts hostile-team mobs only")
+	var pl_src: String = (load("res://scripts/player/player.gd") as GDScript).source_code
+	_assert(pl_src.contains("_proc_convert_nearby"), "286: proc_on_kill routes Conversion to the conversion handler")
+	holder.free()
+	print("[Playtest] Dungeon mob conversion (issue #286 P3) done.")
+
+
 ## Issue #155 (ii): seed tiering — the Quality Seed Packet, the
 ## tiered ledger, the harvest gate, and Jesse's tap/hold UX
 ## semantics at the plot_action boundary. Literal expectations
@@ -33709,6 +33968,13 @@ class DockStub160 extends Node:
 	@rpc("any_peer", "call_local")
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, count])
+
+	# Issue #286 P3 (harness fix, same latent gap as RelicDungeonStub):
+	# _drop_and_reward's P1 proc branch calls spawn_proc_pickup_allocated;
+	# without it a proc drop roll aborts the reward mid-function.
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		pickups.append(["proc", record, pos, value_mult])
 
 
 func _test_dock_mirror_invariant_160() -> void:

@@ -1,21 +1,29 @@
 class_name EnemyArrow
 extends Node3D
 ## Enemy projectile (goblin archer). Flies straight on every peer;
-## the server owns hit detection against players, then tells
-## everyone to stick/break.
+## the server owns hit detection against players and opposing-team
+## mobs (issue #286 P3), then tells everyone to stick/break.
 
 var velocity := Vector3.ZERO
 var damage := 8.0
 ## Mob display name, passed to the victim's death-cause tracking.
 var attacker_name := "Goblin Archer"
+## Issue #286 P3: the shooter's team (0 hostile, 1 converted)
+## and kill-credit peer (the converting player for allied
+## shooters, 0 for hostile ones). Defaults keep old callers
+## working — a plain hostile arrow.
+var shooter_team := 0
+var shooter_attacker := 0
 
 var _life := 3.0
 var _dead := false
 
 
-func setup(p_velocity: Vector3, p_damage: float) -> void:
+func setup(p_velocity: Vector3, p_damage: float, p_team: int = 0, p_attacker: int = 0) -> void:
 	velocity = p_velocity
 	damage = p_damage
+	shooter_team = p_team
+	shooter_attacker = p_attacker
 
 
 func _ready() -> void:
@@ -68,6 +76,23 @@ func _physics_process(delta: float) -> void:
 			var to: Vector3 = p.global_position + Vector3(0, 1.0, 0) - global_position
 			if to.length() < 1.1:
 				p.rpc_id(p.get_multiplayer_authority(), "take_damage", damage, attacker_name)
+				AudioManager.sfx("arrow_hit", global_position)
+				_break()
+				return
+		# Issue #286 P3: arrows can hit mobs of the opposing
+		# team — a converted archer's arrow hurts its former
+		# allies, and a hostile arrow can hit a converted mob;
+		# the same-team skip (a hostile arrow never damages a
+		# team-0 mob) keeps unconverted rooms byte-identical.
+		for node in get_tree().get_nodes_in_group("mobs"):
+			var mob := node as Mob
+			if mob == null or not mob.alive:
+				continue
+			if mob.team == shooter_team:
+				continue
+			var to_m: Vector3 = mob.global_position + Vector3(0, 1.0, 0) - global_position
+			if to_m.length() < 1.1:
+				mob.take_damage(damage, shooter_attacker, global_position)
 				AudioManager.sfx("arrow_hit", global_position)
 				_break()
 				return

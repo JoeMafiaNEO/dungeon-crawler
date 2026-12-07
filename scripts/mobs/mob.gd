@@ -126,17 +126,34 @@ const STATUS_BLIND := 4
 const STATUS_BURN := 8
 const STATUS_MARK := 16
 const STATUS_DOOM := 32
+## Issue #286 P3: conversion — a converted mob wears the RTS
+## prior art's golden ring. Bit 64, slot 6 (the outermost).
+const STATUS_CONVERT := 64
+## Issue #286 P3: dungeon mob teams. 0 = hostile (today's only
+## side, the default); 1 = player-aligned (converted).
+const TEAM_HOSTILE := 0
+const TEAM_ALLIED := 1
+## Issue #286 P3: conversion duration in seconds — a Jesse
+## tuning call (spec §14 fork 11 proposed 10–20 s); 15 s is
+## the mid-range default. Re-conversion refreshes the timer.
+const CONVERT_DURATION := 15.0
+## Issue #286 P3: conversion search radius (meters from the
+## killed mob) for the on-kill Conversion affix — matches the
+## on-hit chain search radius in player.gd.
+const CONVERT_SEARCH_RADIUS := 8.0
 ## Jesse-approved colors (2026-10-17), alpha ~0.55: Slow ice
 ## cyan #6FD3FF, Stun bright yellow #FFD94A, Blind smoky
 ## gray-violet #9A8FB0, Burn ember orange #FF7A33, Mark
-## crimson #FF5A6E, Doom deep purple #8B4DFF.
+## crimson #FF5A6E, Doom deep purple #8B4DFF, Convert gold
+## #FFD500 (issue #286 P3, the RTS prior art's golden ring).
 const STATUS_COLORS: Array = [
 	Color8(0x6F, 0xD3, 0xFF, 140), Color8(0xFF, 0xD9, 0x4A, 140),
 	Color8(0x9A, 0x8F, 0xB0, 140), Color8(0xFF, 0x7A, 0x33, 140),
 	Color8(0xFF, 0x5A, 0x6E, 140), Color8(0x8B, 0x4D, 0xFF, 140),
+	Color8(0xFF, 0xD5, 0x00, 140),
 ]
 ## Shared rendering assets (built once): ONE annulus mesh and
-## SIX materials serve every mob in the world. (The motes'
+## SEVEN materials serve every mob in the world. (The motes'
 ## process materials + draw quads are likewise shared per
 ## color, cached by their factory in effects.gd.)
 static var _status_mesh: Mesh = null
@@ -145,6 +162,13 @@ static var _status_mats: Array = []
 ## mask) and the mask it currently renders.
 var _status_rings: Node3D = null
 var _status_mask_applied := 0
+## Issue #286 P3: conversion state. team is the mob's side
+## (TEAM_HOSTILE default); _convert_owner is the converting
+## player's peer id (kill credit); _convert_t is the seconds
+## left before the mob reverts to TEAM_HOSTILE.
+var team: int = TEAM_HOSTILE
+var _convert_owner: int = 0
+var _convert_t: float = 0.0
 # --- Boss state ---
 var _special_cd := 4.0
 var _telegraph := 0.0
@@ -345,6 +369,9 @@ func _physics_process(delta: float) -> void:
 		doom_t -= delta
 	if _shatter_t > 0.0:
 		_shatter_t -= delta
+	# Issue #286 P3: conversion timer (server-side only).
+	if multiplayer.is_server():
+		_tick_convert(delta)
 	# Burn ticks (server-side).
 	if _burn_t > 0.0 and multiplayer.is_server():
 		_burn_t -= delta
@@ -360,7 +387,7 @@ func _physics_process(delta: float) -> void:
 	_retarget -= delta
 	if _retarget <= 0.0:
 		_retarget = 0.5
-		_target = _nearest_player()
+		_target = _pick_target()
 	var boss_busy := false
 	if data.is_boss:
 		boss_busy = _boss_think(delta)
@@ -468,6 +495,57 @@ func _nearest_player() -> Node3D:
 	return best
 
 
+## Issue #286 P3: team-aware targeting. A converted mob (team 1)
+## targets its former allies — the nearest living hostile mob —
+## and never players, decoys, or structures. A hostile mob
+## prioritizes players (the _nearest_player order), and only
+## falls back to converted mobs when no player, decoy, or
+## structure is in range — conversion draws fire but does not
+## make the room safe.
+func _pick_target() -> Node3D:
+	if team == TEAM_ALLIED:
+		return _nearest_hostile_mob()
+	var p := _nearest_player()
+	if p != null:
+		return p
+	return _nearest_converted_mob()
+
+
+## Issue #286 P3: the nearest living hostile-team mob (not self).
+func _nearest_hostile_mob() -> Node3D:
+	var best: Node3D = null
+	var best_d := 1e9
+	for n in get_tree().get_nodes_in_group("mobs"):
+		var m := n as Mob
+		if m == null or m == self or not m.alive:
+			continue
+		if m.team != TEAM_HOSTILE:
+			continue
+		var d := global_position.distance_to(m.global_position)
+		if d < best_d:
+			best_d = d
+			best = m
+	return best
+
+
+## Issue #286 P3: the nearest living converted mob (not self) —
+## the fallback target for hostile mobs with no player in range.
+func _nearest_converted_mob() -> Node3D:
+	var best: Node3D = null
+	var best_d := 1e9
+	for n in get_tree().get_nodes_in_group("mobs"):
+		var m := n as Mob
+		if m == null or m == self or not m.alive:
+			continue
+		if m.team != TEAM_ALLIED:
+			continue
+		var d := global_position.distance_to(m.global_position)
+		if d < best_d:
+			best_d = d
+			best = m
+	return best
+
+
 # --- Ranged AI (server-side) ---
 
 var _strafe_dir := 1.0
@@ -557,7 +635,11 @@ func _fire_arrow(dir: Vector3) -> void:
 	var from := global_position + Vector3(0, 1.4, 0) + dir * 0.6
 	var dungeon := get_tree().get_first_node_in_group("dungeon")
 	if dungeon != null:
-		dungeon.rpc("spawn_arrow", from, dir, data.damage * dmg_scale * _dmg_mult(), data.projectile_speed, data.display_name)
+		# Issue #286 P3: the arrow carries its shooter's team and
+		# kill-credit peer (0 for hostile shooters — no player
+		# credit when a hostile arrow kills a converted mob).
+		var credit := _convert_owner if team == TEAM_ALLIED else 0
+		dungeon.rpc("spawn_arrow", from, dir, data.damage * dmg_scale * _dmg_mult(), data.projectile_speed, data.display_name, team, credit)
 	AudioManager.sfx("bow_shot", global_position)
 
 
@@ -642,10 +724,61 @@ func _misses() -> bool:
 	return _blind_t > 0.0 and randf() < 0.5
 
 
+## Issue #286 P3: convert this mob to the player-aligned side.
+## Server-decided only — a client never converts a mob locally.
+## The flip replicates with the mob's state (the STATUS_CONVERT
+## bit rides the snapshot mask, zero new RPCs). Bosses refuse
+## (mirrors the RTS prior art's refusal of high-value targets).
+## Re-conversion refreshes the timer. Returns false when the
+## mob cannot be converted (dead, a boss, or not the server).
+func convert_to_side(converter_peer: int, duration: float = CONVERT_DURATION) -> bool:
+	if not multiplayer.is_server():
+		return false
+	if not alive or data.is_boss:
+		return false
+	team = TEAM_ALLIED
+	_convert_owner = converter_peer
+	_convert_t = duration
+	# Force an immediate retarget: the mob's next pick is a
+	# former ally, never the players it was hunting.
+	_target = null
+	_retarget = 0.0
+	return true
+
+
+## Issue #286 P3: the conversion timer, ticked from
+## _physics_process (server-side only). At zero the mob reverts
+## to TEAM_HOSTILE and counts toward room-clear again.
+func _tick_convert(delta: float) -> void:
+	if _convert_t <= 0.0:
+		return
+	_convert_t -= delta
+	if _convert_t <= 0.0:
+		_convert_t = 0.0
+		_revert_team()
+
+
+## Issue #286 P3: revert a converted mob to the hostile side.
+func _revert_team() -> void:
+	team = TEAM_HOSTILE
+	_convert_owner = 0
+	_convert_t = 0.0
+	_target = null
+	_retarget = 0.0
+
+
 ## Execute the melee attack (extracted for Shieldbearer windup).
 func _do_attack() -> void:
 	if _misses():
 		pass  # Blinded (Smoke Bombard): the swing misses.
+	elif _target is Mob:
+		# Issue #286 P3: mob-vs-mob — a converted mob's swing
+		# lands through the server-gated take_damage path. The
+		# attacker peer is the converting player for allied
+		# mobs (kill credit) and 0 for hostile mobs (no player
+		# credit when a hostile mob kills a converted one).
+		var credit := _convert_owner if team == TEAM_ALLIED else 0
+		_target.take_damage(data.damage * dmg_scale * _dmg_mult(), credit, global_position)
 	elif _target.is_in_group("decoys"):
 		# Shadow decoy: direct damage, server-side (no RPC target).
 		_target.damage(data.damage * dmg_scale * _dmg_mult())
@@ -664,6 +797,9 @@ func _support_tick() -> void:
 	for n in get_tree().get_nodes_in_group("mobs"):
 		var ally := n as Mob
 		if ally == null or ally == self or not ally.alive:
+			continue
+		# Issue #286 P3: the aura heals same-team mobs only.
+		if ally.team != team:
 			continue
 		var dist: float = global_position.distance_to(ally.global_position)
 		if dist <= data.support_aura_radius:
@@ -1840,11 +1976,17 @@ func status_mask() -> int:
 		m |= STATUS_MARK
 	if doom_t > 0.0:
 		m |= STATUS_DOOM
+	# Issue #286 P3: a converted mob's ring bit rides the same
+	# mask — derived locally from the replicated team, zero wire
+	# cost, correct from a late joiner's first snapshot.
+	if team == TEAM_ALLIED:
+		m |= STATUS_CONVERT
 	return m
 
 
 ## Issue #173: build the shared ring assets once (one annulus
-## mesh at radius 1 — slots scale it — and the six materials).
+## mesh at radius 1 — slots scale it — and the seven materials;
+## slot 6 is the #286 P3 conversion gold).
 static func _status_shared() -> void:
 	if _status_mesh != null:
 		return
@@ -1854,7 +1996,7 @@ static func _status_shared() -> void:
 	torus.rings = 48
 	torus.ring_segments = 8
 	_status_mesh = torus
-	for i in range(6):
+	for i in range(7):
 		var c: Color = STATUS_COLORS[i]
 		var mat := StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -1891,7 +2033,7 @@ func _ensure_status_rings() -> void:
 	_status_rings.name = "StatusRings"
 	add_child(_status_rings)
 	var footprint := _footprint_radius()
-	for i in range(6):
+	for i in range(7):
 		var slot := Node3D.new()
 		slot.name = "StatusRing_%d" % i
 		var r := footprint + 0.32 + float(i) * 0.22
@@ -1919,7 +2061,7 @@ func _apply_status_mask(mask_v: int) -> void:
 		return
 	_ensure_status_rings()
 	_status_mask_applied = mask_v
-	for i in range(6):
+	for i in range(7):
 		var on := (mask_v & (1 << i)) != 0
 		var slot := _status_rings.get_child(i)
 		slot.visible = on
