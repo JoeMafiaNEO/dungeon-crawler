@@ -17775,6 +17775,17 @@ class ApexDungeonStub extends Node:
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, pos, value_mult])
 
+	## Issue #288 (audit): the #284 proc-drop branch rpc's
+	## spawn_proc_pickup_allocated on the dungeon; record them (same shape
+	## as spawn_pickup_allocated) instead of erroring, so _drop_and_reward
+	## runs to completion. No kill-drive runs under this stub today — the
+	## recorder is preventive, same gap, same family.
+	var proc_pickups: Array = []
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		proc_pickups.append([record, pos, value_mult])
+
 	var placed: Array = []
 
 	@rpc("any_peer", "call_local")
@@ -17832,6 +17843,15 @@ func _test_apex_mechanics() -> void:
 	root.add_child(holder)
 	# -s script mode has no current_scene; positional SFX needs one.
 	current_scene = holder
+
+	# Issue #288 (audit): the proc-drop recorder exists on ApexDungeonStub
+	# too — same gap, same family; pinned directly since no kill-drive
+	# runs under this stub today.
+	var probe_record := {"base": "health_potion", "rarity": 1}
+	stub.spawn_proc_pickup_allocated(probe_record, Vector3.ZERO, 1.0)
+	_assert(stub.proc_pickups.size() == 1, "288: proc pickup records on ApexDungeonStub")
+	var last_probe: Dictionary = stub.proc_pickups[0][0]
+	_assert(str(last_probe.get("base", "")) == "health_potion", "288: recorded proc record keeps its base")
 
 	# --- Enrage (Apex Bristleback): below 30% HP -> +40% speed, 7s->4s cd.
 	var bdata: Resource = load("res://data/mobs/apex_boar.tres")
@@ -18766,6 +18786,15 @@ class RelicDungeonStub extends Node:
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, pos, value_mult])
 
+	## Issue #288: the #284 proc-drop branch rpc's spawn_proc_pickup_allocated
+	## on the dungeon; record them (same shape as spawn_pickup_allocated)
+	## instead of erroring, so _drop_and_reward runs to completion.
+	var proc_pickups: Array = []
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		proc_pickups.append([record, pos, value_mult])
+
 	func get_player_node(_peer_id: int) -> Node:
 		return null
 
@@ -18814,6 +18843,15 @@ class HolyDungeonStub extends Node3D:
 	@rpc("any_peer", "call_local")
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, pos, value_mult])
+
+	## Issue #288: the #284 proc-drop branch rpc's spawn_proc_pickup_allocated
+	## on the dungeon; record them (same shape as spawn_pickup_allocated)
+	## instead of erroring, so _drop_and_reward runs to completion.
+	var proc_pickups: Array = []
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		proc_pickups.append([record, pos, value_mult])
 
 
 func _test_apex_relics() -> void:
@@ -18925,7 +18963,21 @@ func _test_apex_relics() -> void:
 	for pk in stub.pickups:
 		if str(pk[0]).begins_with("relic_apex_"):
 			found_any_relic = true
+	# Issue #288: a proc drop lands in proc_pickups (record's "base"), not
+	# pickups — scan both, so the pin reads a real completed drop.
+	for pk in stub.proc_pickups:
+		var rec: Dictionary = pk[0]
+		if str(rec.get("base", "")).begins_with("relic_apex_"):
+			found_any_relic = true
 	_assert(not found_any_relic, "relic3: normal boss drops no relic")
+	# Issue #288: the proc-drop surface, pinned directly — the branch fires
+	# only when the global RNG lands on a proc entry, so the kill above
+	# cannot prove the recorder exists. A synthetic record must land.
+	var probe_record := {"base": "health_potion", "rarity": 1}
+	stub.spawn_proc_pickup_allocated(probe_record, Vector3.ZERO, 1.0)
+	_assert(stub.proc_pickups.size() >= 1, "288: proc pickup records on RelicDungeonStub")
+	var last_probe: Dictionary = stub.proc_pickups[stub.proc_pickups.size() - 1][0]
+	_assert(str(last_probe.get("base", "")) == "health_potion", "288: recorded proc record keeps its base")
 
 	amob.queue_free()
 	nmob.queue_free()
@@ -19290,6 +19342,13 @@ func _test_holy_light_heal() -> void:
 	_assert(float(far.get("hp")) == far_max * 0.5, "holy: ally at 20m not healed")
 	# Phase 2: mob in the 4m beam column takes damage (1.0x base per tick).
 	_assert(float(mob.get("hp")) < mob_hp0, "holy: mob in beam takes damage")
+	# Issue #288: the proc-drop surface on HolyDungeonStub, pinned directly
+	# (same reason as the relic test — the branch is RNG-gated).
+	var probe_record := {"base": "health_potion", "rarity": 1}
+	stub.spawn_proc_pickup_allocated(probe_record, Vector3.ZERO, 1.0)
+	_assert(stub.proc_pickups.size() >= 1, "288: proc pickup records on HolyDungeonStub")
+	var last_probe: Dictionary = stub.proc_pickups[stub.proc_pickups.size() - 1][0]
+	_assert(str(last_probe.get("base", "")) == "health_potion", "288: recorded proc record keeps its base")
 	# Cleanup.
 	stub.remove_from_group("dungeon")
 	stub.queue_free()
