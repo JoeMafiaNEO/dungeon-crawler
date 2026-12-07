@@ -320,6 +320,7 @@ func _run() -> void:
 	_test_ability_rts_283()
 	_test_hygiene_280()
 	_test_proc_items_284()
+	_test_proc_effects_287()
 	_print_results()
 	quit()
 
@@ -6811,6 +6812,8 @@ func _test_proc_items_284() -> void:
 	if P == null:
 		_assert(false, "284: ProcItems exists (iii)")
 		print("[Playtest] Procedural item core (issue #284) done.")
+
+		return
 		return
 	# (iii) deterministic generation + regeneration validity.
 	var ctx := {"cycle": 2, "buildings": 3, "depth": 4,
@@ -7034,6 +7037,157 @@ func _test_proc_items_284() -> void:
 	holder.free()
 	dgn.free()
 	print("[Playtest] Procedural item core (issue #284) done.")
+
+func _test_proc_effects_287() -> void:
+	print("[Playtest] Procedural effects vocabulary (issue #287)...")
+	var PE = load("res://scripts/items/proc_effects.gd")
+	if PE == null:
+		_assert(false, "287: ProcEffects exists (i)")
+		print("[Playtest] Procedural effects vocabulary (issue #287) done.")
+		return
+	# (i) derivation: pure function of the record, identical
+	# on two peers, zero cosmetic payload on the wire.
+	var rec: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 2, "affixes": [{"id": "ember", "value": 3.2},
+		{"id": "frostbite", "value": 0.15}], "seed": 918273,
+		"lottery": false, "ctx": {}}
+	var b1: Dictionary = PE.call("derive_bundle", rec)
+	var b2: Dictionary = PE.call("derive_bundle", rec)
+	_assert(JSON.stringify(b1) == JSON.stringify(b2),
+		"287: same record derives identical effects twice (i)")
+	var b_dup: Dictionary = PE.call("derive_bundle", rec.duplicate(true))
+	_assert(JSON.stringify(b1) == JSON.stringify(b_dup),
+		"287: a peer's duplicate record derives the same bundle (i)")
+	var rec_b: Dictionary = rec.duplicate(true)
+	rec_b["seed"] = 4471
+	var b3: Dictionary = PE.call("derive_bundle", rec_b)
+	_assert(float(b1.get("hue_shift", 0.0)) != float(b3.get("hue_shift", 0.0)),
+		"287: a different seed shifts the hue (i)")
+	_assert(not b1.has("peer") and not b1.has("wire") and not b1.has("rpc"),
+		"287: the bundle carries no peer/wire payload (i)")
+	var player_src: String = FileAccess.get_file_as_string(
+		"res://scripts/player/player.gd")
+	var snap_body := _bughunt_body(player_src, "push_snapshot")
+	_assert(snap_body.contains("equipped_proc"),
+		"287: equipped records already ride the snapshot (i)")
+	_assert(not snap_body.contains("proc_effect"),
+		"287: no cosmetic arg added to the snapshot (i)")
+	# Blend: three affixes read as three families.
+	var triple: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 3, "affixes": [{"id": "ember", "value": 3.2},
+		{"id": "frostbite", "value": 0.15},
+		{"id": "stormcaller", "value": 6.0}], "seed": 918273,
+		"lottery": false, "ctx": {}}
+	var bt: Dictionary = PE.call("derive_bundle", triple)
+	var fams: Array = bt.get("families", [])
+	_assert(fams == ["fire", "frost", "storm"],
+		"287: a three-affix item blends its families (i)")
+	_assert((bt.get("procs", []) as Array).size() == 3,
+		"287: one proc look per affix family (i)")
+	for fam in fams:
+		var shift := absf(float(bt.get("hue_shift", 0.0)))
+		_assert(shift <= 30.0,
+			"287: hue shift stays inside the bounded arc (i)")
+	# (ii) a peer lacking the record renders the stock effect.
+	var stock: Dictionary = PE.call("derive_bundle", {})
+	_assert(bool(stock.get("stock", false)),
+		"287: an empty record derives the stock bundle (ii)")
+	_assert((stock.get("families", []) as Array).is_empty(),
+		"287: the stock bundle carries no families (ii)")
+	_assert(PE.call("compose_overlay", null, {}) == null,
+		"287: no overlay without a record (ii)")
+	# (iii) no effect adds a light; particle caps hold.
+	var aura: Node3D = PE.call("build_aura", bt)
+	var lights := 0
+	var max_amount := 0
+	var stack: Array = [aura]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is Light3D:
+			lights += 1
+		if n is GPUParticles3D:
+			max_amount = maxi(max_amount, (n as GPUParticles3D).amount)
+		for c in n.get_children():
+			stack.append(c)
+	_assert(lights == 0,
+		"287: the equipped aura adds no light (iii)")
+	_assert(max_amount <= 24,
+		"287: aura particle amounts at or below the projectile cap (iii)")
+	aura.free()
+	PE.call("clear_cache")
+	for i in 40:
+		var rr: Dictionary = triple.duplicate(true)
+		rr["seed"] = 1000 + i
+		PE.call("bundle_for", rr)
+	_assert(int(PE.call("cache_size")) <= 32,
+		"287: the bundle cache stays LRU-capped at 32 (iii)")
+	PE.call("clear_cache")
+	# Rarity tells: glow scales with rarity, lottery reads gold.
+	var common: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 0, "affixes": [{"id": "might", "value": 3.0}],
+		"seed": 918273, "lottery": false, "ctx": {}}
+	_assert(float(PE.call("glow_scale", triple)) \
+			> float(PE.call("glow_scale", common)),
+		"287: glow intensity scales with rarity")
+	var lotto: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 4, "affixes": [{"id": "detonation", "value": 9.0}],
+		"seed": 918273, "lottery": true, "ctx": {}}
+	var lt: Color = PE.call("rarity_tint", lotto)
+	_assert(lt == Color(1.0, 0.84, 0.25),
+		"287: a lottery item tints gold")
+	# (iv) a lottery drop is distinguishable before pickup.
+	_assert(str(PE.LOTTERY_DROP_SFX) == "lottery_drop",
+		"287: the lottery drop sound hook is named (iv)")
+	var pickup_scene: PackedScene = load("res://scenes/items/item_pickup.tscn")
+	var base_item = load("res://data/items/iron_sword.tres")
+	var holder := Node3D.new()
+	get_root().add_child(holder)
+	current_scene = holder
+	var pk = pickup_scene.instantiate()
+	pk.call("setup_proc", lotto, base_item)
+	holder.add_child(pk)
+	var label: Label3D = pk.get_node("Label3D")
+	_assert(label.modulate == Color(1.0, 0.84, 0.25),
+		"287: a lottery drop labels gold before pickup (iv)")
+	var has_beam := false
+	var has_motes := false
+	for c in pk.get_children():
+		if c is MeshInstance3D:
+			var m := (c as MeshInstance3D).mesh
+			if m is CylinderMesh and (m as CylinderMesh).height > 7.0:
+				has_beam = true
+		if c.name == "LotteryMotes":
+			has_motes = true
+	_assert(has_beam, "287: a lottery drop carries a sky beam (iv)")
+	_assert(has_motes, "287: a lottery drop carries golden motes (iv)")
+	pk.free()
+	# (v) an item overlay composes over a tree-governed
+	# projectile without replacing its body.
+	var core_mat := StandardMaterial3D.new()
+	core_mat.albedo_color = Color(1.0, 0.45, 0.1)
+	var shell_mat := StandardMaterial3D.new()
+	shell_mat.albedo_color = Color(0.55, 0.25, 0.05)
+	var body: Node3D = DeepTreeLooks.grammar_root(
+		{"core": "octahedron", "shells": [], "scale": 1.0},
+		core_mat, shell_mat)
+	holder.add_child(body)
+	var core_before: Material = (body.get_node("Core") as MeshInstance3D).material_override
+	var overlay: Node3D = PE.call("compose_overlay", body, triple)
+	_assert(overlay != null,
+		"287: the overlay attaches to a tree-governed body (v)")
+	_assert((body.get_node("Core") as MeshInstance3D).material_override == core_before,
+		"287: the tree body is untouched by the overlay (v)")
+	_assert(body.get_node("Core") != null,
+		"287: the tree core survives composition (v)")
+	var ov_color: Color = overlay.get_meta("tint")
+	var first_proc: Dictionary = (bt.get("procs", []) as Array)[0]
+	_assert(ov_color == (first_proc.get("color") as Color),
+		"287: the overlay carries the item's first-family tint (v)")
+	body.free()
+	holder.free()
+	current_scene = null
+	print("[Playtest] Procedural effects vocabulary (issue #287) done.")
+
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing

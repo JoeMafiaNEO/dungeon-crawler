@@ -74,6 +74,11 @@ func _ready() -> void:
 		else:
 			$Label3D.modulate = ItemData.rarity_color(_present_rarity())
 	_build_visual()
+	# Issue #287: proc drops carry their family motes (gold
+	# for lottery) plus the lottery drop sound hook; the
+	# label/beam/glow P1 builds stay exactly as shipped.
+	if not proc_record.is_empty():
+		ProcEffects.apply_drop_presentation(self)
 	_base_y = position.y
 
 

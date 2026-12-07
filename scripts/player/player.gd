@@ -779,6 +779,9 @@ func _sync_equipped_ids() -> void:
 	# push_snapshot and its inventory is empty.
 	if is_multiplayer_authority() and procs != equipped_proc:
 		equipped_proc = procs
+		# Issue #287: the authority's equipped aura follows
+		# its equipped records (derived locally, zero wire).
+		ProcEffects.apply_equipped_aura(self, equipped_proc.values())
 	if ids != equipped_ids:
 		equipped_ids = ids
 		# Issue #126 Phase 1: rod-out cannot outlive the equipped rod —
@@ -8272,6 +8275,9 @@ func push_snapshot(pos: Vector3, hp_v: float, lvl: int, alive_v: bool, yaw_v: fl
 	# Issue #284: equipped proc records ride the snapshot.
 	if eq_proc != equipped_proc:
 		equipped_proc = eq_proc.duplicate(true)
+		# Issue #287: a puppet's equipped aura follows the
+		# records its owner claims (derived locally, zero wire).
+		ProcEffects.apply_equipped_aura(self, equipped_proc.values())
 	if rod_out_v != rod_out:
 		rod_out = rod_out_v
 		_refresh_held_props()
