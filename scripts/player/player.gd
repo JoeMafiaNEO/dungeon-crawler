@@ -4219,6 +4219,9 @@ func _mp_peer_connected() -> bool:
 
 
 func _physics_process(delta: float) -> void:
+	# Issue #285: the per-frame proc-chain pump (server only
+	# inside; a no-op for clients and for terminal-only builds).
+	_pump_proc_chain()
 	# Issue #113 Phase 3: the server ticks repair channels on its own
 	# copies of player nodes (validity includes alive/not-downed).
 	# Issue #113 Phase 4: the server Smash cooldown ticks here too.
@@ -6866,33 +6869,15 @@ func proc_on_hit(mob: Node, dmg: float, attacker: int) -> void:
 	var shatter := float(agg.get("shatter", 0.0))
 	if shatter > 0.0 and mob.has_method("apply_slow"):
 		mob.call("apply_slow", 1.0, 1.0 - clampf(shatter, 0.0, 0.9))
-	var wb := float(agg.get("worldbreaker", 0.0))
-	if wb > 0.0:
-		for n in get_tree().get_nodes_in_group("mobs"):
-			if n != mob and n.get("alive") == true \
-					and (n as Node3D).global_position.distance_to(
-						(mob as Node3D).global_position) < 3.0:
-				n.call("take_damage", wb, attacker,
-					(mob as Node3D).global_position)
-	var zap := float(agg.get("stormcaller", 0.0)) \
-		+ float(agg.get("overcharge", 0.0))
-	if zap > 0.0:
-		var best: Node = null
-		var best_d := 8.0
-		for n in get_tree().get_nodes_in_group("mobs"):
-			if n == mob or n.get("alive") != true:
-				continue
-			var d := (n as Node3D).global_position.distance_to(
-				(mob as Node3D).global_position)
-			if d < best_d:
-				best_d = d
-				best = n
-		if best != null:
-			best.call("take_damage", zap, attacker,
-				(mob as Node3D).global_position)
 	var steal := float(agg.get("lifesteal", 0.0))
 	if steal > 0.0 and dmg > 0.0:
 		_proc_self_heal(attacker, dmg * steal)
+	# Issue #285: cascade affixes (stormcaller / overcharge /
+	# worldbreaker / shatter) resolve as a threaded chain, not
+	# as direct damage — the cap is the backstop, not the
+	# 0.6 s lightning gate (which is the mage special's).
+	if _chain_has_cascade(agg):
+		request_proc_chain(_chain_snapshot("hit", mob, dmg))
 
 
 ## Issue #284: on-kill affix procs (server-side).
@@ -6912,14 +6897,200 @@ func proc_on_kill(mob: Node, attacker: int) -> void:
 	var exec := float(agg.get("executioner", 0.0))
 	if exec > 0.0:
 		_proc_self_buff(attacker, "damage", 1.0 + exec, 4.0)
-	var det := float(agg.get("detonation", 0.0))
-	if det > 0.0 and mob != null:
-		for n in get_tree().get_nodes_in_group("mobs"):
-			if n != mob and n.get("alive") == true \
-					and (n as Node3D).global_position.distance_to(
-						(mob as Node3D).global_position) < 3.5:
-				n.call("take_damage", det, attacker,
-					(mob as Node3D).global_position)
+	# Issue #285: detonation resolves as a threaded chain
+	# (its damage can kill again) — not as direct damage.
+	if float(agg.get("detonation", 0.0)) > 0.0 and mob != null:
+		request_proc_chain(_chain_snapshot("kill", mob, 0.0))
+
+
+## Issue #285 (procedural items P2, spec §6): threaded
+## proc-chain state. The pattern is #264's, exactly (§1.6):
+## chain computation runs on a WorkerThreadPool task over a
+## detached snapshot; a per-frame pump publishes on the main
+## thread; effect application stays bounded on the main
+## thread. One chain computation in flight at a time per
+## originating peer; a newer chain is remembered and kicked
+## when the current one publishes (monotone).
+## Reap discipline (#253): query is_task_completed FIRST,
+## wait in the same breath, never touch the task ID again.
+const CHAIN_STALL_MSEC := 2000
+const CHAIN_LINKS_PER_FRAME := 8
+const _CHAIN_CASCADE := ["stormcaller", "overcharge",
+	"worldbreaker", "shatter", "detonation"]
+var _chain_task := -1
+var _chain_started_msec := 0
+var _chain_wanted := {}
+var _chain_worker: ProcChain = null
+var _chain_queue: Array = []
+## The last published chain's outcome (the suite asserts
+## on these; the last abandonment is visible, not silent).
+var _chain_last_abandoned := false
+var _chain_last_count := 0
+var _chain_last_capped := false
+## The last published chain's links (the suite asserts the
+## emergent combo fired end-to-end through these).
+var _chain_last_links: Array = []
+
+
+## True when the aggregate holds a cascade affix — the only
+## builds that ever spawn a chain task.
+func _chain_has_cascade(agg: Dictionary) -> bool:
+	for aid in _CHAIN_CASCADE:
+		if float(agg.get(aid, 0.0)) > 0.0:
+			return true
+	return false
+
+
+## Build the detached snapshot for one originating event:
+## the event, the affix aggregate, and the live mob list
+## (name / position / hp / slowed) at chain start.
+func _chain_snapshot(origin_kind: String, mob: Node,
+		dmg: float) -> Dictionary:
+	var mobs: Array = []
+	for n in get_tree().get_nodes_in_group("mobs"):
+		if n == null:
+			continue
+		# Node.get() takes one argument (Object.get) — the
+		# null-safe reads below are the Dictionary.get
+		# two-argument form's equivalent for live nodes.
+		var hp_v = n.get("hp")
+		var alive_v = n.get("alive")
+		var slow_v = n.get("_slow_t")
+		mobs.append({"name": str(n.name),
+			"pos": (n as Node3D).global_position,
+			"hp": float(hp_v) if hp_v != null else 0.0,
+			"alive": bool(alive_v) if alive_v != null else true,
+			"slowed": (float(slow_v) if slow_v != null else 0.0) > 0.0})
+	var origin := {"kind": origin_kind,
+		"mob": str(mob.name) if mob != null else "",
+		"pos": (mob as Node3D).global_position \
+			if mob != null else Vector3.ZERO,
+		"dmg": dmg, "by": ""}
+	return {"origin": origin, "affixes": _proc_aggregate(),
+		"mobs": mobs, "attacker": int(multiplayer.get_unique_id())}
+
+
+## Issue #285: request a chain resolution. Server-side only
+## — in MP the client-side chain is presentation only (the
+## applied effects replicate through the normal paths).
+func request_proc_chain(snapshot: Dictionary) -> void:
+	if not multiplayer.is_server():
+		return
+	if _chain_task != -1:
+		_chain_wanted = snapshot
+		return
+	_kick_chain(snapshot)
+
+
+func _kick_chain(snapshot: Dictionary) -> void:
+	var worker := ProcChain.new()
+	worker.snapshot = snapshot.duplicate(true)
+	_chain_worker = worker
+	_chain_started_msec = Time.get_ticks_msec()
+	_chain_task = WorkerThreadPool.add_task(
+		Callable(worker, "work"), false, "proc chain")
+
+
+## Issue #285: the per-frame chain pump (main thread only).
+## Reap order is the #253 discipline; a stalled chain is
+## abandoned (its remaining links simply do not fire) rather
+## than trapping the player — the #264 bundle_stalled shape.
+func _pump_proc_chain() -> void:
+	if not multiplayer.is_server():
+		return
+	if _chain_task == -1:
+		if not _chain_wanted.is_empty():
+			var snap: Dictionary = _chain_wanted
+			_chain_wanted = {}
+			_kick_chain(snap)
+		_apply_chain_queue()
+		return
+	if Time.get_ticks_msec() - _chain_started_msec > CHAIN_STALL_MSEC:
+		# Abandoned: drop the task id (never touched again)
+		# and let the newer remembered chain kick next pump.
+		_chain_task = -1
+		_chain_worker = null
+		_chain_last_abandoned = true
+		return
+	if not WorkerThreadPool.is_task_completed(_chain_task):
+		return
+	WorkerThreadPool.wait_for_task_completion(_chain_task)
+	_chain_task = -1
+	var res: Dictionary = {}
+	if _chain_worker != null:
+		res = _chain_worker.result
+	_chain_worker = null
+	if not res.is_empty():
+		_chain_last_count = int(res.get("count", 0))
+		_chain_last_capped = bool(res.get("stopped_at_cap", false))
+		_chain_last_links = (res.get("links", []) as Array).duplicate()
+		for link in res.get("links", []):
+			_chain_queue.append(link)
+	if not _chain_wanted.is_empty():
+		var snap2: Dictionary = _chain_wanted
+		_chain_wanted = {}
+		_kick_chain(snap2)
+	_apply_chain_queue()
+
+
+## Bounded application (#273 discipline): at most
+## CHAIN_LINKS_PER_FRAME links per pump.
+func _apply_chain_queue() -> void:
+	var n := 0
+	while n < CHAIN_LINKS_PER_FRAME and not _chain_queue.is_empty():
+		_apply_chain_link(_chain_queue.pop_front() as Dictionary)
+		n += 1
+
+
+func _chain_mob_named(mob_name: String) -> Node:
+	for node in get_tree().get_nodes_in_group("mobs"):
+		if node.name == mob_name:
+			return node
+	return null
+
+
+## Apply one published link on the main thread.
+func _apply_chain_link(link: Dictionary) -> void:
+	var kind := str(link.get("kind", ""))
+	if kind == "damage":
+		var target := _chain_mob_named(str(link.get("target", "")))
+		if target == null or target.get("alive") != true:
+			return
+		# Chain-applied damage is proc damage: it must not
+		# re-originate procs live (the resolver already
+		# computed the cascade — live re-firing would
+		# double-apply and defeat the cap).
+		target.set("_chain_link_damage", true)
+		target.call("take_damage", float(link.get("amount", 0.0)),
+			int(multiplayer.get_unique_id()),
+			link.get("pos", Vector3.ZERO))
+		target.set("_chain_link_damage", false)
+	elif kind == "heal":
+		_proc_self_heal(int(multiplayer.get_unique_id()),
+			float(link.get("amount", 0.0)))
+	elif kind == "buff":
+		_proc_self_buff(int(multiplayer.get_unique_id()),
+			str(link.get("stat", "damage")),
+			float(link.get("mult", 1.0)),
+			float(link.get("dur", 0.0)))
+	elif kind == "refund":
+		_chain_refund_special()
+
+
+## Issue #285 (the chain's Refund step): reset the
+## attacker's shortest-remaining special cooldown to 0.
+func _chain_refund_special() -> void:
+	if not is_multiplayer_authority():
+		return
+	var best_key := ""
+	var best_cd := INF
+	for key in ability_cds:
+		var cd := float(ability_cds[key])
+		if cd > 0.0 and cd < best_cd:
+			best_cd = cd
+			best_key = key
+	if best_key != "":
+		ability_cds[best_key] = 0.0
 
 
 func _proc_self_heal(attacker: int, amount: float) -> void:

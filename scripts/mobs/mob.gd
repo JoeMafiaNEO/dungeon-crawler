@@ -76,6 +76,11 @@ var prison_shatter_owner := 0
 ## re-enters take_damage; procs never chain in P1 — the
 ## threaded chain system is P2).
 var _proc_depth := 0
+## Issue #285: chain-applied damage (a published proc-chain
+## link) must not re-originate procs live — the resolver
+## already computed the cascade, so the notify sites skip
+## while this is set.
+var _chain_link_damage := false
 ## Issue #210 Amendment 1 (Arcing Brand): the branded
 ## status — a storm caster's mark. Reapplication takes the
 ## stronger amp and refreshes (the apply_burn precedent).
@@ -2040,7 +2045,7 @@ func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_blo
 	# fire server-side against the attacker's replicated
 	# equipped records. Depth-guarded: a proc's own damage
 	# re-enters take_damage but never re-fires procs.
-	if attacker > 0 and _proc_depth == 0:
+	if attacker > 0 and _proc_depth == 0 and not _chain_link_damage:
 		var pdgn := get_tree().get_first_node_in_group("dungeon")
 		if pdgn != null and pdgn.has_method("get_player_node"):
 			var apl: Node = pdgn.get_player_node(attacker)
@@ -2061,7 +2066,9 @@ func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_blo
 		_notify_coup(attacker)
 		_notify_tree_kill(attacker)
 		# Issue #284: on-kill affix procs (server-side).
-		if attacker > 0:
+		# Issue #285: chain-applied killing damage does not
+		# re-originate (the chain owns the cascade).
+		if attacker > 0 and not _chain_link_damage:
 			var kdgn := get_tree().get_first_node_in_group("dungeon")
 			if kdgn != null and kdgn.has_method("get_player_node"):
 				var kpl: Node = kdgn.get_player_node(attacker)
@@ -2221,8 +2228,15 @@ func _drop_and_reward(attacker: int) -> void:
 					}
 					var record := ProcItems.roll_record(randi(),
 						d.item.id, int(d.item.rarity), ctx)
-					dungeon.spawn_proc_pickup_allocated(record,
-						global_position + Vector3(0, 0.8, 0), reward_scale)
+					if dungeon.has_method("spawn_proc_pickup_allocated"):
+						dungeon.spawn_proc_pickup_allocated(record,
+							global_position + Vector3(0, 0.8, 0), reward_scale)
+					else:
+						# A dungeon-like host without the proc
+						# path (e.g. a test stub) still drops
+						# the handmade item instead of erroring.
+						dungeon.spawn_pickup_allocated(d.item.id,
+							global_position + Vector3(0, 0.8, 0), reward_scale)
 				else:
 					dungeon.spawn_pickup_allocated(d.item.id, global_position + Vector3(0, 0.8, 0), reward_scale)
 				break

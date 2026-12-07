@@ -320,6 +320,7 @@ func _run() -> void:
 	_test_ability_rts_283()
 	_test_hygiene_280()
 	_test_proc_items_284()
+	_test_proc_chains_285()
 	_test_proc_effects_287()
 	_print_results()
 	quit()
@@ -7188,6 +7189,198 @@ func _test_proc_effects_287() -> void:
 	current_scene = null
 	print("[Playtest] Procedural effects vocabulary (issue #287) done.")
 
+
+
+## Issue #285 (procedural items P2): threaded proc chains —
+## 500-link cap, non-blocking computation, stall watchdog,
+## Stormcaller self-chain, emergent combo end-to-end.
+func _test_proc_chains_285() -> void:
+	print("[Playtest] Threaded proc chains (issue #285)...")
+	var C = load("res://scripts/items/proc_chain.gd")
+	var player_src: String = FileAccess.get_file_as_string(
+		"res://scripts/player/player.gd")
+	var chain_src: String = FileAccess.get_file_as_string(
+		"res://scripts/items/proc_chain.gd")
+	# Source pins: the #253 reap order in the pump, and the
+	# resolver is only ever called from the worker's work().
+	var pump_body := _bughunt_body(player_src, "_pump_proc_chain")
+	_assert(pump_body.contains("is_task_completed(_chain_task)"),
+		"285: the pump queries is_task_completed first")
+	_assert(pump_body.find("is_task_completed(_chain_task)") \
+		< pump_body.find("wait_for_task_completion(_chain_task)"),
+		"285: reap waits in the same breath as the query")
+	_assert(not player_src.contains("ProcChain.resolve("),
+		"285: the main thread never resolves a chain directly")
+	_assert(not chain_src.contains("LIGHTNING_COOLDOWN"),
+		"285: the 0.6 s lightning gate is not the backstop")
+	if C == null:
+		_assert(false, "285: ProcChain exists (i)")
+		print("[Playtest] Threaded proc chains (issue #285) done.")
+		return
+	# (i) a chain that would exceed 500 links stops at 500.
+	var two_mobs := [
+		{"name": "Mob_1", "pos": Vector3(0, 0, 0),
+			"hp": 100000.0, "alive": true, "slowed": false},
+		{"name": "Mob_2", "pos": Vector3(2, 0, 0),
+			"hp": 100000.0, "alive": true, "slowed": false}]
+	var storm_snap := {"origin": {"kind": "hit", "mob": "Mob_1",
+		"pos": Vector3(0, 0, 0), "dmg": 10.0, "by": ""},
+		"affixes": {"stormcaller": 10.0}, "mobs": two_mobs,
+		"attacker": 1}
+	var r: Dictionary = C.call("resolve", storm_snap)
+	_assert(int(r.get("count", 0)) == 500,
+		"285: a chain that would exceed 500 links stops at 500 (i)")
+	_assert(bool(r.get("stopped_at_cap", false)),
+		"285: the over-cap chain reports stopped_at_cap (i)")
+	_assert((r.get("links", []) as Array).size() == 500,
+		"285: effects already resolved stay resolved (i)")
+	# (iv) the Stormcaller self-chain terminates at the cap —
+	# and it genuinely ping-pongs between the two mobs.
+	var to_a := 0
+	var to_b := 0
+	for link in r.get("links", []):
+		if str((link as Dictionary).get("target", "")) == "Mob_1":
+			to_a += 1
+		elif str((link as Dictionary).get("target", "")) == "Mob_2":
+			to_b += 1
+	_assert(to_a > 100 and to_b > 100,
+		"285: the Stormcaller self-chain ping-pongs (iv)")
+	# A small chain resolves fully, below the cap.
+	var small_snap := {"origin": {"kind": "hit", "mob": "Mob_1",
+		"pos": Vector3(0, 0, 0), "dmg": 10.0, "by": ""},
+		"affixes": {"stormcaller": 10.0}, "mobs": [
+			{"name": "Mob_1", "pos": Vector3(0, 0, 0),
+				"hp": 100000.0, "alive": true, "slowed": false}],
+		"attacker": 1}
+	var rs: Dictionary = C.call("resolve", small_snap)
+	_assert(int(rs.get("count", 0)) == 0 \
+		and not bool(rs.get("stopped_at_cap", false)),
+		"285: a chain with no second target ends at 0, uncapped")
+	# Behavioral legs on a composed player (284 fixture shape).
+	for g in ["mobs", "players", "dungeon"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).queue_free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "Chain285Holder"
+	root.add_child(holder)
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	_assert(pl != null, "285: fixture player composed")
+	if pl != null and pl.has_method("request_proc_chain"):
+		# (ii) a maximal chain never blocks the main thread:
+		# every pump call during it returns in < 50 ms.
+		pl.call("request_proc_chain", storm_snap)
+		var max_pump_ms := 0
+		var published := false
+		for i in 400:
+			var t0 := Time.get_ticks_msec()
+			pl.call("_pump_proc_chain")
+			var dt := Time.get_ticks_msec() - t0
+			if dt > max_pump_ms:
+				max_pump_ms = dt
+			if int(pl.get("_chain_last_count")) == 500:
+				published = true
+				break
+			OS.delay_msec(10)
+		_assert(published,
+			"285: the maximal chain publishes (ii)")
+		_assert(max_pump_ms < 50,
+			"285: no pump call blocks the main thread (ii)")
+		# (iii) a stalled chain is abandoned, and the player
+		# is not trapped: the next chain still publishes.
+		pl.call("request_proc_chain", small_snap)
+		pl.set("_chain_started_msec",
+			Time.get_ticks_msec() - 5000)
+		pl.call("_pump_proc_chain")
+		_assert(bool(pl.get("_chain_last_abandoned")),
+			"285: a stalled chain is abandoned (iii)")
+		_assert(int(pl.get("_chain_task")) == -1,
+			"285: the abandoned task id is dropped (iii)")
+		pl.call("request_proc_chain", small_snap)
+		var recovered := false
+		for i in 200:
+			pl.call("_pump_proc_chain")
+			if int(pl.get("_chain_last_count")) == 0 \
+					and int(pl.get("_chain_task")) == -1:
+				recovered = true
+				break
+			OS.delay_msec(10)
+		_assert(recovered,
+			"285: a chain after the abandonment still publishes (iii)")
+		# (v) the emergent combo end-to-end in a driven room.
+		var combo_recs := [
+			{"kind": "proc", "base": "worn_dagger", "rarity": 2,
+				"seed": 11, "lottery": false, "ctx": {},
+				"affixes": [{"id": "frostbite", "value": 0.25}]},
+			{"kind": "proc", "base": "worn_dagger", "rarity": 2,
+				"seed": 12, "lottery": false, "ctx": {},
+				"affixes": [{"id": "shatter", "value": 0.45}]},
+			{"kind": "proc", "base": "worn_dagger", "rarity": 2,
+				"seed": 13, "lottery": false, "ctx": {},
+				"affixes": [{"id": "detonation", "value": 14.0}]}]
+		var slots := ["WEAPON", "ARMOR", "TRINKET"]
+		for ri in combo_recs.size():
+			pl.call("receive_proc_item", combo_recs[ri], "", 0, 0)
+			for e in pl.get("inventory"):
+				if JSON.stringify((e as Dictionary).get("proc", {})) \
+						== JSON.stringify(combo_recs[ri]):
+					e["equipped_slot"] = slots[ri]
+		pl.call("_recalc_stats")
+		pl.set("ability_cds", {"inferno": 60.0})
+		var sdata = load("res://data/mobs/slime.tres")
+		var room: Array = []
+		for mi in 3:
+			var slime = load("res://scenes/mobs/mob.tscn").instantiate()
+			slime.call("setup", 1, sdata, 2.5, 1.5, false, 1.0)
+			holder.add_child(slime)
+			slime.global_position = Vector3(
+				[-2.0, 0.0, 2.0][mi], 0, 0)
+			slime.set("hp", 5.0)
+			slime.set("max_hp", 5.0)
+			room.append(slime)
+		var saw_shatter := false
+		var saw_refund := false
+		var combo_done := false
+		(room[0] as Node).call("take_damage", 100.0, 1,
+			(room[0] as Node3D).global_position)
+		for i in 600:
+			pl.call("_pump_proc_chain")
+			for link in pl.get("_chain_last_links"):
+				var lk := link as Dictionary
+				if str(lk.get("affix", "")) == "shatter":
+					saw_shatter = true
+				if str(lk.get("kind", "")) == "refund":
+					saw_refund = true
+			var b_dead := bool((room[1] as Node).get("alive")) == false
+			var c_dead := bool((room[2] as Node).get("alive")) == false
+			var refunded := float(
+				(pl.get("ability_cds") as Dictionary).get("inferno", 60.0)) <= 0.0
+			if b_dead and c_dead and refunded:
+				combo_done = true
+				break
+			OS.delay_msec(10)
+		_assert(saw_shatter,
+			"285: the combo's Shatter link fired (v)")
+		_assert(saw_refund,
+			"285: the combo's Refund link fired (v)")
+		_assert(combo_done,
+			"285: Frostbite -> Shatter -> Detonation -> Refund -> specials fires end-to-end (v)")
+		for slime in room:
+			(slime as Node).free()
+	else:
+		_assert(false, "285: request_proc_chain exists")
+	current_scene = prev_scene
+	holder.free()
+	dgn.free()
+	print("[Playtest] Threaded proc chains (issue #285) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
