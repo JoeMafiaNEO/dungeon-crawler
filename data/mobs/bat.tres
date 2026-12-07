@@ -44,6 +44,13 @@ script = ExtResource("1")
 item = ExtResource("11")
 weight = 1.0
 
+[sub_resource type="Resource" id="DropEntry_proc"]
+script = ExtResource("1")
+item = ExtResource("7")
+weight = 0.8
+proc = true
+profile = "rogue"
+
 [resource]
 script = ExtResource("2")
 id = "bat"
@@ -55,7 +62,7 @@ attack_range = 1.6
 attack_cooldown = 1.0
 xp_reward = 12
 drop_chance = 0.3
-drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6"), SubResource("DropEntry_7")]
+drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6"), SubResource("DropEntry_7"), SubResource("DropEntry_proc")]
 frames = [ExtResource("3")]
 loot_luck = 0.0
 bonus_drops = 0

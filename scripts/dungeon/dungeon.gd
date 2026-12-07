@@ -3998,6 +3998,42 @@ func _alloc_spawn_pickup(item_id: String, pos: Vector3, value_mult: float, count
 	rpc("spawn_pickup", item_id, pos, value_mult, count, _alloc_pickup_id())
 
 
+## Issue #284 (procedural items P1): the proc twin of
+## spawn_pickup_allocated — the server-rolled record rides
+## the same allocated-id door. Records are created only by
+## the server's drop roll; clients receive them as data.
+func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+	if _is_server_authority():
+		rpc("spawn_proc_pickup", record, pos, value_mult, _alloc_pickup_id())
+	else:
+		rpc_id(NetworkManager.server_peer_id, "_alloc_spawn_proc_pickup", record, pos, value_mult)
+
+
+@rpc("any_peer")
+func _alloc_spawn_proc_pickup(record: Dictionary, pos: Vector3, value_mult: float) -> void:
+	if not multiplayer.is_server():
+		return
+	rpc("spawn_proc_pickup", record, pos, value_mult, _alloc_pickup_id())
+
+
+@rpc("any_peer", "call_local")
+func spawn_proc_pickup(record: Dictionary, pos: Vector3, value_mult: float = 1.0, pickup_id: int = 0) -> void:
+	var item := ItemDB.get_item(str(record.get("base", "")))
+	if item == null:
+		return
+	if value_mult != 1.0 and item.sell_value > 0:
+		item = item.duplicate() as ItemData
+		item.sell_value = roundi(float(item.sell_value) * value_mult)
+	var pickup := PickupScene.instantiate() as ItemPickup
+	pickup.name = "Pickup_%d" % pickup_id
+	pickup.pickup_id = pickup_id
+	pickup.value_mult = value_mult
+	pickup.count = 1
+	pickup.setup_proc(record, item)
+	pickup.position = pos
+	$Pickups.add_child(pickup)
+
+
 ## Issue #159: the key twin of spawn_pickup_allocated (keys share the
 ## pickup id space, as they shared the old counter).
 func spawn_key_allocated(pos: Vector3) -> void:

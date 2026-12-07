@@ -72,6 +72,10 @@ var _slow_mult := 1.0
 ## effect at zero.
 var prison_shatter := 0.0
 var prison_shatter_owner := 0
+## Issue #284: proc re-entrancy guard (a proc's damage
+## re-enters take_damage; procs never chain in P1 — the
+## threaded chain system is P2).
+var _proc_depth := 0
 ## Issue #210 Amendment 1 (Arcing Brand): the branded
 ## status — a storm caster's mark. Reapplication takes the
 ## stronger amp and refreshes (the apply_burn precedent).
@@ -2032,6 +2036,18 @@ func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_blo
 		if not blocked:
 			_knockback = away.normalized() * 6.0
 	rpc("hit_react", global_position, amount, attacker)
+	# Issue #284 (procedural items P1): on-hit affix procs
+	# fire server-side against the attacker's replicated
+	# equipped records. Depth-guarded: a proc's own damage
+	# re-enters take_damage but never re-fires procs.
+	if attacker > 0 and _proc_depth == 0:
+		var pdgn := get_tree().get_first_node_in_group("dungeon")
+		if pdgn != null and pdgn.has_method("get_player_node"):
+			var apl: Node = pdgn.get_player_node(attacker)
+			if apl != null and apl.has_method("proc_on_hit"):
+				_proc_depth += 1
+				apl.call("proc_on_hit", self, amount, attacker)
+				_proc_depth -= 1
 	if hp <= 0.0:
 		hp = 0.0
 		alive = false
@@ -2044,6 +2060,13 @@ func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_blo
 		# Grâce — an Assassinate strike's own kill.
 		_notify_coup(attacker)
 		_notify_tree_kill(attacker)
+		# Issue #284: on-kill affix procs (server-side).
+		if attacker > 0:
+			var kdgn := get_tree().get_first_node_in_group("dungeon")
+			if kdgn != null and kdgn.has_method("get_player_node"):
+				var kpl: Node = kdgn.get_player_node(attacker)
+				if kpl != null and kpl.has_method("proc_on_kill"):
+					kpl.call("proc_on_kill", self, attacker)
 		_drop_and_reward(attacker)
 		# Splitter (issue #67 Phase 2): server-side spawn-on-death.
 		# Children have split_on_death=false (hard cap, no cascade).
@@ -2174,7 +2197,34 @@ func _drop_and_reward(attacker: int) -> void:
 				continue
 			roll -= d.weight * _luck_weight(d.item.rarity)
 			if roll <= 0.0:
-				dungeon.spawn_pickup_allocated(d.item.id, global_position + Vector3(0, 0.8, 0), reward_scale)
+				if d.proc:
+					# Issue #284: a procedural entry rolls a
+					# per-instance record server-side (the
+					# only place records are created) and
+					# spawns it through the proc pickup path.
+					var apl2: Node = dungeon.get_player_node(attacker)
+					var luck := 0.0
+					if apl2 != null and apl2.has_method("luck_stat"):
+						luck = float(apl2.call("luck_stat"))
+					var lvl_v = dungeon.get("level_number")
+					var lvl := int(lvl_v) if lvl_v != null else 1
+					var ctx := {
+						"cycle": Dungeon.loop_index_for(lvl) + 1,
+						"buildings": int(dungeon.call("danger_index")) \
+							if dungeon.has_method("danger_index") else 0,
+						"depth": lvl,
+						"mob_id": data.id,
+						"profile": d.profile,
+						"theme": str(ProcItems.PROFILES.get(d.profile, {})
+							.get("theme", "")),
+						"luck": luck,
+					}
+					var record := ProcItems.roll_record(randi(),
+						d.item.id, int(d.item.rarity), ctx)
+					dungeon.spawn_proc_pickup_allocated(record,
+						global_position + Vector3(0, 0.8, 0), reward_scale)
+				else:
+					dungeon.spawn_pickup_allocated(d.item.id, global_position + Vector3(0, 0.8, 0), reward_scale)
 				break
 	# Meta items from elites/bosses.
 	_try_meta_drop(dungeon)

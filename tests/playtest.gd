@@ -319,6 +319,7 @@ func _run() -> void:
 	_test_projectile_rts_283()
 	_test_ability_rts_283()
 	_test_hygiene_280()
+	_test_proc_items_284()
 	_print_results()
 	quit()
 
@@ -4807,12 +4808,16 @@ func _test_mason_vault_loot_187() -> void:
 	_assert(float(SentryData.get("drop_chance")) == 0.5,
 		"187(sentry): drop_chance is the skeleton family's 0.5 [placeholder]")
 	var sdrops: Array = SentryData.get("drops")
-	_assert(sdrops.size() == 2
+	# Issue #284: a third row — the architect-profile
+	# procedural entry (iron_sword base, w1).
+	_assert(sdrops.size() == 3
 			and str(sdrops[0].get("item").get("id")) == "masterwork_kit"
 			and float(sdrops[0].get("weight")) == 2.0
 			and str(sdrops[1].get("item").get("id")) == "upgrade_kit"
-			and float(sdrops[1].get("weight")) == 1.0,
-		"187(sentry): drop rows are masterwork_kit w2, upgrade_kit w1 (the citation's mappings)")
+			and float(sdrops[1].get("weight")) == 1.0
+			and str(sdrops[2].get("item").get("id")) == "iron_sword"
+			and sdrops[2].get("proc") == true,
+		"187(sentry): drop rows are masterwork_kit w2, upgrade_kit w1 (the citation's mappings) + the #284 proc row")
 	# --- Fixtures: first clear (clean profile), then the repeat.
 	var cfg_path := "user://profile_local.cfg"
 	var backup := PackedByteArray()
@@ -6773,6 +6778,262 @@ func _test_ability_rts_283() -> void:
 	dgn.free()
 	current_scene = prev_scene
 	print("[Playtest] Abilities vs RTS targets done.")
+
+
+## Issue #284 (procedural items P1): record round-trip,
+## deterministic generation, server-rolled drops, profile
+## weighting, boss theme pools, luck, reroll odds, stacking.
+func _test_proc_items_284() -> void:
+	print("[Playtest] Procedural item core (issue #284)...")
+	var P = load("res://scripts/items/proc_items.gd")
+	var player_src: String = FileAccess.get_file_as_string(
+		"res://scripts/player/player.gd")
+	var mob_src: String = FileAccess.get_file_as_string(
+		"res://scripts/mobs/mob.gd")
+	var hud_src: String = FileAccess.get_file_as_string(
+		"res://scripts/ui/hud.gd")
+	# (iv) source pins: records are created only in the
+	# server drop roll; the grant path never rolls.
+	var drop_body := _bughunt_body(mob_src, "_drop_and_reward")
+	_assert(drop_body.contains("roll_record"),
+		"284: records roll in the mob drop path")
+	_assert(drop_body.find("meta_locked") >= 0 \
+		and drop_body.find("meta_locked") < drop_body.find("roll_record"),
+		"284: meta_locked filter precedes the proc roll (x)")
+	_assert(drop_body.find("replay") >= 0 \
+		and drop_body.find("replay") < drop_body.find("roll_record"),
+		"284: replay filter precedes the proc roll (x)")
+	var recv_body := _bughunt_body(player_src, "receive_proc_item")
+	_assert(recv_body != "" and not recv_body.contains("roll_record"),
+		"284: the grant path never rolls a record (iv)")
+	_assert(hud_src.contains("Destruction risk"),
+		"284: reroll confirm states the destruction odds (viii)")
+	if P == null:
+		_assert(false, "284: ProcItems exists (iii)")
+		print("[Playtest] Procedural item core (issue #284) done.")
+		return
+	# (iii) deterministic generation + regeneration validity.
+	var ctx := {"cycle": 2, "buildings": 3, "depth": 4,
+		"mob_id": "archer", "profile": "rogue", "theme": "",
+		"luck": 5.0}
+	var r1: Dictionary = P.call("roll_record", 424242,
+		"worn_dagger", 2, ctx)
+	var r2: Dictionary = P.call("roll_record", 424242,
+		"worn_dagger", 2, ctx)
+	_assert(JSON.stringify(r1) == JSON.stringify(r2),
+		"284: same seed + context regenerates the same record (iii)")
+	var r3: Dictionary = P.call("roll_record", 777,
+		"worn_dagger", 2, ctx)
+	_assert(JSON.stringify(r1.get("affixes", [])) \
+		!= JSON.stringify(r3.get("affixes", [])),
+		"284: a different seed rolls different affixes (iii)")
+	_assert(bool(P.call("validate_record", r1)),
+		"284: a fresh record validates by regeneration")
+	_assert(int((r1.get("affixes", []) as Array).size()) == 2,
+		"284: RARE rolls 2 affixes")
+	# (vii) luck: monotone, diminishing, bounded.
+	var c0 := float(P.call("lottery_chance", 0.0))
+	var c5 := float(P.call("lottery_chance", 5.0))
+	var c20 := float(P.call("lottery_chance", 20.0))
+	var c100 := float(P.call("lottery_chance", 100.0))
+	_assert(c0 < c5 and c5 < c20 and c20 < c100,
+		"284: luck raises lottery chance monotonically (vii)")
+	_assert(c5 - c0 > c100 - c20,
+		"284: luck returns diminish (vii)")
+	_assert(c100 < 0.13, "284: lottery chance is bounded (vii)")
+	# (v) profile weighting: archer-type rolls rogue-heavy.
+	var rogue_n := 0
+	var off_n := 0
+	var tot_n := 0
+	for s in range(1, 201):
+		var rr: Dictionary = P.call("roll_record", s * 131,
+			"worn_dagger", 2, ctx)
+		for a in rr.get("affixes", []):
+			var def: Dictionary = P.call("affix_def",
+				str((a as Dictionary).get("id", "")))
+			tot_n += 1
+			var fl := str(def.get("flavor", ""))
+			if fl == "rogue":
+				rogue_n += 1
+			elif fl != "":
+				off_n += 1
+	_assert(tot_n > 0 and float(rogue_n) / float(tot_n) > 0.45,
+		"284: archer profile drops rogue-weighted gear (v)")
+	_assert(off_n > 0 and float(off_n) / float(tot_n) < 0.35,
+		"284: off-theme surprises occur but are rare (v)")
+	# (vi) boss lottery draws only from the theme pool.
+	var bctx := {"cycle": 1, "buildings": 0, "depth": 6,
+		"mob_id": "boss_boar", "profile": "boss_fire",
+		"theme": "fire", "luck": 40.0}
+	var lot_found := 0
+	var theme_ok := true
+	for s in range(1, 4001):
+		var br: Dictionary = P.call("roll_record", s * 977,
+			"runeblade", 3, bctx)
+		if bool(br.get("lottery", false)):
+			lot_found += 1
+			var affs: Array = br.get("affixes", [])
+			var last: Dictionary = affs[affs.size() - 1]
+			var ldef: Dictionary = P.call("affix_def",
+				str(last.get("id", "")))
+			if str(ldef.get("theme", "")) != "fire":
+				theme_ok = false
+			if lot_found >= 12:
+				break
+	_assert(lot_found >= 12 and theme_ok,
+		"284: boss lottery affixes come only from the theme pool (vi)")
+	# (ix) stacking: same affix diminishes, different add up.
+	var rec_a := {"kind": "proc", "affixes": [
+		{"id": "might", "value": 4.0}]}
+	var rec_b := {"kind": "proc", "affixes": [
+		{"id": "might", "value": 4.0},
+		{"id": "vitality", "value": 10.0}]}
+	var agg: Dictionary = P.call("aggregate", [rec_a, rec_b])
+	_assert(absf(float(agg.get("channel:damage", 0.0)) - 6.0) < 0.001,
+		"284: same-affix stacking diminishes (4 + 2 = 6) (ix)")
+	_assert(absf(float(agg.get("channel:health", 0.0)) - 10.0) < 0.001,
+		"284: a different affix applies in full (ix)")
+	# (viii) reroll odds math.
+	var o0 := float(P.call("reroll_odds", 0))
+	var o5 := float(P.call("reroll_odds", 5))
+	var o20 := float(P.call("reroll_odds", 20))
+	_assert(o0 < o5 and o5 < o20 and o0 <= 0.05,
+		"284: reroll odds rise with owned count, start low (viii)")
+	# (x) every shipped proc drop entry bases on gear.
+	var gear_ok := true
+	for mob_id in ["archer", "goblin", "bat", "cultist", "orc",
+			"skeleton", "shieldbearer", "stone_sentry", "slime",
+			"boss_boar", "boss_warden", "boss_horror"]:
+		var md = load("res://data/mobs/%s.tres" % mob_id)
+		if md == null:
+			gear_ok = false
+			continue
+		for d in md.get("drops"):
+			if d.get("proc") == true:
+				var it = d.get("item")
+				if it == null or bool(it.get("consumable")):
+					gear_ok = false
+	_assert(gear_ok, "284: proc drop entries base on gear only (x)")
+	# Behavioral legs on a composed player (283 fixture shape).
+	for g in ["mobs", "players", "dungeon"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).queue_free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "Proc284Holder"
+	root.add_child(holder)
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	_assert(pl != null, "284: fixture player composed")
+	if pl != null and pl.has_method("receive_proc_item"):
+		var rec: Dictionary = P.call("roll_record", 909090,
+			"worn_dagger", 2, ctx)
+		pl.call("receive_proc_item", rec, "", 0, 0)
+		var inv: Array = pl.get("inventory")
+		var pentry: Dictionary = {}
+		for e in inv:
+			if not (e as Dictionary).get("proc", {}).is_empty():
+				pentry = e
+		_assert(not pentry.is_empty() and int(pentry.get("count", 0)) == 1,
+			"284: a granted record lands unstacked")
+		_assert(JSON.stringify(pentry.get("proc", {})) \
+			== JSON.stringify(rec),
+			"284: the granted record is the server's record")
+		# (i)+(ii) save shapes + round-trip.
+		var st: Dictionary = pl.call("get_state")
+		var shape_ok := true
+		var proc_shape_ok := false
+		for e in st.get("inventory", []):
+			var keys: Array = (e as Dictionary).keys()
+			keys.sort()
+			if (e as Dictionary).has("proc"):
+				proc_shape_ok = keys == ["count", "id", "proc",
+					"slot", "upgrade_level"]
+			else:
+				if keys != ["count", "id", "slot", "upgrade_level"]:
+					shape_ok = false
+		_assert(shape_ok,
+			"284: handmade save shape is byte-identical (ii)")
+		_assert(proc_shape_ok,
+			"284: proc save shape adds only the proc key (i)")
+		var st2: Dictionary = pl.call("get_state")
+		pl.call("apply_state", st2)
+		var back: Dictionary = {}
+		for e in pl.get("inventory"):
+			if not (e as Dictionary).get("proc", {}).is_empty():
+				back = (e as Dictionary).get("proc", {})
+		_assert(JSON.stringify(back) == JSON.stringify(rec),
+			"284: save -> load round-trips the identical record (i)")
+		# Equip folds affix channels into stats.
+		var might_rec := {"kind": "proc", "base": "worn_dagger",
+			"rarity": 2, "seed": 5, "lottery": false, "ctx": {},
+			"affixes": [{"id": "might", "value": 6.0}]}
+		pl.call("receive_proc_item", might_rec, "", 0, 0)
+		var dmg_before := float(pl.get("damage"))
+		for e in pl.get("inventory"):
+			if JSON.stringify((e as Dictionary).get("proc", {})) \
+					== JSON.stringify(might_rec):
+				e["equipped_slot"] = "WEAPON"
+		pl.call("_recalc_stats")
+		_assert(float(pl.get("damage")) > dmg_before + 5.9,
+			"284: an equipped affix folds into stats")
+		# On-hit proc: ember burns the mob (server-side).
+		var ember_rec := {"kind": "proc", "base": "worn_dagger",
+			"rarity": 2, "seed": 6, "lottery": false, "ctx": {},
+			"affixes": [{"id": "ember", "value": 4.0}]}
+		pl.call("receive_proc_item", ember_rec, "", 0, 0)
+		for e in pl.get("inventory"):
+			if JSON.stringify((e as Dictionary).get("proc", {})) \
+					== JSON.stringify(ember_rec):
+				e["equipped_slot"] = "TRINKET"
+		pl.call("_recalc_stats")
+		var slime = load("res://scenes/mobs/mob.tscn").instantiate()
+		var sdata = load("res://data/mobs/slime.tres")
+		# setup BEFORE add_child: Mob._ready reads data.health.
+		slime.call("setup", 1, sdata, 2.5, 1.5, false, 1.0)
+		holder.add_child(slime)
+		pl.call("proc_on_hit", slime, 10.0, 1)
+		_assert(float(slime.get("_burn_t")) > 0.0,
+			"284: the ember affix burns on hit")
+		# Reroll: destruction is loud (rigged by owned count).
+		pl.set("supermarket_cash", 100000)
+		for i in 12:
+			var lot := {"kind": "proc", "base": "worn_dagger",
+				"rarity": 2, "seed": 100 + i, "lottery": true,
+				"ctx": {}, "affixes": [{"id": "ember", "value": 3.0}]}
+			pl.call("receive_proc_item", lot, "", 0, 0)
+		var destroyed := false
+		for tries in 40:
+			var idx := -1
+			var inv2: Array = pl.get("inventory")
+			for i in inv2.size():
+				if bool((inv2[i] as Dictionary).get("proc", {})
+						.get("lottery", false)):
+					idx = i
+					break
+			if idx < 0:
+				break
+			var res: Dictionary = pl.call("reroll_proc_item", idx, false)
+			if bool(res.get("destroyed", false)):
+				destroyed = true
+				break
+		_assert(destroyed, "284: rerolls can destroy the item (viii)")
+		_assert(str(pl.get("last_reroll_announce")).contains("destroyed"),
+			"284: destruction is announced, never silent (viii)")
+		slime.free()
+	else:
+		_assert(false, "284: receive_proc_item exists")
+	current_scene = prev_scene
+	holder.free()
+	dgn.free()
+	print("[Playtest] Procedural item core (issue #284) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
@@ -14919,17 +15180,20 @@ func _test_dock_goods_drops_155() -> void:
 	# ---- Composition: the real tables, as literal maps ---------------
 	# id -> sorted weights (skeleton lists swift_potion twice).
 	var expected := {
-		"goblin": {"count": 10, "chance": 0.4, "luck": 0.5, "shares": [10, 10, 12],
-			"table": {"worn_dagger": [2.0], "iron_sword": [1.0], "swift_boots": [1.0],
+		# Issue #284: each table gained one procedural entry
+		# (goblin worn_dagger w0.8, skeleton iron_sword w0.8,
+		# bat lucky_charm w0.8) — counts/tables/shares moved.
+		"goblin": {"count": 11, "chance": 0.4, "luck": 0.5, "shares": [9, 9, 11],
+			"table": {"worn_dagger": [0.8, 2.0], "iron_sword": [1.0], "swift_boots": [1.0],
 				"scholar_tome": [1.0], "health_potion": [1.5], "swift_potion": [1.0],
 				"upgrade_kit": [1.0], "farm_cash": [1.0], "seed_packet": [1.0], "bait_lure": [1.0]}},
-		"skeleton": {"count": 12, "chance": 0.5, "luck": 1.0, "shares": [7, 7, 10],
-			"table": {"iron_sword": [2.0], "plate_armor": [2.0], "lucky_charm": [1.0],
+		"skeleton": {"count": 13, "chance": 0.5, "luck": 1.0, "shares": [7, 7, 10],
+			"table": {"iron_sword": [0.8, 2.0], "plate_armor": [2.0], "lucky_charm": [1.0],
 				"ember_amulet": [0.7], "health_potion": [1.0], "swift_potion": [1.0, 1.0],
 				"power_elixir": [0.7], "upgrade_kit": [1.0], "farm_cash": [1.0],
 				"seed_packet": [1.0], "bait_lure": [1.0]}},
-		"bat": {"count": 7, "chance": 0.3, "luck": 0.0, "shares": [20, 20, 20],
-			"table": {"health_potion": [2.0], "swift_potion": [1.0], "lucky_charm": [1.0],
+		"bat": {"count": 8, "chance": 0.3, "luck": 0.0, "shares": [17, 17, 17],
+			"table": {"health_potion": [2.0], "swift_potion": [1.0], "lucky_charm": [0.8, 1.0],
 				"upgrade_kit": [1.0], "farm_cash": [1.0], "seed_packet": [1.0], "bait_lure": [1.0]}},
 	}
 	var potions := ["health_potion", "swift_potion", "power_elixir"]
@@ -19998,8 +20262,8 @@ func _test_snapshot_yaw() -> void:
 	_assert(src.contains("yaw_v: float"), "push_snapshot takes yaw_v")
 	# Caller passes _yaw (and, since issue #104 Phase 3, equipped_ids;
 	# since issue #126 Phase 1, rod_out too).
-	_assert(src.contains('rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"))'),
-		"caller passes _yaw (and, since #167, max_hp; since #163, downed; since #172, the revive pool fraction; since #184, the ATK SPD investment; since #206 that term is bonus + tree)")
+	_assert(src.contains('rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"), equipped_proc)'),
+		"caller passes _yaw (and, since #167, max_hp; since #163, downed; since #172, the revive pool fraction; since #184, the ATK SPD investment; since #206 that term is bonus + tree; since #284 the equipped proc records)")
 	_assert(src.contains("eq_ids: Dictionary = {}"), "push_snapshot takes eq_ids (#104 P3)")
 	_assert(src.contains("rod_out_v: bool = false"), "push_snapshot takes rod_out_v (#126 P1)")
 	# _remote_yaw stored and interpolated with lerp_angle.
@@ -26206,8 +26470,8 @@ func _test_atk_spd_184() -> void:
 		"184(s2): the snapshot writes the mirror var net_bonus_atk_spd")
 	_assert(absf(mult_of.call(rep) - 1.25) < 0.001,
 		"184(s2): atk_spd_mult() off the replica reads the mirror (1.25)")
-	_assert(psrc.contains("downed, _revive_pool_frac, bonus_atk_spd + _tree_stat(\"atk_spd\"))"),
-		"184(s2): the emit call site carries the sender's bonus_atk_spd (labeled source pin; since #206 the term is bonus + tree, spec section 4.5)")
+	_assert(psrc.contains("downed, _revive_pool_frac, bonus_atk_spd + _tree_stat(\"atk_spd\"), equipped_proc)"),
+		"184(s2): the emit call site carries the sender's bonus_atk_spd (labeled source pin; since #206 the term is bonus + tree, spec section 4.5; since #284 the equipped proc records ride last)")
 	# The divided SERVER gate at the mirror value: this replica
 	# is the server's copy of its player — its equipped state
 	# set as replication leaves it (equipped_ids; equip_stack

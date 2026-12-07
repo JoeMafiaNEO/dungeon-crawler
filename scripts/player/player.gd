@@ -98,7 +98,29 @@ var special_cooldown_mult := 1.0
 
 ## Ability cooldown multiplier from the equipped special (apex_warden_sigil).
 func cooldown_mult() -> float:
-	return special_cooldown_mult
+	# Issue #284: cooldown-family affixes fold here (the
+	# equipped records replicate, so server gates read the
+	# same value). Infinite Engine = no cooldowns (P1 form;
+	# the threaded chain system is P2).
+	var agg := _proc_aggregate()
+	if float(agg.get("channel:no_cooldown", 0.0)) > 0.0:
+		return 0.0
+	return special_cooldown_mult * (1.0 - float(agg.get("channel:cooldown", 0.0)))
+
+
+## Issue #284: aggregate of this player's equipped proc
+## records (same-affix diminishing, different multiply).
+func _proc_aggregate() -> Dictionary:
+	if equipped_proc.is_empty():
+		return {}
+	return ProcItems.aggregate(equipped_proc.values())
+
+
+## Issue #284 (spec §4): the player luck stat — tree
+## Wayfaring line + gear affixes. Lottery-chance only.
+func luck_stat() -> float:
+	return _tree_stat("luck") \
+		+ float(_proc_aggregate().get("channel:luck", 0.0))
 
 
 ## Issue #184: attack-speed multiplier, computed on read
@@ -398,6 +420,14 @@ var _viewmodel: Node3D
 ## Drives held props (own viewmodel + the third-person prop peers see)
 ## and the server-side rod validation (FishingDirector cast gate).
 var equipped_ids: Dictionary = {}
+## Issue #284 (procedural items P1, spec §2.7): equipped
+## procedural records by slot — what replicates for a proc
+## item (peers render/apply its procs from the record).
+## Authority derives it from inventory markers; replicas
+## receive it via push_snapshot.
+var equipped_proc: Dictionary = {}
+## Issue #284: on-move proc distance accumulator.
+var _proc_move_acc := 0.0
 var _held_prop: Node3D = null
 var _vm_base := Vector3(0.32, -0.34, -0.55)
 var _vm_base_rot := Vector3(0.15, -0.25, 0.1)
@@ -658,6 +688,27 @@ func _recalc_stats() -> void:
 		hp_m *= pow(item.health_mult, count)
 		spd_m *= pow(item.speed_mult, count)
 		xp_mult *= pow(item.xp_mult, count)
+	# Issue #284: equipped procedural affixes fold their
+	# passive channels (same-affix diminishing via aggregate).
+	# The authority rebuilds equipped_proc from the markers
+	# FIRST — _sync_equipped_ids runs at the end of this
+	# function, so folding off the stale copy would lag one
+	# recalc behind every equip change.
+	if is_multiplayer_authority():
+		var procs_now: Dictionary = {}
+		for entry in inventory:
+			var s_now := _entry_equipped_slot(entry)
+			if s_now != "":
+				var rec_now: Dictionary = entry.get("proc", {})
+				if not rec_now.is_empty():
+					procs_now[s_now] = rec_now
+		equipped_proc = procs_now
+	var pagg := _proc_aggregate()
+	damage += float(pagg.get("channel:damage", 0.0))
+	max_hp += float(pagg.get("channel:health", 0.0))
+	move_speed += float(pagg.get("channel:speed", 0.0))
+	hp_m *= 1.0 + float(pagg.get("channel:health_mult", 0.0))
+	xp_mult *= 1.0 + float(pagg.get("channel:xp", 0.0))
 	max_hp *= hp_m
 	# Apex relic (issue #5): equipped Boar Hide scales max HP.
 	max_hp *= special_hp_mult
@@ -712,12 +763,22 @@ func equipped_item(slot_name_str: String) -> ItemData:
 ## restore path stays in sync without its own bookkeeping.
 func _sync_equipped_ids() -> void:
 	var ids: Dictionary = {}
+	var procs: Dictionary = {}
 	for entry in inventory:
 		var s := _entry_equipped_slot(entry)
 		if s != "":
 			var it := entry.get("item") as ItemData
 			if it != null:
 				ids[s] = str(it.id)
+			# Issue #284: the equipped record replicates too.
+			var rec: Dictionary = entry.get("proc", {})
+			if not rec.is_empty():
+				procs[s] = rec
+	# Issue #284: only the authority rebuilds equipped_proc
+	# from its inventory — a replica's copy arrives over
+	# push_snapshot and its inventory is empty.
+	if is_multiplayer_authority() and procs != equipped_proc:
+		equipped_proc = procs
 	if ids != equipped_ids:
 		equipped_ids = ids
 		# Issue #126 Phase 1: rod-out cannot outlive the equipped rod —
@@ -3225,7 +3286,7 @@ func _activate_fan() -> void:
 		* _tree_mult("fan") * _tree_veil_mult()
 	# Unseen trait: first attack after veil/blink crits for 2x.
 	if unseen_crit_ready:
-		dmg *= 2.0
+		dmg *= 2.0 * proc_crit_bonus()
 		unseen_crit_ready = false
 	AudioManager.sfx("fan")
 	Effects.burst(get_parent(), global_position + Vector3(0, 1.0, 0), Color(0.8, 0.85, 0.9), 30, 7.0)
@@ -4218,6 +4279,15 @@ func _physics_process(delta: float) -> void:
 		if rod_out and _bobber_out and (ix != 0.0 or iz != 0.0):
 			set_bobber_out(false) # (also clears the bite mirror)
 			_director_request("request_cancel")
+		# Issue #284: on-move affix procs (momentum) — every
+		# 10 m travelled refreshes a short speed buff.
+		if (ix != 0.0 or iz != 0.0) and alive:
+			_proc_move_acc += move_speed * delta
+			if _proc_move_acc >= 10.0:
+				_proc_move_acc = 0.0
+				var mom := float(_proc_aggregate().get("momentum", 0.0))
+				if mom > 0.0:
+					proc_buff("speed", 1.0 + mom, 3.0)
 		# Cast charge accumulates while LMB is held in rod-out.
 		if _cast_charge >= 0.0:
 			_cast_charge = minf(1.0, _cast_charge + delta / 1.5)
@@ -4447,7 +4517,8 @@ func _do_attack() -> void:
 	var melee_dmg := damage * _buff_mult("damage") \
 		* _tree_skill_mod("basic_attack", "dmg_mult", 1.0)
 	if unseen_crit_ready:
-		melee_dmg *= 2.0
+		# Issue #284: the deadeye affix deepens crits.
+		melee_dmg *= 2.0 * proc_crit_bonus()
 		unseen_crit_ready = false
 		Effects.burst(get_parent(), global_position + Vector3(0, 1.2, 0), Color(1.0, 0.9, 0.4), 15, 4.0)
 	for node in get_tree().get_nodes_in_group("mobs"):
@@ -6726,6 +6797,263 @@ func _report_claim(claim_from: String, taken: int, tag: int = 0) -> void:
 		pk.rpc_id(NetworkManager.server_peer_id, "report_claim", taken, tag)
 
 
+## Issue #284 (procedural items P1): grant a server-rolled
+## procedural record from a claimed world drop. The record
+## arrives from the server's pickup node — a client can
+## never fabricate one here (pin iv). Never stacks.
+@rpc("any_peer", "call_local")
+func receive_proc_item(record: Dictionary, claim_from: String = "", claim_count: int = 0, claim_tag: int = 0) -> void:
+	if not is_multiplayer_authority():
+		return
+	var item := ItemDB.get_item(str(record.get("base", "")))
+	if item == null or str(record.get("kind", "")) != "proc":
+		_report_claim(claim_from, claim_count, claim_tag)
+		return
+	if inventory.size() >= INVENTORY_MAX:
+		if hud != null:
+			hud.toast("Inventory full! Press {inventory} to manage it.")
+		_report_claim(claim_from, 0, claim_tag)
+		return
+	inventory.append({"item": item, "count": 1, "equipped_slot": "",
+		"upgrade_level": 0, "proc": record.duplicate(true)})
+	_recalc_stats()
+	health_changed.emit(hp, max_hp)
+	var disp := ProcItems.name_for(record, item.display_name)
+	var rare := int(record.get("rarity", 0)) >= ItemData.Rarity.RARE \
+		or bool(record.get("lottery", false))
+	AudioManager.sfx("pickup", null, 1.0 + float(int(record.get("rarity", 0))) * 0.12)
+	if hud != null:
+		hud.toast("Picked up: %s  (I: inventory)" % disp)
+		hud.refresh_inventory(self)
+		hud.refresh_loadout(self)
+		if rare:
+			hud.toast("%s %s!" % [ItemData.rarity_name(
+				int(record.get("rarity", 0))).to_upper(), disp.to_upper()])
+	_report_claim(claim_from, claim_count, claim_tag)
+
+
+## Issue #284: display name for an inventory entry (the
+## generated name for procedural entries, base name else).
+static func entry_display_name(entry: Dictionary) -> String:
+	var item := entry.get("item") as ItemData
+	if item == null:
+		return "?"
+	var rec: Dictionary = entry.get("proc", {})
+	if not rec.is_empty():
+		return ProcItems.name_for(rec, item.display_name)
+	return item.display_name
+
+
+## Issue #284: on-hit affix procs — server-side (called from
+## Mob.take_damage against this player's server copy; the
+## equipped records replicate, so the aggregate is true).
+## Self-effects route to the authority peer.
+func proc_on_hit(mob: Node, dmg: float, attacker: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var agg := _proc_aggregate()
+	if agg.is_empty() or mob == null:
+		return
+	var ember := float(agg.get("ember", 0.0))
+	if ember > 0.0 and mob.has_method("apply_burn"):
+		mob.call("apply_burn", 2.0, ember, attacker)
+	var frost := float(agg.get("frostbite", 0.0))
+	if frost > 0.0 and mob.has_method("apply_slow"):
+		mob.call("apply_slow", 1.5, 1.0 - clampf(frost, 0.0, 0.9))
+	var shatter := float(agg.get("shatter", 0.0))
+	if shatter > 0.0 and mob.has_method("apply_slow"):
+		mob.call("apply_slow", 1.0, 1.0 - clampf(shatter, 0.0, 0.9))
+	var wb := float(agg.get("worldbreaker", 0.0))
+	if wb > 0.0:
+		for n in get_tree().get_nodes_in_group("mobs"):
+			if n != mob and n.get("alive") == true \
+					and (n as Node3D).global_position.distance_to(
+						(mob as Node3D).global_position) < 3.0:
+				n.call("take_damage", wb, attacker,
+					(mob as Node3D).global_position)
+	var zap := float(agg.get("stormcaller", 0.0)) \
+		+ float(agg.get("overcharge", 0.0))
+	if zap > 0.0:
+		var best: Node = null
+		var best_d := 8.0
+		for n in get_tree().get_nodes_in_group("mobs"):
+			if n == mob or n.get("alive") != true:
+				continue
+			var d := (n as Node3D).global_position.distance_to(
+				(mob as Node3D).global_position)
+			if d < best_d:
+				best_d = d
+				best = n
+		if best != null:
+			best.call("take_damage", zap, attacker,
+				(mob as Node3D).global_position)
+	var steal := float(agg.get("lifesteal", 0.0))
+	if steal > 0.0 and dmg > 0.0:
+		_proc_self_heal(attacker, dmg * steal)
+
+
+## Issue #284: on-kill affix procs (server-side).
+func proc_on_kill(mob: Node, attacker: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var agg := _proc_aggregate()
+	if agg.is_empty():
+		return
+	var harvest := float(agg.get("soul_harvest", 0.0))
+	if harvest > 0.0:
+		_proc_self_heal(attacker, harvest)
+	var feast := float(agg.get("bloodfeast", 0.0))
+	if feast > 0.0:
+		_proc_self_heal(attacker, 10.0)
+		_proc_self_buff(attacker, "damage", 1.0 + feast, 5.0)
+	var exec := float(agg.get("executioner", 0.0))
+	if exec > 0.0:
+		_proc_self_buff(attacker, "damage", 1.0 + exec, 4.0)
+	var det := float(agg.get("detonation", 0.0))
+	if det > 0.0 and mob != null:
+		for n in get_tree().get_nodes_in_group("mobs"):
+			if n != mob and n.get("alive") == true \
+					and (n as Node3D).global_position.distance_to(
+						(mob as Node3D).global_position) < 3.5:
+				n.call("take_damage", det, attacker,
+					(mob as Node3D).global_position)
+
+
+func _proc_self_heal(attacker: int, amount: float) -> void:
+	if attacker == int(multiplayer.get_unique_id()):
+		proc_heal(amount)
+	else:
+		rpc_id(attacker, "proc_heal", amount)
+
+
+@rpc("any_peer", "call_local")
+func proc_heal(amount: float) -> void:
+	if not is_multiplayer_authority():
+		return
+	heal(amount)
+
+
+func _proc_self_buff(attacker: int, stat: String, mult: float, dur: float) -> void:
+	if attacker == int(multiplayer.get_unique_id()):
+		proc_buff(stat, mult, dur)
+	else:
+		rpc_id(attacker, "proc_buff", stat, mult, dur)
+
+
+@rpc("any_peer", "call_local")
+func proc_buff(stat: String, mult: float, dur: float) -> void:
+	if not is_multiplayer_authority():
+		return
+	if not _buffs.has(stat):
+		_buffs[stat] = {"mult": 1.0, "until": 0.0}
+	_buffs[stat]["mult"] = mult
+	_buffs[stat]["until"] = Time.get_ticks_msec() / 1000.0 + dur
+
+
+## Issue #284: when-hit affix procs — authority-side (called
+## from take_damage). Returns the possibly-modified amount;
+## mirror_image can negate outright (returns 0). Thorns
+## reflects server-side by mob name (deterministic names).
+func proc_when_hit(amount: float, attacker_name: String) -> float:
+	var agg := _proc_aggregate()
+	if agg.is_empty():
+		return amount
+	var skin := float(agg.get("bulwark_skin", 0.0))
+	if skin > 0.0:
+		amount *= 1.0 - clampf(skin, 0.0, 0.75)
+	var mirror := float(agg.get("mirror_image", 0.0))
+	if mirror > 0.0 and randf() < clampf(mirror, 0.0, 0.9):
+		return 0.0
+	var thorns := float(agg.get("thorns", 0.0))
+	if thorns > 0.0 and attacker_name != "" and amount > 0.0:
+		if multiplayer.is_server():
+			srv_thorns(attacker_name, amount * thorns,
+				int(multiplayer.get_unique_id()))
+		else:
+			rpc_id(NetworkManager.server_peer_id, "srv_thorns",
+				attacker_name, amount * thorns,
+				int(multiplayer.get_unique_id()))
+	return amount
+
+
+@rpc("any_peer", "call_local")
+func srv_thorns(mob_name: String, dmg: float, attacker: int) -> void:
+	if not multiplayer.is_server():
+		return
+	for n in get_tree().get_nodes_in_group("mobs"):
+		if n.name == mob_name and n.get("alive") == true:
+			n.call("take_damage", dmg, attacker, global_position)
+			return
+
+
+## Issue #284: crit bonus from the deadeye affix (the
+## unseen-crit site multiplies by this).
+func proc_crit_bonus() -> float:
+	return 1.0 + float(_proc_aggregate().get("deadeye", 0.0))
+
+
+## Issue #284: lottery items owned anywhere (inventory +
+## equipped — the reroll risk input, ruling 10).
+func owned_lottery_count() -> int:
+	var n := 0
+	for entry in inventory:
+		var rec: Dictionary = entry.get("proc", {})
+		if bool(rec.get("lottery", false)):
+			n += 1
+	return n
+
+
+## Issue #284: the last reroll outcome line (the loud
+## announcement the HUD showed; the suite asserts on it).
+var last_reroll_announce := ""
+
+
+## Issue #284 (spec §5): reroll a lottery item. Odds from
+## the owned count, gold cost by rarity — both computed
+## here and shown by the HUD confirm before this is called.
+## Destruction is loud: toast + announce + the entry goes.
+## Returns {ok, destroyed, reason}.
+func reroll_proc_item(index: int, swap: bool) -> Dictionary:
+	if not is_multiplayer_authority():
+		return {"ok": false, "reason": "not_authority"}
+	if index < 0 or index >= inventory.size():
+		return {"ok": false, "reason": "no_item"}
+	var entry: Dictionary = inventory[index]
+	var rec: Dictionary = entry.get("proc", {})
+	if rec.is_empty() or not bool(rec.get("lottery", false)):
+		return {"ok": false, "reason": "not_lottery"}
+	var cost := ProcItems.reroll_cost(int(rec.get("rarity", 0)), swap)
+	if supermarket_cash < cost:
+		return {"ok": false, "reason": "no_gold"}
+	supermarket_cash -= cost
+	var odds := ProcItems.reroll_odds(owned_lottery_count())
+	var disp := entry_display_name(entry)
+	if randf() < odds:
+		# Destroyed — announced, never silent (Jesse's red line).
+		inventory.remove_at(index)
+		_recalc_stats()
+		last_reroll_announce = "REROLL FAILED — %s was destroyed! (%d%% risk)" % [
+			disp, int(round(odds * 100.0))]
+		if hud != null:
+			hud.show_toast(last_reroll_announce)
+			hud.refresh_inventory(self)
+			hud.refresh_loadout(self)
+		AudioManager.sfx("ui_error")
+		return {"ok": true, "destroyed": true}
+	var affixes: Array = rec.get("affixes", [])
+	if affixes.is_empty():
+		return {"ok": false, "reason": "no_affixes"}
+	var ai := randi() % affixes.size()
+	entry["proc"] = ProcItems.reroll_record(rec, ai, swap, randi())
+	_recalc_stats()
+	last_reroll_announce = "Rerolled: %s" % entry_display_name(entry)
+	if hud != null:
+		hud.show_toast(last_reroll_announce)
+		hud.refresh_inventory(self)
+		hud.refresh_loadout(self)
+	return {"ok": true, "destroyed": false}
+
+
 ## Pickup sound pitched by rarity. Returns true for rare+ finds (caller shows
 ## a special toast after the normal pickup message).
 func _pickup_feedback(item: ItemData) -> bool:
@@ -7076,6 +7404,11 @@ func take_damage(amount: float, attacker_name: String = "") -> void:
 				break
 	# Barnacle Bulwark (issue #102): wave-counted damage reduction.
 	amount *= _buff_mult("defense")
+	# Issue #284: when-hit affix procs (bulwark skin,
+	# mirror image, thorns) — authority-side.
+	amount = proc_when_hit(amount, attacker_name)
+	if amount <= 0.0:
+		return
 	# Remember who hit us so the death screen can name the killer.
 	if not attacker_name.is_empty():
 		run_death_cause = attacker_name
@@ -7603,9 +7936,16 @@ func get_state() -> Dictionary:
 			# Issue #104 Phase 1: persist the equip marker as "slot".
 			# Issue #113 Phase 1: persist the stack's upgrade level
 			# (additive known key; old saves without it read as 0).
-			inv.append({"id": item.id, "count": int(entry["count"]),
+			var saved := {"id": item.id, "count": int(entry["count"]),
 				"slot": _entry_equipped_slot(entry),
-				"upgrade_level": int(entry.get("upgrade_level", 0))})
+				"upgrade_level": int(entry.get("upgrade_level", 0))}
+			# Issue #284: a procedural entry carries its record
+			# under an additive "proc" key — handmade entries
+			# stay byte-identical to today (pin ii).
+			var rec: Dictionary = entry.get("proc", {})
+			if not rec.is_empty():
+				saved["proc"] = rec.duplicate(true)
+			inv.append(saved)
 	var state := {
 		"level": level,
 		"xp": xp,
@@ -7740,10 +8080,17 @@ func apply_state(s: Dictionary) -> void:
 						and not claimed.has(want):
 					marker = want
 					claimed[want] = true
-			inventory.append({"item": item, "count": maxi(1, int(e.get("count", 1))),
+			var restored := {"item": item, "count": maxi(1, int(e.get("count", 1))),
 				"equipped_slot": marker,
 				# Issue #113 Phase 1: upgrade level (absent in old saves = 0).
-				"upgrade_level": clampi(int(e.get("upgrade_level", 0)), 0, UPGRADE_LEVEL_CAP)})
+				"upgrade_level": clampi(int(e.get("upgrade_level", 0)), 0, UPGRADE_LEVEL_CAP)}
+			# Issue #284: restore the procedural record (never
+			# stacks — count pinned to 1).
+			var rec: Dictionary = e.get("proc", {})
+			if rec is Dictionary and str(rec.get("kind", "")) == "proc":
+				restored["proc"] = rec.duplicate(true)
+				restored["count"] = 1
+			inventory.append(restored)
 		else:
 			# Issue #111 minor 1: the id no longer resolves (item removed
 			# or renamed between versions, DLC absent). The stack is
@@ -7859,7 +8206,7 @@ func _emit_snapshot(delta: float) -> void:
 		# Issue #133: never fire into a dead peer (the Oct 14 spam
 		# site — 10 Hz of not-connected errors after the host died).
 		if _mp_peer_connected():
-			rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"))
+			rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"), equipped_proc)
 
 
 ## Issue #164 (parts A + C): a puppet's presentation follows its
@@ -7883,7 +8230,7 @@ func _refresh_puppet_presentation() -> void:
 
 
 @rpc("any_peer", "call_local", "unreliable")
-func push_snapshot(pos: Vector3, hp_v: float, lvl: int, alive_v: bool, yaw_v: float, eq_ids: Dictionary = {}, rod_out_v: bool = false, max_hp_v: float = 0.0, downed_v: bool = false, pool_frac_v: float = 0.0, atk_spd_v: float = 0.0) -> void:
+func push_snapshot(pos: Vector3, hp_v: float, lvl: int, alive_v: bool, yaw_v: float, eq_ids: Dictionary = {}, rod_out_v: bool = false, max_hp_v: float = 0.0, downed_v: bool = false, pool_frac_v: float = 0.0, atk_spd_v: float = 0.0, eq_proc: Dictionary = {}) -> void:
 	if is_multiplayer_authority():
 		return
 	_remote_pos = pos
@@ -7922,6 +8269,9 @@ func push_snapshot(pos: Vector3, hp_v: float, lvl: int, alive_v: bool, yaw_v: fl
 	if eq_ids != equipped_ids:
 		equipped_ids = eq_ids.duplicate()
 		_refresh_held_props()
+	# Issue #284: equipped proc records ride the snapshot.
+	if eq_proc != equipped_proc:
+		equipped_proc = eq_proc.duplicate(true)
 	if rod_out_v != rod_out:
 		rod_out = rod_out_v
 		_refresh_held_props()

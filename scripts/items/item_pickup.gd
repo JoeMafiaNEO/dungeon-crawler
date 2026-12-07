@@ -8,6 +8,10 @@ const LIFETIME := 30.0
 const WARN_AT := 5.0
 
 var item: ItemData
+## Issue #284 (procedural items P1): the server-rolled
+## per-instance record this drop carries ({} = handmade).
+## item holds the record's base ItemData for icon/model.
+var proc_record: Dictionary = {}
 ## Issue #159: the server-allocated spawn id this node was named
 ## from (Dungeon._alloc_pickup_id). 0 = not spawned through the
 ## allocated path (scene-placed or test-built pickups).
@@ -44,12 +48,31 @@ func setup(p_item: ItemData) -> void:
 	item = p_item
 
 
+## Issue #284: a procedural drop carries its record; the
+## base item supplies icon/model/slot as usual.
+func setup_proc(record: Dictionary, p_item: ItemData) -> void:
+	proc_record = record.duplicate(true)
+	item = p_item
+
+
+## The rarity this drop presents as (record rarity for
+## procedural drops, base rarity otherwise).
+func _present_rarity() -> int:
+	if not proc_record.is_empty():
+		return int(proc_record.get("rarity", item.rarity))
+	return item.rarity
+
+
 func _ready() -> void:
 	if is_key:
 		$Label3D.text = "[E] Take Key"
 	else:
 		_refresh_label()
-		$Label3D.modulate = ItemData.rarity_color(item.rarity)
+		# Issue #284: lottery drops read gold before pickup.
+		if bool(proc_record.get("lottery", false)):
+			$Label3D.modulate = Color(1.0, 0.84, 0.25)
+		else:
+			$Label3D.modulate = ItemData.rarity_color(_present_rarity())
 	_build_visual()
 	_base_y = position.y
 
@@ -58,7 +81,11 @@ func _ready() -> void:
 func _refresh_label() -> void:
 	if item == null:
 		return
-	$Label3D.text = "[E] " + item.display_name + (" x%d" % count if count > 1 else "")
+	# Issue #284: a procedural drop labels its generated name.
+	var disp := item.display_name
+	if not proc_record.is_empty():
+		disp = ProcItems.name_for(proc_record, item.display_name)
+	$Label3D.text = "[E] " + disp + (" x%d" % count if count > 1 else "")
 
 
 const KEY_MODEL := "res://assets/models/kaykit/dungeon/key.glb"
@@ -100,20 +127,27 @@ func _build_visual() -> void:
 	_visual.name = "Model"
 	add_child(_visual)
 	var glow := OmniLight3D.new()
-	glow.light_color = ItemData.rarity_color(item.rarity)
-	glow.light_energy = 0.6 + float(item.rarity) * 0.5
-	glow.omni_range = 4.0 + float(item.rarity) * 1.5
+	# Issue #284: procedural drops present at record rarity;
+	# lottery drops glow gold (the jackpot tell, §7-lite —
+	# the full effects vocabulary is P4).
+	var pr := _present_rarity()
+	var is_lottery := bool(proc_record.get("lottery", false))
+	glow.light_color = Color(1.0, 0.84, 0.25) if is_lottery \
+		else ItemData.rarity_color(pr)
+	glow.light_energy = 0.6 + float(pr) * 0.5
+	glow.omni_range = 4.0 + float(pr) * 1.5
 	glow.position.y = 1.0
 	add_child(glow)
 	# Rare+ loot gets a sky beam so it can be spotted across the map.
-	if item.rarity >= ItemData.Rarity.RARE:
+	if pr >= ItemData.Rarity.RARE or is_lottery:
 		var beam := MeshInstance3D.new()
 		var cyl := CylinderMesh.new()
 		cyl.top_radius = 0.12
 		cyl.bottom_radius = 0.22
 		cyl.height = 8.0
 		var bmat := StandardMaterial3D.new()
-		var rc := ItemData.rarity_color(item.rarity)
+		var rc := Color(1.0, 0.84, 0.25) if is_lottery \
+			else ItemData.rarity_color(pr)
 		bmat.albedo_color = Color(rc.r, rc.g, rc.b, 0.35)
 		bmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		bmat.emission_enabled = true
@@ -282,8 +316,15 @@ func claim(claimer: int, expect_item_id: String = "", expect_count: int = -1) ->
 	if dungeon != null:
 		player_node = dungeon.get_player_node(claimer)
 	if player_node != null:
-		player_node.rpc_id(claimer, "receive_item", item.id, item.sell_value,
-			str(get_path()), count)
+		# Issue #284: a procedural drop grants the SERVER's
+		# record (never anything the client supplied — the
+		# claim only names the base id, cross-checked above).
+		if not proc_record.is_empty():
+			player_node.rpc_id(claimer, "receive_proc_item",
+				proc_record, str(get_path()), count)
+		else:
+			player_node.rpc_id(claimer, "receive_item", item.id, item.sell_value,
+				str(get_path()), count)
 		return true
 	# Nobody to grant to (the claimer vanished mid-claim): release.
 	claimed = false

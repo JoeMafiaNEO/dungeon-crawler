@@ -45,6 +45,13 @@ weight = 1.0
 script = ExtResource("1")
 item = ExtResource("11")
 weight = 0.3
+[sub_resource type="Resource" id="DropEntry_proc"]
+script = ExtResource("1")
+item = ExtResource("9")
+weight = 1.2
+proc = true
+profile = "boss_fire"
+
 [resource]
 script = ExtResource("2")
 id = "boss_boar"
@@ -56,7 +63,7 @@ attack_range = 2.2
 attack_cooldown = 1.5
 xp_reward = 150
 drop_chance = 1.0
-drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6"), SubResource("DropEntry_7")]
+drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6"), SubResource("DropEntry_7"), SubResource("DropEntry_proc")]
 frames = [ExtResource("3")]
 is_boss = true
 boss_title = "BRISTLEBACK, DIRE BOAR"

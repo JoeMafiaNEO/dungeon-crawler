@@ -5,6 +5,7 @@
 [ext_resource type="Texture2D" path="res://assets/sprites/skeleton.png" id="3"]
 [ext_resource type="Resource" path="res://data/items/masterwork_kit.tres" id="4"]
 [ext_resource type="Resource" path="res://data/items/upgrade_kit.tres" id="5"]
+[ext_resource type="Resource" path="res://data/items/iron_sword.tres" id="6"]
 
 [sub_resource type="Resource" id="DropEntry_1"]
 script = ExtResource("1")
@@ -15,6 +16,13 @@ weight = 2.0
 script = ExtResource("1")
 item = ExtResource("5")
 weight = 1.0
+
+[sub_resource type="Resource" id="DropEntry_proc"]
+script = ExtResource("1")
+item = ExtResource("6")
+weight = 1.0
+proc = true
+profile = "architect"
 
 [resource]
 script = ExtResource("2")
@@ -27,7 +35,7 @@ attack_range = 1.8
 attack_cooldown = 1.3
 xp_reward = 32
 drop_chance = 0.5
-drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2")]
+drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_proc")]
 frames = [ExtResource("3")]
 tint = Color(0.62, 0.62, 0.66, 1)
 loot_luck = 0.0

@@ -23,6 +23,13 @@ script = ExtResource("1")
 item = ExtResource("7")
 weight = 2.0
 
+[sub_resource type="Resource" id="DropEntry_proc"]
+script = ExtResource("1")
+item = ExtResource("5")
+weight = 0.8
+proc = true
+profile = "generic"
+
 [resource]
 script = ExtResource("2")
 id = "slime"
@@ -34,7 +41,7 @@ attack_range = 1.6
 attack_cooldown = 1.4
 xp_reward = 10
 drop_chance = 0.35
-drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3")]
+drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_proc")]
 frames = [ExtResource("3")]
 loot_luck = 0.0
 bonus_drops = 0
