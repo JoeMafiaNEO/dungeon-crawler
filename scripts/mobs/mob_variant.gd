@@ -35,7 +35,7 @@ const SPEED_RANGE := [0.9, 1.15]
 const MODIFIER_COUNTS := {0: 0, 1: 1, 2: 2}
 ## Theme weighting: a modifier whose theme matches the floor's
 ## theme family rolls at this multiple of its base weight
-## (§A2.4; Act 2 building weighting rides P5).
+## (§A2.4; Act 1 flavor + Act 2 building identity, #293).
 const THEME_WEIGHT_MULT := 4.0
 
 ## The starter modifier vocabulary (§A2.3), data-driven like

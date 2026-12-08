@@ -2513,6 +2513,19 @@ func _drop_and_reward(attacker: int) -> void:
 							str(fam_v) if fam_v != null else "")
 						if bp != "":
 							profile = bp
+					# Issue #293 (§A2.4): drops match the
+					# variant identity — a themed variant's
+					# proc drop carries its family into the
+					# roll ctx when the drop-table profile
+					# carries no theme of its own, so the
+					# affix pool leans the way the tell read.
+					# Identity only: no chance/quantity change.
+					var drop_theme := str(ProcItems.PROFILES
+						.get(profile, {}).get("theme", ""))
+					if drop_theme == "" and str(variant.get(
+							"theme", "")) in ["fire", "frost",
+							"storm"]:
+						drop_theme = str(variant["theme"])
 					var ctx := {
 						"cycle": Dungeon.loop_index_for(lvl) + 1,
 						"buildings": int(dungeon.call("danger_index")) \
@@ -2520,8 +2533,7 @@ func _drop_and_reward(attacker: int) -> void:
 						"depth": lvl,
 						"mob_id": data.id,
 						"profile": profile,
-						"theme": str(ProcItems.PROFILES.get(profile, {})
-							.get("theme", "")),
+						"theme": drop_theme,
 						"luck": luck,
 					}
 					var record := ProcItems.roll_record(randi(),

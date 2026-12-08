@@ -192,6 +192,7 @@ func _run() -> void:
 	_test_mob_status_rings_173()
 	_test_mob_conversion_286()
 	_test_mob_variety_292()
+	_test_building_variant_293()
 	_test_seed_tiering_155()
 	_test_focus_hygiene_156()
 	_test_weapon_model_coverage_113()
@@ -41072,3 +41073,160 @@ func _test_mob_variety_292() -> void:
 	_assert(float(ply.get("hp")) == 100.0, "292: a converted mob's arrow never damages a player")
 	holder.free()
 	print("[Playtest] Procedural mob variety (issue #292 P8) done.")
+
+
+## Issue #293 (P8 follow-up, §A2.4 pin viii): Act 2
+## building-theme weighting. A frost building's elites roll
+## frost-family modifiers at the weighted rate and their
+## drops match the identity — driven through the real
+## BuildingTheme identity, not a fabricated theme string.
+func _test_building_variant_293() -> void:
+	print("[Playtest] Building variant weighting (issue #293)...")
+	var BT = load("res://scripts/world/building_theme.gd")
+	var WorldGenRes = load("res://scripts/world/world_gen.gd")
+	var FloorGenRes = load("res://scripts/world/floor_gen.gd")
+	var MV = load("res://scripts/mobs/mob_variant.gd")
+	var ProcItemsRes = load("res://scripts/items/proc_items.gd")
+	var seed: int = WorldGenRes.WORLD_SEED
+	# Red-before gate: the unified family read must exist.
+	# On the unmodified tree _variant_ctx reads variant_theme
+	# ("" on synthesized floors), so the building identity
+	# never reaches the roll and elites roll unweighted.
+	var probe_theme = FloorGenRes.theme_for(
+		{"key": "0,0", "kind": "city", "floors": 3,
+		"theme_family": "frost"}, 0, 2, false)
+	if not probe_theme.has_method("variant_family"):
+		_assert(false, "293(viii) RED-BEFORE: no building identity reaches the variant ctx on the unmodified tree")
+		print("[Playtest] Building variant weighting (issue #293) done.")
+		return
+	# --- Seam unification: one family read -------------------
+	_assert(str(probe_theme.call("variant_family")) == "frost",
+		"293: a frost building floor reads frost for variants")
+	var district_theme = FloorGenRes.theme_for(
+		{"key": "0,0", "kind": "city", "floors": 3,
+		"theme_family": "city"}, 0, 2, false)
+	_assert(str(district_theme.call("variant_family")) == "",
+		"293: a district building rolls unthemed variants (no modifier family)")
+	var depths_theme = load("res://data/levels/theme_depths.tres")
+	_assert(str(depths_theme.call("variant_family")) == "frost"
+		and str(depths_theme.get("theme_family")) == "",
+		"293: Act 1 depths flavor stands, boss-pool family stays unstamped")
+	var village_theme = load("res://data/levels/theme_village.tres")
+	_assert(str(village_theme.call("variant_family")) == "",
+		"293: an unthemed Act 1 floor rolls unthemed variants")
+	# --- (viii) real frost building, weighted roll -----------
+	var city: Dictionary = {}
+	for gx in range(-6, 7):
+		for gz in range(-6, 7):
+			var st: Dictionary = WorldGenRes.settlement_in_cell(
+				seed, gx, gz)
+			if not st.is_empty() and str(st["kind"]) == "city":
+				city = st
+				break
+		if not city.is_empty():
+			break
+	_assert(not city.is_empty(), "293(viii): fixture city found")
+	var frost_key := ""
+	var frost_rec: Dictionary = {}
+	if not city.is_empty():
+		var ccen: Vector2 = city.get("center", Vector2.ZERO)
+		var ccx := int(floor(ccen.x
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		var ccz := int(floor(ccen.y
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		for cx in range(ccx - 3, ccx + 4):
+			for cz in range(ccz - 3, ccz + 4):
+				var chunk = WorldGenRes.generate_chunk(cx, cz, seed)
+				for b in chunk.buildings:
+					var wlx2 := cx * 16 + int(b[0])
+					var wlz2 := cz * 16 + int(b[1])
+					if str(BT.call("identity_for", wlx2,
+							wlz2).get("family", "")) != "frost":
+						continue
+					var k := "%d,%d" % [wlx2, wlz2]
+					var r: Dictionary = FloorGenRes.record_for(k)
+					if r.is_empty():
+						continue
+					frost_key = k
+					frost_rec = r
+					break
+				if frost_key != "":
+					break
+			if frost_key != "":
+				break
+	_assert(frost_key != "",
+		"293(viii): fixture frost building found")
+	if frost_key != "":
+		_assert(str(frost_rec.get("theme_family", "")) == "frost",
+			"293(viii): the record carries the frost identity")
+		var th = FloorGenRes.theme_for(frost_rec, 0, 2, false)
+		var family := str(th.call("variant_family"))
+		_assert(family == "frost",
+			"293(viii): building identity reaches the variant ctx")
+		var frost_ctx := {"theme": family, "top_floor": false,
+			"level": 1}
+		var plain_ctx := {"theme": "", "top_floor": false,
+			"level": 1}
+		var frost_hits := 0
+		var plain_hits := 0
+		for s in range(1, 401):
+			if bool(MV.call("has_modifier",
+					MV.call("roll", s, "slime", 1, frost_ctx),
+					"frostbound")):
+				frost_hits += 1
+			if bool(MV.call("has_modifier",
+					MV.call("roll", s, "slime", 1, plain_ctx),
+					"frostbound")):
+				plain_hits += 1
+		_assert(frost_hits > plain_hits * 3 / 2,
+			"293(viii): frost building elites roll Frostbound at the weighted rate (%d > %d of 400)" % [frost_hits, plain_hits])
+		var rec: Dictionary = MV.call("roll", 4471, "slime", 1,
+			frost_ctx)
+		_assert(str(rec.get("theme", "")) == "frost",
+			"293(viii): the variant record carries the building family")
+	# --- (viii) drops match identity -------------------------
+	var drop_frost := 0
+	var drop_plain := 0
+	for s in range(1, 301):
+		for themed in [true, false]:
+			var drec: Dictionary = ProcItemsRes.roll_record(s,
+				"iron_sword", 3, {"profile": "generic",
+				"luck": 0.0, "cycle": 1, "buildings": 0,
+				"depth": 1, "mob_id": "slime",
+				"theme": "frost" if themed else ""})
+			for a in drec.get("affixes", []):
+				var d: Dictionary = ProcItemsRes.affix_def(
+					str(a["id"]))
+				if str(d.get("theme", "")) == "frost":
+					if themed:
+						drop_frost += 1
+					else:
+						drop_plain += 1
+	_assert(drop_frost > drop_plain * 3 / 2,
+		"293(viii): drops match identity, frost affixes lean weighted (%d > %d)" % [drop_frost, drop_plain])
+	# Boss-pool filter intact: a boss profile still draws
+	# only its theme even with a foreign ctx theme.
+	var boss_rec: Dictionary = ProcItemsRes.roll_record(424242,
+		"iron_sword", 4, {"profile": "boss_frost", "luck": 100.0,
+		"cycle": 1, "buildings": 0, "depth": 3,
+		"mob_id": "boss_boar", "theme": "fire"})
+	var boss_all_frost := not (boss_rec.get("affixes", []) as Array).is_empty()
+	for a in boss_rec.get("affixes", []):
+		var bd: Dictionary = ProcItemsRes.affix_def(str(a["id"]))
+		if str(bd.get("theme", "")) != "frost":
+			boss_all_frost = false
+	_assert(boss_all_frost,
+		"293: the boss theme pool filter is unchanged by the ctx lean")
+	# --- True building-top mini-boss gate --------------------
+	var dungeon_src := FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(dungeon_src.contains("building_floors - 1")
+		and not dungeon_src.contains("floor_index >= 2"),
+		"293: mini-boss gate reads true building top, not the depth approximation")
+	_assert(dungeon_src.contains("variant_family()"),
+		"293: the variant ctx reads the unified family seam")
+	var mob_src := FileAccess.get_file_as_string(
+		"res://scripts/mobs/mob.gd")
+	_assert(mob_src.contains("drop_theme"),
+		"293(viii): the drop ctx carries the variant identity")
+	print("[Playtest] Building variant weighting (issue #293) done.")

@@ -208,10 +208,16 @@ static func lottery_chance(luck: float) -> float:
 ## Boss-theme profiles draw lottery affixes only from their
 ## theme pool (pin vi); flavor profiles weight their
 ## class-flavored affixes up, with rare off-theme surprises.
-static func _pool_for(profile: String, lottery: bool) -> Array:
+## Issue #293 (§A2.4): a ctx theme with no profile theme
+## (a themed variant's drop) weights that family's affixes
+## up the same way — weighting, never a separate table;
+## the boss-profile filter above is unchanged.
+static func _pool_for(profile: String, lottery: bool,
+		ctx_theme: String = "") -> Array:
 	var prof: Dictionary = PROFILES.get(profile, PROFILES["generic"])
 	var theme := str(prof.get("theme", ""))
 	var flavor := str(prof.get("flavor", ""))
+	var lean := ctx_theme if theme == "" else ""
 	var out: Array = []
 	for a in AFFIXES:
 		var lot := bool(a.get("lottery_only", false))
@@ -224,6 +230,8 @@ static func _pool_for(profile: String, lottery: bool) -> Array:
 		var w := 1.0
 		if flavor != "" and str(a.get("flavor", "")) == flavor:
 			w = 4.0
+		if lean != "" and str(a.get("theme", "")) == lean:
+			w = maxf(w, 4.0)
 		out.append({"def": a, "weight": w})
 	return out
 
@@ -268,9 +276,11 @@ static func roll_record(seed: int, base_id: String, rarity: int,
 	var picked: Array = []
 	for i in count:
 		var want_lottery := lottery and i == count - 1
-		var pool := _pool_for(profile, want_lottery)
+		var pool := _pool_for(profile, want_lottery,
+			str(ctx.get("theme", "")))
 		if pool.is_empty():
-			pool = _pool_for(profile, false)
+			pool = _pool_for(profile, false,
+				str(ctx.get("theme", "")))
 			want_lottery = false
 		var def := _pick_weighted(rng, pool, picked)
 		if def.is_empty():

@@ -1095,6 +1095,12 @@ enum WaveState { INTERMISSION, ACTIVE, CLEARED }
 
 var theme: LevelTheme
 var level_number := 1
+## Issue #293: the current building's floor count, stamped
+## in _ready from the building record (0 = not in a
+## building). The variant ctx's true-top read compares
+## floor_index against it — mini-bosses seat on the actual
+## top floor, not a depth approximation.
+var building_floors := 0
 ## Issue #202 (the P3 interface): _build_environment publishes its
 ## products here — the WorldEnvironment node (also findable by its
 ## stable name "WorldEnvironment") and the Environment resource
@@ -1349,6 +1355,7 @@ func _ready() -> void:
 		# game's ordinary level machinery, un-forked: same
 		# layout, waves, objectives and loot.
 		var frec := Act2FloorGen.record_for(floor_key, home_anchor)
+		building_floors = int(frec.get("floors", 0))
 		theme = Act2FloorGen.theme_for(frec, floor_index,
 			danger_index(),
 			Act2FloorGen.is_home_key(floor_key, home_anchor))
@@ -3836,20 +3843,22 @@ func _roll_variant(data: MobData, elite: bool, champion: bool) -> Dictionary:
 	return MobVariant.roll(_server_rng.randi(), data.id, tier, _variant_ctx())
 
 
-## Issue #292 P8: the roll context — Act 1 floor flavor from
-## the LevelTheme's variant_theme family ("" = unthemed),
-## top-floor gate for named mini-bosses, and level depth.
-## Act 2 building-theme weighting is HELD until P5 lands
-## (§A2.4) — no identity function is invented here; the
-## top-floor read below is what is reachable today: the final
-## wave of an Act 1 floor, or an Act 2 building floor at
-## depth >= 2 (true building-top identity rides P5).
+## Issue #292 P8 + #293 follow-up (§A2.4): the roll
+## context — the theme family from the ONE variant read
+## (LevelTheme.variant_family: the P5 building identity on
+## Act 2 floors, the authored flavor on Act 1 floors,
+## "" = unthemed), the top-floor gate for named
+## mini-bosses, and level depth. The top read is true
+## building-top identity now that P5 landed: the final
+## wave of an Act 1 floor, or the building's actual top
+## floor (floor_index == building_floors - 1).
 func _variant_ctx() -> Dictionary:
 	var family := ""
 	if theme != null:
-		family = theme.variant_theme
+		family = theme.variant_family()
 	var top_floor := wave >= TOTAL_WAVES
-	if act2_context == "building" and floor_index >= 2:
+	if floor_active() and building_floors > 0 \
+			and floor_index >= building_floors - 1:
 		top_floor = true
 	return {"theme": family, "top_floor": top_floor, "level": level_number}
 
