@@ -8,6 +8,32 @@ extends Node
 ##   #209): sort ascending, score = clear seconds, created on
 ##   a building's first posted clear and named by its
 ##   anchor-lot key ("bld_" + key.replace(",", "_")).
+## Aggregate boards (issue #291, procedural-items P7):
+##   fastest_building_clear — ascending, score = fastest
+##     full-building clear seconds (posts beside the
+##     per-building board on the same clear)
+##   fastest_boss_kill — ascending, score = fastest boss
+##     kill seconds, spawn to death, all theme bosses
+##   most_buildings_cleared — DESCENDING, score = the
+##     menu's buildings-cleared figure (highest across
+##     revealed saves)
+## Details payloads carry the ported flag in slot 4 on
+## every board that carries details (building boards:
+## [floors, party, danger, layout, ported]; boss:
+## [is_apex, party, danger, layout, ported]; count:
+## [0, 0, 0, layout, ported]). The flag stamps per-peer
+## at post time from local_build_ported: it describes the
+## posting player's own build, so a ported client in a
+## fresh host's game still posts flagged, and a "fresh
+## builds only" host's times post unflagged. Boards are
+## never split by ported state (spec fork 8, ruled).
+##
+## Honor-system stance (recorded, spec section 11): Steam
+## leaderboards trust the client by default — solo times
+## are honor-system. The ported flag records the
+## distinction; no validation layer is built on top of a
+## service that does not provide one.
+##
 ## Every Steam call is guarded by SteamManager.initialized: offline or
 ## no-Steam skips silently and the local best (DailyRun.record_attempt)
 ## keeps working. Uploads use keep_best so a player's top score stands.
@@ -24,6 +50,9 @@ signal entries_updated(board_name: String)
 
 const BOARD_DEPTH := "daily_depth"
 const BOARD_SPEED := "daily_speed"
+const BOARD_FASTEST_BUILDING := "fastest_building_clear"
+const BOARD_FASTEST_BOSS := "fastest_boss_kill"
+const BOARD_MOST_BUILDINGS := "most_buildings_cleared"
 const MAX_ENTRIES := 10
 ## Issue #209 section 5: details slot 3. Bump when any
 ## WorldGen / BuildingGen / FloorGen output changes for the
@@ -38,10 +67,21 @@ var _board_configs: Dictionary = {}
 ## board_name -> Steam leaderboard handle (int). Empty until found.
 var _handles: Dictionary = {}
 ## board_name -> Array of entry dicts {rank, name, score, is_player, details}.
-var _cache: Dictionary = {BOARD_DEPTH: [], BOARD_SPEED: []}
+var _cache: Dictionary = {BOARD_DEPTH: [], BOARD_SPEED: [],
+	BOARD_FASTEST_BUILDING: [], BOARD_FASTEST_BOSS: [],
+	BOARD_MOST_BUILDINGS: []}
 ## Uploads requested before their board resolved:
 ## [board_name, score, details] triples.
 var _pending_uploads: Array = []
+
+## Issue #291: whether the local player's current build
+## was ported from another mode (spec section 10). P6's
+## character record is the source; until it lands no
+## build can cross modes, so false is the truthful
+## default. P6 WIRING POINT: set this when a ported
+## character enters a session (clear it for a fresh one)
+## — the flag stamps from here at post time.
+var local_build_ported := false
 
 
 static func depth_score(cycle: int, level: int) -> int:
@@ -61,6 +101,45 @@ static func board_name_for(building_key: String) -> String:
 	return "bld_" + building_key.replace(",", "_")
 
 
+## Issue #291: stamp the ported flag into details slot 4.
+## Pure: returns a copy, pads short payloads with zeros,
+## never mutates the server-authored tuple.
+static func details_with_ported(details: Array,
+		ported: bool) -> Array:
+	var out := details.duplicate()
+	while out.size() < 5:
+		out.append(0)
+	out[4] = 1 if ported else 0
+	return out
+
+
+## Issue #291: the posts a building clear makes — the
+## per-building board and the aggregate fastest board,
+## same seconds, same stamped details. Pure planner: the
+## announce handler uploads exactly this list.
+static func building_clear_posts(board_name: String,
+		seconds: int, details: Array, ported: bool) -> Array:
+	var stamped := details_with_ported(details, ported)
+	return [[board_name, seconds, stamped],
+		[BOARD_FASTEST_BUILDING, seconds, stamped]]
+
+
+## Issue #291: a boss kill's post. Details keep is_apex
+## in slot 0 so every posted time stays interpretable.
+static func boss_kill_post(seconds: int, is_apex: bool,
+		party: int, danger: int, ported: bool) -> Array:
+	return [BOARD_FASTEST_BOSS, seconds,
+		details_with_ported([1 if is_apex else 0, party,
+			danger, LAYOUT_VERSION], ported)]
+
+
+## Issue #291: the buildings-cleared count post.
+static func buildings_count_post(count: int,
+		ported: bool) -> Array:
+	return [BOARD_MOST_BUILDINGS, count,
+		details_with_ported([0, 0, 0, LAYOUT_VERSION], ported)]
+
+
 func _steam_manager() -> Node:
 	return get_node_or_null("/root/SteamManager")
 
@@ -76,14 +155,25 @@ func _steam_id() -> int:
 
 
 func _register_defaults() -> void:
-	if _board_configs.has(BOARD_DEPTH):
-		return
-	_board_configs[BOARD_DEPTH] = {
-		"sort": Steam.LEADERBOARD_SORT_METHOD_DESCENDING,
-		"display": Steam.LEADERBOARD_DISPLAY_TYPE_NUMERIC}
-	_board_configs[BOARD_SPEED] = {
-		"sort": Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
-		"display": Steam.LEADERBOARD_DISPLAY_TYPE_NUMERIC}
+	# Issue #291: the aggregate boards pre-register here
+	# with their true sorts — ensure_board defaults unknown
+	# boards to ascending, and most_buildings_cleared
+	# descends. A wrong-sort Steam board is forever.
+	var defaults := {
+		BOARD_DEPTH: Steam.LEADERBOARD_SORT_METHOD_DESCENDING,
+		BOARD_SPEED: Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		BOARD_FASTEST_BUILDING:
+			Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		BOARD_FASTEST_BOSS:
+			Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		BOARD_MOST_BUILDINGS:
+			Steam.LEADERBOARD_SORT_METHOD_DESCENDING,
+	}
+	for board in defaults:
+		if not _board_configs.has(board):
+			_board_configs[board] = {
+				"sort": defaults[board],
+				"display": Steam.LEADERBOARD_DISPLAY_TYPE_NUMERIC}
 
 
 func _ready() -> void:
@@ -248,6 +338,8 @@ func player_best(board_name: String) -> int:
 static func format_score(board_name: String, score: int) -> String:
 	if board_name == BOARD_DEPTH:
 		return "Cycle %d · Lv %d" % [score / 100000, score % 100000]
+	if board_name == BOARD_MOST_BUILDINGS:
+		return str(score)
 	var m := score / 60
 	var s := score % 60
 	return "%d:%02d" % [m, s]

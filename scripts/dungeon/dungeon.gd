@@ -348,6 +348,37 @@ static func attempt_elapsed_seconds(now_msec: int) -> int:
 	return int((now_msec - attempt_start_msec) / 1000)
 
 
+## Issue #291: the boss-kill timer — server-only state in
+## the attempt timer's shape. Stamped when a theme boss
+## spawns (final wave or apex arena), read at its death
+## for the fastest_boss_kill board; cleared on street
+## entry, building exit, and continue (the attempt
+## lifecycle), so a stale stamp never posts.
+static var boss_spawn_msec := 0
+static var boss_is_apex := false
+
+
+## Start (or restart) the boss clock at a boss spawn.
+static func boss_timer_begin(now_msec: int, apex: bool) -> void:
+	boss_spawn_msec = now_msec
+	boss_is_apex = apex
+
+
+## Abandon the boss clock with no post.
+static func boss_timer_clear() -> void:
+	boss_spawn_msec = 0
+	boss_is_apex = false
+
+
+## Seconds since the boss spawned, read against an
+## injected clock (the seam the #291 pins drive); -1 when
+## no boss is timed.
+static func boss_elapsed_seconds(now_msec: int) -> int:
+	if boss_spawn_msec == 0:
+		return -1
+	return int((now_msec - boss_spawn_msec) / 1000)
+
+
 static func floor_active() -> bool:
 	return floor_key != ""
 
@@ -2252,6 +2283,7 @@ func _process(delta: float) -> void:
 		else:
 			_process_waves(delta)
 			_check_apex_boss_kill()
+			_check_boss_kill_time()
 	if _local_hud != null:
 		_local_hud.set_wave(wave_info)
 		if is_supermarket:
@@ -3459,6 +3491,40 @@ func _check_apex_boss_kill() -> void:
 		rpc("complete_level_objective")
 
 
+## Issue #291: fastest boss kill — the server death poll
+## beside the apex check, covering every theme boss. On
+## the timed boss's death the elapsed seconds broadcast;
+## every peer posts under its own account (the
+## announce_building_cleared shape).
+func _check_boss_kill_time() -> void:
+	if not multiplayer.is_server() or boss_spawn_msec == 0:
+		return
+	if _boss != null and is_instance_valid(_boss) \
+			and bool(_boss.get("alive")):
+		return
+	var secs := boss_elapsed_seconds(Time.get_ticks_msec())
+	var apex := boss_is_apex
+	boss_timer_clear()
+	if secs < 0:
+		return
+	rpc("announce_boss_killed", secs, apex,
+		maxi(1, multiplayer.get_peers().size() + 1),
+		danger_index())
+
+
+## Issue #291: a boss died; every peer posts the
+## server-authored kill time under its own account, the
+## ported flag stamped from its own build.
+@rpc("any_peer", "call_local")
+func announce_boss_killed(seconds: int, apex: bool,
+		party: int, danger: int) -> void:
+	if multiplayer.get_remote_sender_id() not in [0, 1]:
+		return
+	var post := Leaderboard.boss_kill_post(seconds, apex,
+		party, danger, Leaderboard.local_build_ported)
+	Leaderboard.upload_score(post[0], post[1], post[2])
+
+
 ## Each peer records the apex kill in their own profile + toast (server RPC).
 @rpc("any_peer", "call_local")
 func record_apex_kill(apex_mob_id: String) -> void:
@@ -3727,6 +3793,10 @@ func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0
 	$Mobs.add_child(m)
 	if data.is_boss:
 		_boss = m
+		# Issue #291: the server stamps the boss clock at
+		# spawn (every theme boss, final wave or apex).
+		if multiplayer.is_server():
+			boss_timer_begin(Time.get_ticks_msec(), is_apex)
 		rpc("announce_text", "WARNING: %s" % [data.boss_title])
 		if _local_hud != null:
 			_local_hud.show_boss_card(data.boss_title)
@@ -4366,6 +4436,7 @@ func sync_floor_cleared(key: String, f: int) -> void:
 				"seconds": secs, "details": details}
 			attempt_clear()
 			rpc("announce_building_cleared", key, secs, details)
+	var counted_before := buildings_cleared
 	var rec := Act2FloorGen.record_for(key, home_anchor)
 	var floors := int(rec.get("floors", 0))
 	if floors > 0 and Act2FloorGen.lowest_uncleared(mask, floors) \
@@ -4383,6 +4454,10 @@ func sync_floor_cleared(key: String, f: int) -> void:
 		run["act2"] = act2_record()
 		run["world_time"] = world_time
 		SaveManager.save_run(run, mode, slot)
+	# Issue #291: the count moved and is persisted — every
+	# peer posts its own most-buildings figure.
+	if buildings_cleared > counted_before:
+		rpc("post_buildings_count")
 
 
 ## Issue #209 section 3: a building attempt completed.
@@ -4397,9 +4472,29 @@ func announce_building_cleared(key: String, seconds: int,
 	if multiplayer.get_remote_sender_id() not in [0, 1]:
 		return
 	var board := Leaderboard.board_name_for(key)
-	Leaderboard.upload_building(board, seconds, details)
+	# Issue #291: the per-building board and the aggregate
+	# fastest board post together, the ported flag stamped
+	# from this peer's own build.
+	for post in Leaderboard.building_clear_posts(board,
+			seconds, details, Leaderboard.local_build_ported):
+		Leaderboard.upload_score(post[0], post[1], post[2])
 	announce_text("Building cleared in "
 		+ Leaderboard.format_score(board, seconds), "clear")
+
+
+## Issue #291: the buildings-cleared count moved; every
+## peer posts its own figure (the menu's max across
+## revealed saves) under its own account.
+@rpc("any_peer", "call_local")
+func post_buildings_count() -> void:
+	if multiplayer.get_remote_sender_id() not in [0, 1]:
+		return
+	var count := SaveManager.max_buildings_cleared()
+	if count < 0:
+		return
+	var post := Leaderboard.buildings_count_post(count,
+		Leaderboard.local_build_ported)
+	Leaderboard.upload_score(post[0], post[1], post[2])
 
 
 ## Server-origin, idempotent (the #135 discipline): a forged or

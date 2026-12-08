@@ -137,6 +137,7 @@ func _run() -> void:
 	_test_facades_208()
 	_test_floors_205()
 	_test_building_boards_209()
+	_test_leaderboard_p7_291()
 	_test_ai_director()
 	_test_downed_marker()
 	_test_dash_flash_separate()
@@ -14270,7 +14271,7 @@ func _test_building_boards_209() -> void:
 			"get_remote_sender_id() not in [0, 1]"),
 		"209: the completion announce is server-origin guarded")
 	_assert(_source_has(dun_src, "announce_building_cleared",
-			"upload_building"),
+			"upload_score"),
 		"209: every peer's handler posts under its own account")
 	var trig_src := FileAccess.get_file_as_string(
 		"res://scripts/world/transfer_trigger.gd")
@@ -14278,6 +14279,169 @@ func _test_building_boards_209() -> void:
 			"load_floor\", building_key, 0, true"),
 		"209: Enter building runs the existing transfer")
 	print("[Playtest] Building boards test done.")
+
+
+func _test_leaderboard_p7_291() -> void:
+	print("[Playtest] Leaderboards reconciliation P7 (issue #291)...")
+	var LBScript = load("res://scripts/autoload/leaderboard.gd")
+	var lb: Node = root.get_node_or_null("Leaderboard")
+	_assert(lb != null, "291: Leaderboard autoload exists")
+
+	# 1. AGGREGATE BOARD IDENTITY + SORTS (spec section 11;
+	# fork 7 ruled): named fixed boards. Fastest boards
+	# ascend; most-buildings DESCENDS and must be
+	# pre-registered — ensure_board defaults unknown boards
+	# to ascending, and a wrong-sort Steam board is forever.
+	_assert(str(LBScript.get("BOARD_FASTEST_BUILDING"))
+			== "fastest_building_clear",
+		"291: fastest building board name")
+	_assert(str(LBScript.get("BOARD_FASTEST_BOSS"))
+			== "fastest_boss_kill",
+		"291: fastest boss board name")
+	_assert(str(LBScript.get("BOARD_MOST_BUILDINGS"))
+			== "most_buildings_cleared",
+		"291: most buildings board name")
+	lb.call("_register_defaults")
+	var cfgs291: Dictionary = lb.get("_board_configs")
+	_assert(int((cfgs291.get("fastest_building_clear", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		"291: fastest building sorts ascending")
+	_assert(int((cfgs291.get("fastest_boss_kill", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		"291: fastest boss sorts ascending")
+	_assert(int((cfgs291.get("most_buildings_cleared", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_DESCENDING,
+		"291: most buildings sorts descending (pre-registered)")
+	# Pin (ii): the daily pair is unchanged.
+	_assert(int((cfgs291.get("daily_depth", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_DESCENDING,
+		"291: daily_depth still descends (unchanged)")
+	_assert(int((cfgs291.get("daily_speed", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		"291: daily_speed still ascends (unchanged)")
+	_assert(LBScript.format_score("most_buildings_cleared", 7) == "7",
+		"291: the count board formats as a plain count")
+	_assert(LBScript.format_score("fastest_boss_kill", 95) == "1:35",
+		"291: the boss board formats as m:ss")
+
+	# 2. THE PORTED FLAG (spec section 11; fork 8 ruled):
+	# details slot 4, stamped per-peer at post time from
+	# the local build's state. Red-before: no flag exists.
+	_assert("local_build_ported" in lb,
+		"291: the ported-state seam exists")
+	_assert(lb.has_method("details_with_ported"),
+		"291: details_with_ported exists")
+	_assert(lb.has_method("building_clear_posts"),
+		"291: building_clear_posts planner exists")
+	_assert(lb.has_method("boss_kill_post"),
+		"291: boss_kill_post planner exists")
+	_assert(lb.has_method("buildings_count_post"),
+		"291: buildings_count_post planner exists")
+	if "local_build_ported" in lb:
+		_assert(bool(lb.get("local_build_ported")) == false,
+			"291: fresh by default (pre-P6 no build can be ported)")
+	if lb.has_method("details_with_ported"):
+		_assert(lb.call("details_with_ported", [2, 1, 4, 1], true)
+				== [2, 1, 4, 1, 1],
+			"291: a ported clear posts with the flag set (slot 4)")
+		_assert(lb.call("details_with_ported", [2, 1, 4, 1], false)
+				== [2, 1, 4, 1, 0],
+			"291: a fresh clear posts without the flag")
+		var src291 := [2, 1, 4, 1]
+		lb.call("details_with_ported", src291, true)
+		_assert(src291 == [2, 1, 4, 1],
+			"291: stamping does not mutate the server tuple")
+		_assert(lb.call("details_with_ported", [1], true)
+				== [1, 0, 0, 0, 1],
+			"291: short payloads pad to the flag slot")
+	# Pin (i) through the posting planner — the exact posts
+	# the announce handler uploads, driven by the seam.
+	if "local_build_ported" in lb \
+			and lb.has_method("building_clear_posts"):
+		lb.set("local_build_ported", true)
+		var posts291: Array = lb.call("building_clear_posts",
+			"bld_-128_42", 272, [2, 1, 4, 1],
+			bool(lb.get("local_build_ported")))
+		_assert(posts291 == [["bld_-128_42", 272, [2, 1, 4, 1, 1]],
+				["fastest_building_clear", 272, [2, 1, 4, 1, 1]]],
+			"291: a ported-build clear posts flagged to both boards")
+		lb.set("local_build_ported", false)
+		posts291 = lb.call("building_clear_posts",
+			"bld_-128_42", 272, [2, 1, 4, 1],
+			bool(lb.get("local_build_ported")))
+		_assert(posts291 == [["bld_-128_42", 272, [2, 1, 4, 1, 0]],
+				["fastest_building_clear", 272, [2, 1, 4, 1, 0]]],
+			"291: a fresh-build clear posts unflagged to both boards")
+
+	# 3. BOSS + COUNT POST SHAPES: the flag rides slot 4 on
+	# every board that carries details.
+	if lb.has_method("boss_kill_post"):
+		_assert(lb.call("boss_kill_post", 95, true, 2, 4, true)
+				== ["fastest_boss_kill", 95, [1, 2, 4, 1, 1]],
+			"291: an apex kill posts [is_apex, party, danger, layout, ported]")
+		_assert(lb.call("boss_kill_post", 95, false, 1, 0, false)
+				== ["fastest_boss_kill", 95, [0, 1, 0, 1, 0]],
+			"291: a fresh normal boss kill posts unflagged")
+	if lb.has_method("buildings_count_post"):
+		_assert(lb.call("buildings_count_post", 7, true)
+				== ["most_buildings_cleared", 7, [0, 0, 0, 1, 1]],
+			"291: the count posts with the flag in slot 4")
+		_assert(lb.call("buildings_count_post", 7, false)
+				== ["most_buildings_cleared", 7, [0, 0, 0, 1, 0]],
+			"291: a fresh count posts unflagged")
+
+	# 4. THE BOSS TIMER: injectable-clock statics in the
+	# attempt timer's shape — spawn stamp to death, the
+	# apex flag recorded, a cleared timer posts nothing.
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var dun_methods291 := {}
+	for m291 in DungeonScript.get_script_method_list():
+		dun_methods291[str(m291.get("name", ""))] = true
+	_assert(dun_methods291.has("boss_timer_begin"),
+		"291: the boss timer seam exists")
+	if dun_methods291.has("boss_timer_begin"):
+		DungeonScript.call("boss_timer_begin", 1000000, true)
+		_assert(int(DungeonScript.call(
+				"boss_elapsed_seconds", 1045000)) == 45,
+			"291: boss elapsed reads through the injected clock")
+		_assert(bool(DungeonScript.get("boss_is_apex")) == true,
+			"291: the timer records the apex flag")
+		DungeonScript.call("boss_timer_clear")
+		_assert(int(DungeonScript.call(
+				"boss_elapsed_seconds", 1045000)) == -1,
+			"291: a cleared timer posts nothing")
+		DungeonScript.call("boss_timer_begin", 2000000, false)
+		_assert(bool(DungeonScript.get("boss_is_apex")) == false,
+			"291: a normal boss records apex unflagged")
+		DungeonScript.call("boss_timer_clear")
+
+	# 5. WIRING (source pins): Steam is absent on the VM,
+	# so the uploads no-op — the planners above are the
+	# behavioral surface; these pin that the handlers route
+	# through them and stamp from the local state.
+	var dun_src291 := FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(_source_has(dun_src291, "announce_building_cleared",
+			"building_clear_posts"),
+		"291: the clear announce posts through the planner")
+	_assert(_source_has(dun_src291, "announce_building_cleared",
+			"local_build_ported"),
+		"291: the flag stamps from the local build's state")
+	_assert(_source_has(dun_src291, "announce_boss_killed",
+			"get_remote_sender_id() not in [0, 1]"),
+		"291: the boss announce is server-origin guarded")
+	_assert(_source_has(dun_src291, "announce_boss_killed",
+			"boss_kill_post"),
+		"291: the boss announce posts through the planner")
+	_assert(_source_has(dun_src291, "post_buildings_count",
+			"max_buildings_cleared"),
+		"291: the count post reads the menu's figure")
+	print("[Playtest] Leaderboards P7 test done.")
 
 
 func _test_annex_departure() -> void:

@@ -788,6 +788,9 @@ func load_floor(building_key: String, floor_idx: int,
 		if entry:
 			Dungeon.attempt_begin(building_key,
 				Time.get_ticks_msec())
+			# Issue #291: a fresh visit starts with no boss
+			# clock (the attempt lifecycle).
+			Dungeon.boss_timer_clear()
 	get_tree().change_scene_to_file(
 		"res://scenes/dungeon/dungeon.tscn")
 
@@ -806,6 +809,8 @@ func load_world_from_floor() -> void:
 		# Issue #209: leaving the building abandons the
 		# attempt — no post; re-entry starts a fresh one.
 		Dungeon.attempt_clear()
+		# Issue #291: the boss clock abandons with it.
+		Dungeon.boss_timer_clear()
 	get_tree().change_scene_to_file(Dungeon.WORLD_SCENE)
 
 
@@ -1830,6 +1835,8 @@ func start_continued_run() -> void:
 	# is never saved, and a restored party has no active
 	# attempt until it exits and re-enters via the street.
 	Dungeon.attempt_clear()
+	# Issue #291: the boss clock ends with the attempt.
+	Dungeon.boss_timer_clear()
 	# Broadcast the level load to all clients (they pull state via
 	# register_class, and the server matches them against the saved roster).
 	# Without this the host loads alone and clients sit in staging forever.
