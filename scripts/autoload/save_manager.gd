@@ -1048,6 +1048,86 @@ func _slot_path(mode: String, slot: int) -> String:
 	return "%s/%s_%d.cfg" % [base, mode, slot]
 
 
+## Issue #290 (procedural items P6, spec §10): the
+## mode-independent character record lives in the profile
+## layer, keyed by class. Run saves reference it; they do
+## not embed a second copy of the inventory
+## (no-duplication: items exist once, on the character).
+func save_character_record(class_id: String, record: Dictionary) -> void:
+	_profile.set_value("characters", class_id, record.duplicate(true))
+	save_game()
+
+
+func load_character_record(class_id: String) -> Dictionary:
+	var rec = _profile.get_value("characters", class_id, {})
+	if rec is Dictionary:
+		return (rec as Dictionary).duplicate(true)
+	return {}
+
+
+## Issue #290: write the local build back to the one
+## character record and replace the build keys in the run
+## data with a character_ref marker. Local = the solo
+## player_state, the MP host roster entry, and the top-level
+## host mirror. Guest roster entries stay embedded (the
+## host's session copy; the guest's own record lives on
+## their machine). A fresh build never overwrites an earned
+## record (a fresh-builds-only session must not wipe the
+## solo build): that run embeds its fresh state as before.
+func _reference_local_build(data: Dictionary, mode: String) -> void:
+	var states: Array = []
+	if data.get("player_state") is Dictionary:
+		states.append([data, "player_state",
+			str(data.get("class_id", ""))])
+	if mode == MODE_MP and data.get("roster") is Array:
+		for entry in data["roster"]:
+			if entry is Dictionary \
+					and bool((entry as Dictionary).get("is_host", false)) \
+					and (entry as Dictionary).get("player_state") is Dictionary:
+				states.append([entry, "player_state",
+					str((entry as Dictionary).get("class_id", ""))])
+	for item in states:
+		var holder: Dictionary = item[0]
+		var state: Dictionary = holder[item[1]]
+		var class_id: String = item[2]
+		if class_id == "" or state.is_empty():
+			continue
+		var record := CharacterRecord.extract_build(state)
+		if record.is_empty():
+			continue
+		if CharacterRecord.is_fresh(record) \
+				and not CharacterRecord.is_fresh(
+					load_character_record(class_id)):
+			continue
+		save_character_record(class_id, record)
+		holder[item[1]] = CharacterRecord.strip_build(state, class_id)
+
+
+## Issue #290: rehydrate a loaded run — a player_state
+## carrying character_ref merges the one character record's
+## build back in, so every consumer sees the full state. A
+## missing record degrades to the run keys alone (fresh
+## build), never a crash. Old saves (embedded build, no
+## reference) pass through unchanged; the first save_run
+## migrates them additively.
+func _rehydrate_local_build(data: Dictionary) -> Dictionary:
+	var out := data
+	var ps = out.get("player_state")
+	if ps is Dictionary and (ps as Dictionary).has(CharacterRecord.REF_KEY):
+		out["player_state"] = CharacterRecord.merge_build(ps,
+			load_character_record(str((ps as Dictionary)[CharacterRecord.REF_KEY])))
+	if out.get("roster") is Array:
+		for entry in out["roster"]:
+			if entry is Dictionary:
+				var eps = (entry as Dictionary).get("player_state")
+				if eps is Dictionary \
+						and (eps as Dictionary).has(CharacterRecord.REF_KEY):
+					entry["player_state"] = CharacterRecord.merge_build(eps,
+						load_character_record(
+							str((eps as Dictionary)[CharacterRecord.REF_KEY])))
+	return out
+
+
 ## Save a run into a slot. Stamps saved_at + save_version and the mode's
 ## is_multiplayer flag. Atomic write (.tmp rename) + cloud write-through.
 ## keep_saved_at (migration only): preserve an existing saved_at stamp
@@ -1086,6 +1166,9 @@ func save_run(run: Dictionary, mode: String, slot: int, keep_saved_at := false) 
 		data["save_seq"] = maxi(disk_seq, 0) + 1
 	data["save_version"] = SAVE_VERSION
 	data["is_multiplayer"] = (mode == MODE_MP)
+	# Issue #290: the local build writes back to the one
+	# character record; the run file references it.
+	_reference_local_build(data, mode)
 	cfg.set_value("run", "data", data)
 	# Atomic write: save to temp, then rename.
 	var tmp_path := path + ".tmp"
@@ -1148,7 +1231,9 @@ func load_run(mode: String, slot: int) -> Dictionary:
 		return {}
 	var data = cfg.get_value("run", "data", {})
 	if data is Dictionary:
-		return migrate_run(data)
+		# Issue #290: a referenced build rehydrates from the
+		# one character record before any consumer reads it.
+		return _rehydrate_local_build(migrate_run(data))
 	return {}
 
 

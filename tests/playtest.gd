@@ -325,6 +325,7 @@ func _run() -> void:
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
+	_test_build_portability_290()
 	_print_results()
 	quit()
 
@@ -7386,6 +7387,262 @@ func _test_proc_chains_285() -> void:
 	print("[Playtest] Threaded proc chains (issue #285) done.")
 
 
+## Issue #290 (procedural items P6): build portability —
+## mode-independent character record, no-duplication,
+## join validation by regeneration, fresh-builds-only.
+func _test_build_portability_290() -> void:
+	print("[Playtest] Build portability (issue #290)...")
+	var CR = load("res://scripts/progression/character_record.gd")
+	var nm_src: String = FileAccess.get_file_as_string(
+		"res://scripts/autoload/network_manager.gd")
+	var dungeon_src: String = FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(nm_src.contains("\"fresh_builds_only\""),
+		"290: fresh-builds-only publishes to lobby data")
+	_assert(dungeon_src.contains("FRESH_BUILDS_MSG"),
+		"290: the fresh-builds refusal is a named message")
+	if CR == null:
+		_assert(false, "290: CharacterRecord exists (i)")
+		print("[Playtest] Build portability (issue #290) done.")
+		return
+	var PI = load("res://scripts/items/proc_items.gd")
+	var DT = load("res://scripts/progression/deep_tree.gd")
+	# A solo-earned build: level 25 rogue, a real rolled proc
+	# item, a handmade item, one regenerable tree node.
+	var proc_rec: Dictionary = PI.call("roll_record", 424242,
+		"worn_dagger", 2, {"profile": "rogue", "luck": 0.0,
+			"cycle": 1, "buildings": 0, "depth": 1,
+			"mob_id": "goblin", "theme": ""})
+	var tree_seed := 20261025
+	var node_id := -1
+	for idx in int(DT.call("width", tree_seed, 0, 1)):
+		var cand := int(DT.call("pack_id", 0, 1, idx))
+		var nd: Dictionary = DT.call("node_for", tree_seed,
+			"rogue", 0, 1, idx)
+		if not nd.is_empty() and not bool(nd.get("inert", false)) \
+				and bool(DT.call("prereq_met", tree_seed,
+					"rogue", cand, [])):
+			node_id = cand
+			break
+	_assert(node_id >= 0, "290: fixture tree node regenerates")
+	var build_state := {
+		"level": 25, "xp": 40, "xp_next": 900, "stat_points": 3,
+		"bonus_damage": 5.0, "bonus_health": 20.0,
+		"bonus_speed": 0.0, "bonus_aura": 0.0, "bonus_atk_spd": 0.0,
+		"specialization": "backstab",
+		"affinity": {"backstab": 55.0},
+		"family_collection": {}, "run_signatures": {},
+		"tree_seed": tree_seed, "tree_owned": [node_id],
+		"tree_lifetime": {"basic_attack": 100000.0},
+		"inventory": [
+			{"id": "worn_dagger", "count": 1, "slot": "",
+				"upgrade_level": 0},
+			{"id": "worn_dagger", "count": 1, "slot": "WEAPON",
+				"upgrade_level": 0, "proc": proc_rec}],
+		"equipped_special": "",
+		"run_kills": 17, "run_damage_dealt": 1234.0,
+		"supermarket_cash": 90, "bounty_progress": {},
+		"totem_charges": 0, "no_death_streak": 2,
+		"second_wind_armed": false, "second_wind_used": false,
+		"run_start_msec": 1000,
+	}
+	var record: Dictionary = CR.call("extract_build", build_state)
+	# (iv) world/run state does not port.
+	_assert(not record.has("run_kills")
+		and not record.has("supermarket_cash")
+		and not record.has("bounty_progress"),
+		"290: run state stays out of the character record (iv)")
+	var world_state := build_state.duplicate(true)
+	world_state["level_number"] = 4
+	world_state["buildings_cleared"] = 2
+	var world_rec: Dictionary = CR.call("extract_build", world_state)
+	_assert(not world_rec.has("level_number")
+		and not world_rec.has("buildings_cleared"),
+		"290: world state does not port (iv)")
+	var merged_world: Dictionary = CR.call("merge_build",
+		{"level_number": 7, "buildings_cleared": 0}, record)
+	_assert(int(merged_world.get("level_number", 0)) == 7
+		and int(merged_world.get("level", 0)) == 25,
+		"290: merging a build leaves world state untouched (iv)")
+	# Validation by regeneration accepts the honest build.
+	var check: Dictionary = CR.call("validate_build", record, "rogue")
+	_assert(bool(check.get("ok", false)),
+		"290: the solo-earned build validates by regeneration (i)")
+	# (ii) tampered records are refused.
+	var tampered_item := record.duplicate(true)
+	var t_affixes: Array = (tampered_item["inventory"][1]["proc"]
+		as Dictionary)["affixes"]
+	if not t_affixes.is_empty():
+		t_affixes[0]["value"] = float(t_affixes[0]["value"]) * 10.0 + 5.0
+	var check_item: Dictionary = CR.call("validate_build",
+		tampered_item, "rogue")
+	_assert(not bool(check_item.get("ok", true)),
+		"290: an affix outside its band is refused (ii)")
+	var tampered_tree := record.duplicate(true)
+	tampered_tree["tree_lifetime"] = {}
+	var check_tree: Dictionary = CR.call("validate_build",
+		tampered_tree, "rogue")
+	_assert(not bool(check_tree.get("ok", true)),
+		"290: a tree purchase that does not regenerate is refused (ii)")
+	# Handmade id that no longer resolves: dropped + recorded.
+	var dropped_rec := record.duplicate(true)
+	(dropped_rec["inventory"] as Array).append(
+		{"id": "no_such_item_290", "count": 2, "slot": "",
+			"upgrade_level": 0})
+	var check_drop: Dictionary = CR.call("validate_build",
+		dropped_rec, "rogue")
+	_assert(bool(check_drop.get("ok", false))
+		and (check_drop.get("dropped", []) as Array).size() == 1,
+		"290: unresolvable handmade id dropped and recorded")
+	# (iii)+(vi) file-level: standalone SaveManager in scratch.
+	var scratch := "user://runs_290_scratch"
+	if DirAccess.dir_exists_absolute(scratch):
+		for f in DirAccess.get_files_at(scratch):
+			DirAccess.remove_absolute(scratch.path_join(f))
+		DirAccess.remove_absolute(scratch)
+	var mgr = load("res://scripts/autoload/save_manager.gd").new()
+	mgr.set("_test_runs_dir", scratch)
+	mgr.set("_test_account_pin", "test290")
+	var solo_run := {"class_id": "rogue", "theme_id": "village",
+		"level_number": 3, "family_collection": {},
+		"player_state": build_state.duplicate(true)}
+	_assert(bool(mgr.call("save_run", solo_run, "solo", 0)),
+		"290: solo run saves")
+	var guest_state := {"level": 9, "inventory": [
+		{"id": "worn_dagger", "count": 1, "slot": "",
+			"upgrade_level": 0}]}
+	var mp_run := {"class_id": "rogue", "theme_id": "village",
+		"level_number": 3, "family_collection": {},
+		"player_state": build_state.duplicate(true),
+		"roster": [
+			{"steam_id": 111, "class_id": "rogue", "is_host": true,
+				"player_state": build_state.duplicate(true),
+				"rts_faction": -1},
+			{"steam_id": 222, "class_id": "mage", "is_host": false,
+				"player_state": guest_state, "rts_faction": -1}]}
+	_assert(bool(mgr.call("save_run", mp_run, "mp", 0)),
+		"290: mp run saves")
+	var solo_text := FileAccess.get_file_as_string(
+		scratch + "/solo_0.cfg")
+	var mp_text := FileAccess.get_file_as_string(scratch + "/mp_0.cfg")
+	_assert(not solo_text.contains("424242")
+		and not mp_text.contains("424242"),
+		"290: no item exists in two saves — run files reference the record (iii)")
+	_assert(solo_text.contains("character_ref")
+		and mp_text.contains("character_ref"),
+		"290: run saves reference the one character record (iii)")
+	var stored: Dictionary = mgr.call("load_character_record", "rogue")
+	_assert(JSON.stringify(stored.get("inventory", [])) \
+		== JSON.stringify(record.get("inventory", [])),
+		"290: the one record holds the inventory (iii)")
+	var solo_back: Dictionary = mgr.call("load_run", "solo", 0)
+	var mp_back: Dictionary = mgr.call("load_run", "mp", 0)
+	_assert(JSON.stringify(
+			(solo_back.get("player_state", {}) as Dictionary)
+				.get("inventory", []))
+		== JSON.stringify(
+			(mp_back.get("player_state", {}) as Dictionary)
+				.get("inventory", [])),
+		"290: solo and mp runs read the same inventory (iii)")
+	_assert(int((solo_back.get("player_state", {}) as Dictionary)
+			.get("level", 0)) == 25
+		and int(solo_back.get("level_number", 0)) == 3,
+		"290: rehydrated load carries build + run state (iii)")
+	# (vi) old-format save (embedded build, no reference)
+	# migrates losslessly: load full, save, load identical.
+	var old_cfg := ConfigFile.new()
+	var old_run := {"class_id": "rogue", "theme_id": "village",
+		"level": 1, "level_number": 3, "family_collection": {},
+		"is_multiplayer": false, "save_version": 2,
+		"saved_at": "2026-12-01T00:00:00",
+		"player_state": build_state.duplicate(true)}
+	old_cfg.set_value("run", "data", old_run)
+	old_cfg.save(scratch + "/solo_1.cfg")
+	var old_back: Dictionary = mgr.call("load_run", "solo", 1)
+	_assert(int((old_back.get("player_state", {}) as Dictionary)
+			.get("level", 0)) == 25,
+		"290: existing solo save loads its embedded build (vi)")
+	mgr.call("save_run", old_back, "solo", 1)
+	var migrated: Dictionary = mgr.call("load_run", "solo", 1)
+	_assert(JSON.stringify(
+			(migrated.get("player_state", {}) as Dictionary)
+				.get("inventory", []))
+		== JSON.stringify(record.get("inventory", []))
+		and int((migrated.get("player_state", {}) as Dictionary)
+			.get("level", 0)) == 25,
+		"290: existing saves migrate losslessly (vi)")
+	# (i)+(ii)+(v) submission legs on a composed dungeon.
+	for g in ["mobs", "players", "dungeon"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).queue_free()
+	var prev_scene: Node = current_scene
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	var pl2 = load("res://scenes/player/player.tscn").instantiate()
+	pl2.set("class_id", "rogue")
+	pl2.name = "Player_2"
+	pl2.set_multiplayer_authority(2)
+	dgn.get_node("Players").add_child(pl2)
+	dgn.set("peer_classes", {1: "rogue", 2: "rogue"})
+	dgn.set("peer_steam_ids", {1: 76561198000000001,
+		2: 76561198000000002})
+	if dgn.has_method("_submit_character_record_as"):
+		var res := str(dgn.call("_submit_character_record_as",
+			1, record))
+		_assert(res == "" and int(pl.get("level")) == 25,
+			"290: a solo-earned build joins an MP game and validates (i)")
+		_assert((pl.get("inventory") as Array).size() >= 2,
+			"290: the ported inventory lands on the joiner (i)")
+		var res2 := str(dgn.call("_submit_character_record_as",
+			1, record))
+		_assert(res2 == "already_decided",
+			"290: one sender = one record")
+		# (ii) tampered submission refused at join.
+		var res_t := str(dgn.call("_submit_character_record_as",
+			2, tampered_item))
+		_assert(res_t == str(dgn.get("BUILD_VERIFY_MSG"))
+			and int(pl2.get("level")) == 1,
+			"290: a tampered record is refused at join (ii)")
+		# (v) fresh builds only refuses with the named message.
+		dgn.set("_character_decided", {})
+		var nm = root.get_node("NetworkManager")
+		nm.set("host_fresh_builds_only", true)
+		var res_f := str(dgn.call("_submit_character_record_as",
+			2, record))
+		_assert(res_f == str(dgn.get("FRESH_BUILDS_MSG"))
+			and int(pl2.get("level")) == 1,
+			"290: fresh builds only refuses a ported build by name (v)")
+		dgn.set("_character_decided", {})
+		var res_fresh := str(dgn.call("_submit_character_record_as",
+			2, {}))
+		_assert(res_fresh == "",
+			"290: a fresh build joins a fresh-builds-only lobby (v)")
+		nm.set("host_fresh_builds_only", false)
+		# Issue #291 seam: the ported flag wiring is
+		# defensive until P7's var lands.
+		_assert(dgn.has_method("_set_local_build_ported"),
+			"290: ported-flag seam wired for P7")
+		dgn.call("_set_local_build_ported", true)
+		dgn.call("_set_local_build_ported", false)
+	else:
+		_assert(false, "290: submission core exists (i)")
+	current_scene = prev_scene
+	dgn.free()
+	mgr.free()
+	if DirAccess.dir_exists_absolute(scratch):
+		for f in DirAccess.get_files_at(scratch):
+			DirAccess.remove_absolute(scratch.path_join(f))
+		DirAccess.remove_absolute(scratch)
+	print("[Playtest] Build portability (issue #290) done.")
+
+
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
 # ProceduralSkyMaterial, driven by LevelTheme fields whose defaults
 # equal the pre-#202 effective values — so untouched themes render
@@ -14344,8 +14601,15 @@ func _test_leaderboard_p7_291() -> void:
 	_assert(lb.has_method("buildings_count_post"),
 		"291: buildings_count_post planner exists")
 	if "local_build_ported" in lb:
-		_assert(bool(lb.get("local_build_ported")) == false,
+		# Issue #290 (P6 landed second): the ambient autoload
+		# value is session state now — single-process MP
+		# sections can legitimately port the suite profile's
+		# record. The default is pinned on a fresh instance.
+		var lb_fresh = load(
+			"res://scripts/autoload/leaderboard.gd").new()
+		_assert(bool(lb_fresh.get("local_build_ported")) == false,
 			"291: fresh by default (pre-P6 no build can be ported)")
+		lb_fresh.free()
 	if lb.has_method("details_with_ported"):
 		_assert(lb.call("details_with_ported", [2, 1, 4, 1], true)
 				== [2, 1, 4, 1, 1],
@@ -16539,7 +16803,10 @@ func _test_save_format_pf1() -> void:
 		pidx += 1
 
 	# --- migrate_run: v1 -> v2 changes the stamp (+ the #192 rescale where a bonus exists); idempotent, non-mutating, no deletes.
-	_assert(sm_src.contains("return migrate_run(data)"), "pf1: load_run routes through migrate_run")
+	# Issue #290: the funnel now wraps migrate_run with the
+	# character-record rehydrate; the property (every stored
+	# run routes through migrate_run) is unchanged.
+	_assert(sm_src.contains("_rehydrate_local_build(migrate_run(data))"), "pf1: load_run routes through migrate_run")
 	var msrc_dict := {"theme_id": "dungeon", "save_version": 1,
 		"player_state": {"level": 2, "future_key": {"nested": [1, 2]}},
 		"roster": [{"steam_id": 5, "unknown_entry_key": "x"}]}
@@ -27775,7 +28042,9 @@ func _test_atk_spd_retune_192() -> void:
 	var smconsts: Dictionary = load("res://scripts/autoload/save_manager.gd").get_script_constant_map()
 	_assert(int(smconsts.get("SAVE_VERSION", -1)) == 2,
 		"192: SAVE_VERSION is 2 (the retune is a format version, not a silent reinterpretation)")
-	_assert(smsrc.contains("return migrate_run(data)"),
+	# Issue #290: the funnel wraps migrate_run with the
+	# character-record rehydrate; single-funnel property kept.
+	_assert(smsrc.contains("_rehydrate_local_build(migrate_run(data))"),
 		"192: load_run routes every stored run through migrate_run (the single funnel) [source pin]")
 	var bonus_in := func(run: Dictionary, key: String) -> float:
 		var ps: Dictionary = run.get(key, {})

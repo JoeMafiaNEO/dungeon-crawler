@@ -1683,6 +1683,12 @@ func _register_class_as(sender: int, class_id: String, steam_id: int = 0) -> voi
 		# Warlord: reclaim their faction from AI control.
 		if is_warlord:
 			_reclaim_faction(sender, int(roster_entry.get("rts_faction", -1)))
+	if roster_entry.is_empty():
+		# Issue #290 (spec §10): a fresh-run joiner (no roster
+		# seat) brings their mode-independent character record
+		# through the validated submission. A roster seat's
+		# saved state already IS that player's build.
+		rpc_id(sender, "rpc_request_character_record")
 
 
 ## Issue #206 (spec section 4.4): converge Deep Tree owned
@@ -2024,6 +2030,32 @@ func _do_spawn(peer_id: int, class_id: String, pos: Vector3, steam_id: int = 0) 
 		if not saved_player_state.is_empty():
 			p.apply_state(saved_player_state)
 			saved_player_state = {}
+		elif multiplayer.is_server() and _active_roster().is_empty() \
+				and not (multiplayer.has_multiplayer_peer() \
+					and NetworkManager.host_fresh_builds_only):
+			# Issue #290 (spec §10): a fresh run of this class
+			# starts from the one character record — the build
+			# is mode-independent (solo, or an MP host whose
+			# lobby allows ported builds). Guests bring theirs
+			# through the validated submission instead. The
+			# ported flag (#291) is authoritative at a fresh
+			# spawn: an MP host porting an earned build flags
+			# the session; solo never does.
+			var record := SaveManager.load_character_record(class_id)
+			var ported := false
+			if not record.is_empty() and bool(CharacterRecord \
+					.validate_build(record, class_id).get("ok", false)):
+				p.apply_state(CharacterRecord.merge_build(
+					p.get_state(), record))
+				ported = multiplayer.has_multiplayer_peer() \
+					and not CharacterRecord.is_fresh(record)
+			_set_local_build_ported(ported)
+		else:
+			# Fresh spawn that cannot port here (a guest
+			# pre-submission, a fresh-builds-only host): the
+			# session starts unflagged; a guest's accepted
+			# submission sets it.
+			_set_local_build_ported(false)
 		# Issue #4 Phase 2: collections are permanent account meta — merge the
 		# profile copy on every spawn so cross-run unlocks survive new runs,
 		# level transitions and rejoins. Union, never a downgrade.
@@ -6100,6 +6132,119 @@ func rpc_submit_save_state(state: Dictionary, slot_index: int) -> void:
 		if int(_save_roster[i].get("steam_id", 0)) == sid:
 			_save_roster.remove_at(i)
 	_save_roster.append(bound)
+
+
+## Issue #290 (procedural items P6, spec §10): build
+## portability. A fresh-run joiner (no roster seat) brings
+## their mode-independent character record through the
+## save-state protocol shape: the server requests it, the
+## client submits it, the server binds it to the sender's
+## identity and validates it by regeneration. A build the
+## server cannot regenerate does not enter; a
+## "fresh builds only" lobby refuses a ported build with a
+## named message (the player stays, playing fresh).
+const FRESH_BUILDS_MSG := "This lobby requires fresh builds only — a ported build can't join."
+const BUILD_VERIFY_MSG := "Your build could not be verified and can't join this game."
+## One sender = one record: peers whose submission was
+## already decided (applied or refused).
+var _character_decided: Dictionary = {}
+
+
+## Issue #291 seam: mark this session's local build as
+## ported for the leaderboard details payload. Defensive —
+## the var lands with P7; until then this is a no-op.
+func _set_local_build_ported(value: bool) -> void:
+	var lb := get_node_or_null("/root/Leaderboard")
+	if lb != null and "local_build_ported" in lb:
+		lb.set("local_build_ported", value)
+
+
+## Server -> joiner: bring your character record.
+@rpc("any_peer", "call_local")
+func rpc_request_character_record() -> void:
+	if multiplayer.is_server():
+		return
+	var record := SaveManager.load_character_record(
+		NetworkManager.selected_class_id)
+	if not CharacterRecord.is_fresh(record):
+		_set_local_build_ported(true)
+	rpc_id(NetworkManager.server_peer_id,
+		"rpc_submit_character_record", record)
+
+
+@rpc("any_peer")
+func rpc_submit_character_record(record: Dictionary) -> void:
+	if not multiplayer.is_server():
+		return
+	_submit_character_record_as(multiplayer.get_remote_sender_id(),
+		record)
+
+
+## The submission treatment, split from its RPC shell so
+## tests can drive it with an explicit sender (the #135
+## pattern). Returns "" on accept, else the refusal
+## message ("" also for an empty/fresh record: nothing to
+## port, the fresh spawn stands).
+func _submit_character_record_as(sender: int,
+		record: Dictionary) -> String:
+	if not multiplayer.is_server():
+		return "not_server"
+	if _character_decided.has(sender):
+		return "already_decided"
+	_character_decided[sender] = true
+	if record.is_empty() or CharacterRecord.is_fresh(record):
+		return ""
+	# Server-bound identity: the record carries no steam_id
+	# claim to trust; the sender IS the identity (the
+	# register-time mapping when Steam is up, the peer id on
+	# LAN). One sender = one record, enforced above.
+	var bound := bind_submitted_state({"record": record}, sender,
+		peer_steam_ids)
+	var _identity := int(bound.get("steam_id", sender))
+	var node := get_player_node(sender)
+	var class_id := str(peer_classes.get(sender, ""))
+	if node != null:
+		class_id = str(node.get("class_id"))
+	if NetworkManager.host_fresh_builds_only:
+		rpc_id(sender, "character_record_refused", FRESH_BUILDS_MSG)
+		return FRESH_BUILDS_MSG
+	var check := CharacterRecord.validate_build(record, class_id)
+	if not bool(check.get("ok", false)):
+		rpc_id(sender, "reject_join", BUILD_VERIFY_MSG)
+		return BUILD_VERIFY_MSG
+	# Handmade entries whose ItemDB id no longer resolves are
+	# dropped and recorded, never silently kept.
+	var dropped: Array = check.get("dropped", [])
+	if not dropped.is_empty():
+		print("[CharacterRecord] dropped unresolvable items for peer %d: %s"
+			% [sender, str(dropped)])
+		var drop_ids := {}
+		for d in dropped:
+			drop_ids[str((d as Dictionary).get("id", ""))] = true
+		var kept: Array = []
+		for e in record.get("inventory", []):
+			if e is Dictionary and drop_ids.has(str(e.get("id", ""))) \
+					and (e.get("proc", {}) as Dictionary).is_empty():
+				continue
+			kept.append(e)
+		record = record.duplicate(true)
+		record["inventory"] = kept
+	if node != null:
+		var merged := CharacterRecord.merge_build(
+			node.get_state(), record)
+		node.apply_state(merged)
+		rpc_id(sender, "apply_continued_state", merged)
+	return ""
+
+
+## Server -> joiner: your ported build was refused (named
+## message); you stay, playing the fresh spawn.
+@rpc("any_peer", "call_local")
+func character_record_refused(reason: String) -> void:
+	_set_local_build_ported(false)
+	var hud := get_tree().get_first_node_in_group("hud")
+	if hud != null and hud.has_method("toast"):
+		hud.toast(reason)
 
 
 ## A player died; the server checks if the whole party wiped.
