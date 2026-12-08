@@ -19,6 +19,28 @@ var dmg_scale := 1.0
 ## Danger-model reward scale (tier × depth at spawn): drives XP and loot
 ## sell values. Server-authoritative, synced like hp/dmg scale.
 var reward_scale := 1.0
+## Issue #292 P8 (Amendment 1 §A2): the per-spawn variant
+## record {seed, hp_band, dmg_band, size_band, speed_band,
+## modifiers, theme, title, special} — server-rolled at spawn,
+## synced as data on spawn_mob, applied in setup()/_ready() on
+## every peer. Spawn-side state only, never team/allegiance:
+## a converted variant keeps its variant by construction
+## (§A2.6). Empty = no variant (today's game, pin vi).
+var variant: Dictionary = {}
+## The sprite's resting tint: data.tint composed with the
+## variant family tint (§A2.3 readable tells). Every modulate
+## reset returns HERE, never to white, or the tell would wipe
+## on the first slow/hit.
+var _base_modulate := Color.WHITE
+## Named mini-boss (§A4 fork 4): a top-floor champion with a
+## generated title + one special, driven through the boss
+## special machinery with a team-aware slam/charge.
+var _is_miniboss := false
+## Venomous poison DoT (server-side; STATUS_POISON ring).
+var _poison_t := 0.0
+var _poison_dps := 0.0
+var _poison_attacker := 0
+var _poison_tick := 0.0
 
 var _target: Node3D
 var _attack_cd := 0.0
@@ -129,6 +151,9 @@ const STATUS_DOOM := 32
 ## Issue #286 P3: conversion — a converted mob wears the RTS
 ## prior art's golden ring. Bit 64, slot 6 (the outermost).
 const STATUS_CONVERT := 64
+## Issue #292 P8: Venomous poison — bit 128, slot 7, appended
+## outermost so every existing slot keeps its canonical radius.
+const STATUS_POISON := 128
 ## Issue #286 P3: dungeon mob teams. 0 = hostile (today's only
 ## side, the default); 1 = player-aligned (converted).
 const TEAM_HOSTILE := 0
@@ -151,6 +176,8 @@ const STATUS_COLORS: Array = [
 	Color8(0x9A, 0x8F, 0xB0, 140), Color8(0xFF, 0x7A, 0x33, 140),
 	Color8(0xFF, 0x5A, 0x6E, 140), Color8(0x8B, 0x4D, 0xFF, 140),
 	Color8(0xFF, 0xD5, 0x00, 140),
+	# Issue #292 P8: Poison venom green #7DE83B.
+	Color8(0x7D, 0xE8, 0x3B, 140),
 ]
 ## Shared rendering assets (built once): ONE annulus mesh and
 ## SEVEN materials serve every mob in the world. (The motes'
@@ -223,7 +250,7 @@ var _trail_tick := 0.0
 var _shockwaves: Array = []
 
 
-func setup(p_id: int, p_data: MobData, p_hp_scale: float = 1.0, p_dmg_scale: float = 1.0, p_elite: bool = false, p_reward_scale: float = 1.0, p_champion: bool = false) -> void:
+func setup(p_id: int, p_data: MobData, p_hp_scale: float = 1.0, p_dmg_scale: float = 1.0, p_elite: bool = false, p_reward_scale: float = 1.0, p_champion: bool = false, p_variant: Dictionary = {}) -> void:
 	mob_id = p_id
 	data = p_data
 	hp_scale = p_hp_scale
@@ -231,6 +258,16 @@ func setup(p_id: int, p_data: MobData, p_hp_scale: float = 1.0, p_dmg_scale: flo
 	reward_scale = p_reward_scale
 	is_elite = p_elite and not p_data.is_boss
 	is_champion = p_champion and not p_data.is_boss
+	# Issue #292 P8: store the variant record. Bosses roll no
+	# bands (authored fights, §A2.2) — refuse a banded record
+	# here too, so no spawn path can band a boss by accident.
+	# Bands are NOT folded into hp_scale/dmg_scale: the replay
+	# passes folded scales, and folding would double-apply on
+	# late join. hp_band applies in _ready, dmg_band in
+	# _dmg_mult, size/speed at their reads.
+	variant = {} if p_data.is_boss else p_variant.duplicate(true)
+	_is_miniboss = is_champion and str(variant.get("title", "")) != "" \
+		and str(variant.get("special", "")) != ""
 	# Stagger the second boss special off the first so they don't sync up.
 	_special2_cd = data.special_cooldown_2 * 0.7
 	if is_champion:
@@ -271,7 +308,9 @@ func _ready() -> void:
 	# Mask layers 1+2: dungeon geometry/players AND architect walls (layer 2).
 	# Players keep mask 1, so walls block enemies but not allies.
 	collision_mask = 3
-	hp = data.health * hp_scale
+	# Issue #292 P8: the hp band multiplies the already-scaled
+	# HP — bands compose with difficulty, never replace it.
+	hp = data.health * hp_scale * float(variant.get("hp_band", 1.0))
 	max_hp = hp
 	_sprite = $AnimatedSprite3D
 	var frames := SpriteFrames.new()
@@ -291,24 +330,43 @@ func _ready() -> void:
 		frames.set_animation_loop("shoot", false)
 	_sprite.frames = frames
 	_sprite.play("default")
+	# Issue #292 P8: nameplate prefix in tier color — the
+	# modifier is readable before first hit (§A2.3).
+	var prefix := MobVariant.name_prefix(variant)
 	if data.is_boss:
 		$Label3D.text = data.boss_title
 		$Label3D.font_size = 64
 		$Label3D.modulate = Color(1.0, 0.45, 0.4)
 		_base_scale = Vector3.ONE * data.scale_mult
+	elif _is_miniboss:
+		$Label3D.text = prefix + str(variant.get("title", ""))
+		$Label3D.font_size = 48
+		$Label3D.modulate = Color(0.75, 0.4, 1.0)
+		_base_scale = Vector3.ONE * 1.4
 	elif is_champion:
-		$Label3D.text = "Champion " + data.display_name
+		$Label3D.text = prefix + "Champion " + data.display_name
 		$Label3D.modulate = Color(0.75, 0.4, 1.0)
 		_base_scale = Vector3.ONE * 1.4
 	elif is_elite:
-		$Label3D.text = "Elite " + data.display_name
+		$Label3D.text = prefix + "Elite " + data.display_name
 		$Label3D.modulate = Color(1.0, 0.85, 0.3)
 		_base_scale = Vector3.ONE * 1.25
 	else:
-		$Label3D.text = data.display_name
-	# Flat data tint (e.g. dread mirrors render purple).
-	if data.tint != Color.WHITE:
-		_sprite.modulate = data.tint
+		$Label3D.text = prefix + data.display_name
+	# Issue #292 P8: size band multiplies _base_scale AFTER the
+	# tier scale (§A2.2).
+	_base_scale *= float(variant.get("size_band", 1.0))
+	# Flat data tint (e.g. dread mirrors render purple),
+	# composed with the variant family tint.
+	_base_modulate = data.tint * MobVariant.tint_for(variant)
+	_sprite.modulate = _base_modulate
+	# Issue #292 P8: the permanent effect tell (P4 vocabulary)
+	# rides spawn data — never the status mask (§A2.3).
+	if not (variant.get("modifiers", []) as Array).is_empty():
+		var tell := Effects.make_status_motes(MobVariant.tell_color(variant))
+		tell.name = "VariantTell"
+		tell.position = Vector3(0, 0.05, 0)
+		add_child(tell)
 	# Gilded Cage: gold dome mesh over the sprite.
 	if data.id == "gold_cage":
 		_build_cage_dome()
@@ -330,12 +388,15 @@ func _physics_process(delta: float) -> void:
 			_stagger_t = 0.0
 			_shield_up = true
 			_update_shield_visual()
+	# Issue #292 P8: variant ticks (regen + poison), server-side.
+	if multiplayer.is_server():
+		_tick_variant(delta)
 	# Slow debuff ticks down (server-side).
 	if _slow_t > 0.0:
 		_slow_t -= delta
 		if _slow_t <= 0.0:
 			_slow_mult = 1.0
-			_sprite.modulate = Color.WHITE
+			_sprite.modulate = _base_modulate
 	# Stun ticks down (server-side).
 	if _stun_t > 0.0:
 		_stun_t -= delta
@@ -383,13 +444,13 @@ func _physics_process(delta: float) -> void:
 	if _mark_t > 0.0:
 		_mark_t -= delta
 		if _mark_t <= 0.0 and _slow_t <= 0.0:
-			_sprite.modulate = Color.WHITE
+			_sprite.modulate = _base_modulate
 	_retarget -= delta
 	if _retarget <= 0.0:
 		_retarget = 0.5
 		_target = _pick_target()
 	var boss_busy := false
-	if data.is_boss:
+	if data.is_boss or _is_miniboss:
 		boss_busy = _boss_think(delta)
 	# Stunned mobs skip the move/attack block entirely (the elif below
 	# zeroes their velocity); boss specials above still cadence.
@@ -418,7 +479,7 @@ func _physics_process(delta: float) -> void:
 					if _stagger_t <= 0.0:
 						_shield_up = true
 			elif _attack_cd <= 0.0:
-				_attack_cd = data.attack_cooldown
+				_attack_cd = _attack_cooldown()
 				if data.frontal_block and _shield_up:
 					# Start windup: shield drops for 0.9s (the opening).
 					_windup_t = 0.9
@@ -554,7 +615,9 @@ var _strafe_t := 0.0
 
 ## Outgoing damage multiplier: Relentless makes bulwark-slowed mobs deal -10%.
 func _dmg_mult() -> float:
-	var mult := 1.0
+	# Issue #292 P8: the dmg band composes here, alongside
+	# dmg_scale at every damage site.
+	var mult := float(variant.get("dmg_band", 1.0))
 	if bulwark_slow_t > 0.0:
 		mult *= 0.9
 	# Gravewarden support aura buff.
@@ -570,7 +633,23 @@ func _move_speed_mult() -> float:
 	if _frenzied:
 		m *= 1.5
 	m *= pow(1.1, _enrage_stacks)
+	# Issue #292 P8: speed band at the move_speed read, plus
+	# Swift's passive speed (§A2.2/§A2.3).
+	m *= float(variant.get("speed_band", 1.0))
+	m *= 1.0 + _variant_mod("swift")
 	return m
+
+
+## Issue #292 P8: attack cooldown — Swift attacks faster by
+## its value fraction. Every other mob reads data as before.
+func _attack_cooldown() -> float:
+	return data.attack_cooldown / (1.0 + _variant_mod("swift"))
+
+
+## Issue #292 P8: this mob's rolled value for a modifier id
+## (0.0 when absent — every behavior seam reads through here).
+func _variant_mod(mod_id: String) -> float:
+	return MobVariant.modifier_value(variant, mod_id)
 
 
 ## Special cooldown: enraged apex Bristleback recharges in 4s instead of 7s.
@@ -610,13 +689,13 @@ func _ranged_think(delta: float, to: Vector3, dist: float) -> void:
 	# Always add a strafing component so they don't stand still.
 	var side := Vector3(-dir.z, 0, dir.x) * _strafe_dir
 	move = (move + side * 0.8).normalized()
-	velocity.x = move.x * data.move_speed * _slow_mult
-	velocity.z = move.z * data.move_speed * _slow_mult
+	velocity.x = move.x * data.move_speed * _slow_mult * _move_speed_mult()
+	velocity.z = move.z * data.move_speed * _slow_mult * _move_speed_mult()
 	# Fire when within a generous band of the ideal range.
 	if dist < ideal * 1.6:
 		_attack_cd -= delta
 		if _attack_cd <= 0.0 and _draw_t <= 0.0:
-			_attack_cd = data.attack_cooldown
+			_attack_cd = _attack_cooldown()
 			if data.shoot_frames.is_empty():
 				_fire_arrow(dir)
 			else:
@@ -639,7 +718,7 @@ func _fire_arrow(dir: Vector3) -> void:
 		# kill-credit peer (0 for hostile shooters — no player
 		# credit when a hostile arrow kills a converted mob).
 		var credit := _convert_owner if team == TEAM_ALLIED else 0
-		dungeon.rpc("spawn_arrow", from, dir, data.damage * dmg_scale * _dmg_mult(), data.projectile_speed, data.display_name, team, credit)
+		dungeon.rpc("spawn_arrow", from, dir, data.damage * dmg_scale * _dmg_mult(), data.projectile_speed, data.display_name, team, credit, mob_id)
 	AudioManager.sfx("bow_shot", global_position)
 
 
@@ -778,7 +857,9 @@ func _do_attack() -> void:
 		# mobs (kill credit) and 0 for hostile mobs (no player
 		# credit when a hostile mob kills a converted one).
 		var credit := _convert_owner if team == TEAM_ALLIED else 0
-		_target.take_damage(data.damage * dmg_scale * _dmg_mult(), credit, global_position)
+		var dealt := data.damage * dmg_scale * _dmg_mult()
+		_target.take_damage(dealt, credit, global_position, false, self)
+		_on_hit_dealt(_target, dealt)
 	elif _target.is_in_group("decoys"):
 		# Shadow decoy: direct damage, server-side (no RPC target).
 		_target.damage(data.damage * dmg_scale * _dmg_mult())
@@ -786,7 +867,9 @@ func _do_attack() -> void:
 		# Architect structure: direct damage, server-side (no RPC target).
 		_target.take_structure_damage(data.damage * dmg_scale * _dmg_mult(), NetworkManager.server_peer_id)
 	else:
-		_target.rpc_id(_target.get_multiplayer_authority(), "take_damage", data.damage * dmg_scale * _dmg_mult(), data.display_name)
+		var dealt_p := data.damage * dmg_scale * _dmg_mult()
+		_target.rpc_id(_target.get_multiplayer_authority(), "take_damage", dealt_p, data.display_name)
+		_on_hit_dealt(_target, dealt_p)
 
 
 ## Gravewarden (issue #67 Phase 3): 0.5s server tick.
@@ -888,6 +971,8 @@ func _take_burn_tick() -> void:
 		# Grâce (checked for symmetry; see _notify_coup).
 		_notify_coup(_burn_attacker)
 		_notify_tree_kill(_burn_attacker)
+		# Issue #292 P8: Volatile explodes on ANY death path.
+		_volatile_blast()
 
 
 ## Issue #189 (section 3): tell the MARKER's player that
@@ -1131,7 +1216,7 @@ func _boss_think(delta: float) -> bool:
 	_special_cd -= delta
 	if _special_cd <= 0.0 and _target != null and is_instance_valid(_target):
 		var dist := global_position.distance_to(_target.global_position)
-		match data.special_id:
+		match _effective_special():
 			"slam":
 				if dist < 9.0:
 					_begin_telegraph("slam", 0.8)
@@ -1207,9 +1292,17 @@ func _begin_telegraph(special: String, duration: float) -> void:
 	AudioManager.sfx("boss_roar", global_position)
 
 
+## Issue #292 P8: a mini-boss's generated special overrides
+## the (empty) data special; bosses read data as before.
+func _effective_special() -> String:
+	if _is_miniboss:
+		return str(variant.get("special", ""))
+	return data.special_id
+
+
 func _fire_special() -> void:
 	_special_cd = _special_cooldown()
-	_sprite.modulate = Color.WHITE
+	_sprite.modulate = _base_modulate
 	_sprite.scale = _base_scale
 	match _pending_special:
 		"slam":
@@ -1250,6 +1343,18 @@ func _do_slam() -> void:
 	if _misses():
 		return  # Blinded (Smoke Bombard): the slam misses.
 	var dmg := data.damage * data.special_damage_mult * dmg_scale * _dmg_mult()
+	# Issue #292 P8: a converted mini-boss slams its former
+	# allies, never the players (§A2.6). Hostile slams are
+	# byte-identical to before.
+	if team == TEAM_ALLIED:
+		for n in get_tree().get_nodes_in_group("mobs"):
+			var m := n as Mob
+			if m == null or m == self or not m.alive or m.team != TEAM_HOSTILE:
+				continue
+			if global_position.distance_to(m.global_position) > 6.5:
+				continue
+			m.take_damage(dmg, _convert_owner, global_position, false, self)
+		return
 	for n in get_tree().get_nodes_in_group("players"):
 		var p := n as Node3D
 		if p == null or p.get("alive") == false:
@@ -1625,6 +1730,20 @@ func _check_charge_hits() -> void:
 	if _misses():
 		return  # Blinded (Smoke Bombard): the charge misses.
 	var dmg := data.damage * data.special_damage_mult * dmg_scale * _dmg_mult()
+	# Issue #292 P8: a converted mini-boss charges its former
+	# allies, never the players (§A2.6).
+	if team == TEAM_ALLIED:
+		for n in get_tree().get_nodes_in_group("mobs"):
+			if n in _charge_hit:
+				continue
+			var m := n as Mob
+			if m == null or m == self or not m.alive or m.team != TEAM_HOSTILE:
+				continue
+			if global_position.distance_to(m.global_position) > 2.4:
+				continue
+			_charge_hit.append(n)
+			m.take_damage(dmg, _convert_owner, global_position, false, self)
+		return
 	for n in get_tree().get_nodes_in_group("players"):
 		if n in _charge_hit:
 			continue
@@ -1981,6 +2100,9 @@ func status_mask() -> int:
 	# cost, correct from a late joiner's first snapshot.
 	if team == TEAM_ALLIED:
 		m |= STATUS_CONVERT
+	# Issue #292 P8: Venomous poison ring.
+	if _poison_t > 0.0:
+		m |= STATUS_POISON
 	return m
 
 
@@ -1996,7 +2118,7 @@ static func _status_shared() -> void:
 	torus.rings = 48
 	torus.ring_segments = 8
 	_status_mesh = torus
-	for i in range(7):
+	for i in range(8):
 		var c: Color = STATUS_COLORS[i]
 		var mat := StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -2033,7 +2155,7 @@ func _ensure_status_rings() -> void:
 	_status_rings.name = "StatusRings"
 	add_child(_status_rings)
 	var footprint := _footprint_radius()
-	for i in range(7):
+	for i in range(8):
 		var slot := Node3D.new()
 		slot.name = "StatusRing_%d" % i
 		var r := footprint + 0.32 + float(i) * 0.22
@@ -2061,7 +2183,7 @@ func _apply_status_mask(mask_v: int) -> void:
 		return
 	_ensure_status_rings()
 	_status_mask_applied = mask_v
-	for i in range(7):
+	for i in range(8):
 		var on := (mask_v & (1 << i)) != 0
 		var slot := _status_rings.get_child(i)
 		slot.visible = on
@@ -2100,7 +2222,7 @@ func push_snapshot(pos: Vector3, hp_v: float, alive_v: bool, shoot_v: bool = fal
 
 
 @rpc("any_peer", "call_local")
-func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_block: bool = false) -> void:
+func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_block: bool = false, attacker_mob: Node3D = null, is_reflect: bool = false) -> void:
 	if not multiplayer.is_server():
 		return
 	if not alive:
@@ -2121,7 +2243,7 @@ func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_blo
 		prison_shatter_owner = 0
 		_slow_t = 0.0
 		_slow_mult = 1.0
-		_sprite.modulate = Color.WHITE
+		_sprite.modulate = _base_modulate
 	# Marked targets take +50% damage (plus the marking
 	# caster's stored Deep Tree vuln add, issue #210).
 	if _mark_t > 0.0:
@@ -2166,7 +2288,24 @@ func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_blo
 		# Flank/rear hit: 1.5s stagger (shield drops).
 		_stagger_t = 1.5
 		_shield_up = false
+	# Issue #292 P8: Armored — flat damage reduction in the
+	# multiplier chain (§A2.3 when-hit seam).
+	var armored := _variant_mod("armored")
+	if armored > 0.0:
+		amount *= 1.0 - armored
 	hp -= amount
+	# Issue #292 P8: Thorned — reflect a fraction of the damage
+	# taken to the attacking MOB (player attackers are not
+	# reflected; the identity seam is mob-vs-mob). A converted
+	# Thorned brute reflects its former allies (§A2.6); the
+	# is_reflect guard stops thorned-vs-thorned loops.
+	var thorned := _variant_mod("thorned")
+	if thorned > 0.0 and not is_reflect and attacker_mob != null \
+			and is_instance_valid(attacker_mob) and attacker_mob != self \
+			and attacker_mob is Mob and (attacker_mob as Mob).alive:
+		var reflect_credit := _convert_owner if team == TEAM_ALLIED else 0
+		(attacker_mob as Mob).take_damage(amount * thorned, reflect_credit,
+			global_position, true, self, true)
 	_update_health_bar()
 	# Credit run stats: the attacking player tracks total damage dealt.
 	# Covers every source (melee, spells, projectiles, totems) in one place.
@@ -2217,6 +2356,9 @@ func take_damage(amount: float, attacker: int, attacker_pos: Vector3, bypass_blo
 				if kpl != null and kpl.has_method("proc_on_kill"):
 					kpl.call("proc_on_kill", self, attacker)
 		_drop_and_reward(attacker)
+		# Issue #292 P8: Volatile explodes on death, team-aware
+		# (a converted Volatile bursts against its former side).
+		_volatile_blast()
 		# Splitter (issue #67 Phase 2): server-side spawn-on-death.
 		# Children have split_on_death=false (hard cap, no cascade).
 		if data.split_on_death and multiplayer.is_server():
@@ -2258,7 +2400,7 @@ func hit_react(pos: Vector3, amount: float, attacker: int) -> void:
 	if _flash_tween != null and _flash_tween.is_valid():
 		_flash_tween.kill()
 	_flash_tween = create_tween()
-	_flash_tween.tween_property(_sprite, "modulate", Color.WHITE, 0.18)
+	_flash_tween.tween_property(_sprite, "modulate", _base_modulate, 0.18)
 	_sprite.scale = _base_scale * Vector3(1.18, 0.82, 1.18)
 	var squash := create_tween()
 	squash.tween_property(_sprite, "scale", _base_scale, 0.22).set_trans(Tween.TRANS_BACK)
@@ -2488,3 +2630,138 @@ func _update_health_bar() -> void:
 			for x in range(fill_w):
 				_hb_image.set_pixel(border + x, border + y, col)
 	_hb_tex.update(_hb_image)
+
+
+# --- Issue #292 P8: variant modifier behaviors (server-decided) ---
+
+## Applies a Venomous poison DoT. Server-side; refreshes to the
+## longer duration / stronger dps (the apply_burn pattern).
+func apply_poison(duration: float, dps: float, attacker: int) -> void:
+	if not alive:
+		return
+	if not multiplayer.is_server():
+		return
+	_poison_t = maxf(_poison_t, duration)
+	_poison_dps = maxf(_poison_dps, dps)
+	_poison_attacker = attacker
+
+
+## Variant ticks (server-side, from _physics_process):
+## Regenerating restores a fraction of max HP per second;
+## poison deals its dps in 0.5s ticks (the burn cadence).
+func _tick_variant(delta: float) -> void:
+	if not alive:
+		return
+	var regen := _variant_mod("regenerating")
+	if regen > 0.0 and hp < max_hp:
+		hp = minf(hp + max_hp * regen * delta, max_hp)
+		_update_health_bar()
+	if _poison_t > 0.0:
+		_poison_t -= delta
+		_poison_tick += delta
+		while _poison_tick >= 0.5 and alive:
+			_poison_tick -= 0.5
+			_take_poison_tick()
+
+
+func _take_poison_tick() -> void:
+	if not alive or _poison_t <= -0.5:
+		return
+	hp -= _poison_dps * 0.5
+	_update_health_bar()
+	if hp <= 0.0:
+		hp = 0.0
+		alive = false
+		rpc("play_death")
+		_notify_marked_death()
+		_notify_coup(_poison_attacker)
+		_notify_tree_kill(_poison_attacker)
+		_drop_and_reward(_poison_attacker)
+		_volatile_blast()
+
+
+## On-hit modifier seam: called by the melee path and the arrow
+## path (server-side) with the damage dealt. Vampiric heals;
+## Venomous poisons; Frostbound slows; Ember-touched burns;
+## Storm-touched chains to the nearest opposing mob near the
+## victim. All team-aware by construction: the attacker mob's
+## side decides who is "opposing" (§A2.6).
+func _on_hit_dealt(target: Node3D, dealt: float) -> void:
+	if not alive or target == null or not is_instance_valid(target):
+		return
+	var credit := _convert_owner if team == TEAM_ALLIED else 0
+	var vamp := _variant_mod("vampiric")
+	if vamp > 0.0 and hp < max_hp:
+		hp = minf(hp + dealt * vamp, max_hp)
+		_update_health_bar()
+	var venom := _variant_mod("venomous")
+	if venom > 0.0:
+		var dps := venom * data.damage * dmg_scale
+		if target is Mob:
+			(target as Mob).apply_poison(4.0, dps, credit)
+		elif target.is_in_group("players"):
+			target.rpc_id(target.get_multiplayer_authority(),
+				"apply_poison", 4.0, dps, data.display_name)
+	var frost := _variant_mod("frostbound")
+	if frost > 0.0:
+		if target is Mob:
+			(target as Mob).apply_slow(2.0, 1.0 - frost)
+		elif target.is_in_group("players"):
+			target.rpc_id(target.get_multiplayer_authority(),
+				"apply_slow", 2.0, 1.0 - frost)
+	var ember := _variant_mod("ember_touched")
+	if ember > 0.0:
+		var burn_dps := ember * data.damage * dmg_scale
+		if target is Mob:
+			(target as Mob).apply_burn(3.0, burn_dps, credit)
+		elif target.is_in_group("players"):
+			# Players carry one DoT channel (apply_poison);
+			# ember rides it — same tick, same breather gates.
+			target.rpc_id(target.get_multiplayer_authority(),
+				"apply_poison", 3.0, burn_dps, data.display_name)
+	var storm := _variant_mod("storm_touched")
+	if storm > 0.0:
+		var best: Mob = null
+		var best_d := 6.0
+		for n in get_tree().get_nodes_in_group("mobs"):
+			var m := n as Mob
+			if m == null or m == self or m == target or not m.alive:
+				continue
+			if m.team == team:
+				continue
+			var d := target.global_position.distance_to(m.global_position)
+			if d < best_d:
+				best_d = d
+				best = m
+		if best != null:
+			best.take_damage(dealt * storm, credit, global_position, true, self)
+
+
+## Volatile death explosion (§A2.3 on-death seam): bursts
+## against the OPPOSING side — a converted Volatile explodes
+## against its former allies and never touches players; a
+## hostile one bursts on players (and converted mobs in
+## radius). Kill credit follows the converter when allied.
+func _volatile_blast() -> void:
+	var volatile := _variant_mod("volatile")
+	if volatile <= 0.0:
+		return
+	var dmg := data.damage * dmg_scale * _dmg_mult() * volatile
+	var credit := _convert_owner if team == TEAM_ALLIED else 0
+	Effects.burst(get_parent(), global_position + Vector3(0, 0.8, 0),
+		Color(1.0, 0.5, 0.2), 30, 6.0)
+	for n in get_tree().get_nodes_in_group("mobs"):
+		var m := n as Mob
+		if m == null or m == self or not m.alive or m.team == team:
+			continue
+		if global_position.distance_to(m.global_position) > 3.5:
+			continue
+		m.take_damage(dmg, credit, global_position, true, self)
+	if team == TEAM_HOSTILE:
+		for n in get_tree().get_nodes_in_group("players"):
+			var p := n as Node3D
+			if p == null or p.get("alive") == false:
+				continue
+			if global_position.distance_to(p.global_position) > 3.5:
+				continue
+			p.rpc_id(p.get_multiplayer_authority(), "take_damage", dmg, data.display_name)

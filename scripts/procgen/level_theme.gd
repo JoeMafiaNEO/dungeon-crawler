@@ -6,6 +6,11 @@ extends Resource
 
 @export var theme_id: String = ""
 @export var display_name: String = ""
+## Issue #292 P8 (§A2.4): the floor's variant theme family
+## ("fire" | "frost" | "storm" | "" = unthemed). Elite
+## modifier rolls weight toward the family. Act 2 building
+## weighting rides P5; this is the Act 1 floor-flavor leg.
+@export var variant_theme: String = ""
 
 # --- Layout ---
 @export var grid_size: int = 24 ## cells per side (arena is grid_size x grid_size)

@@ -191,6 +191,7 @@ func _run() -> void:
 	_test_revive_race_163()
 	_test_mob_status_rings_173()
 	_test_mob_conversion_286()
+	_test_mob_variety_292()
 	_test_seed_tiering_155()
 	_test_focus_hygiene_156()
 	_test_weapon_model_coverage_113()
@@ -40335,3 +40336,270 @@ func _test_rts_build_complete_251() -> void:
 	for n in displaced_mgrs:
 		n.add_to_group("rts_manager")
 	print("[Playtest] RTS build completion broadcast (issue #251) done.")
+
+## Stub player for mob-variety tests (#292 P8): records the
+## damage / poison / slow deliveries a modifier makes, without
+## a full Player scene.
+class VariantPlayerStub extends Node3D:
+	var alive := true
+	var stealthed := false
+	var hp := 100.0
+	var poison_calls: Array = []
+	var slow_calls: Array = []
+
+	@rpc("any_peer", "call_local")
+	func take_damage(amount: float, _attacker_name: String = "") -> void:
+		hp -= amount
+
+	@rpc("any_peer", "call_local")
+	func apply_poison(duration: float, dps: float, _src_name: String = "") -> void:
+		poison_calls.append([duration, dps])
+
+	@rpc("any_peer", "call_local")
+	func apply_slow(duration: float, mult: float) -> void:
+		slow_calls.append([duration, mult])
+
+
+func _test_mob_variety_292() -> void:
+	print("[Playtest] Procedural mob variety (issue #292 P8)...")
+	# Cross-section hygiene (the P3 pattern): free lingering
+	# fixtures from earlier sections NOW so group scans in this
+	# section see only its own nodes.
+	for g in ["mobs", "players", "dungeon", "decoys", "structures"]:
+		for n in get_nodes_in_group(g):
+			(n as Node).free()
+	var holder := Node3D.new()
+	holder.name = "MobVariety292Holder"
+	root.add_child(holder)
+	current_scene = holder
+	# --- Red-before gate (pin i): the per-spawn roll must exist.
+	# On the unmodified tree there is no variant roll at all.
+	if not ResourceLoader.exists("res://scripts/mobs/mob_variant.gd"):
+		_assert(false, "292(i) RED-BEFORE: no mob variant roll exists on the unmodified tree")
+		holder.free()
+		print("[Playtest] Procedural mob variety (issue #292 P8) done.")
+		return
+	var MV: GDScript = load("res://scripts/mobs/mob_variant.gd")
+	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")
+	var slime_data: Resource = load("res://data/mobs/slime.tres")
+	var boss_data: Resource = load("res://data/mobs/boss_boar.tres")
+	var ctx := {"theme": "", "top_floor": false, "level": 1}
+	var make_mob := func(pos: Vector3, mob_data: Resource, elite: bool, champion: bool, variant: Dictionary, hp_scale: float = 1.0, dmg_scale: float = 1.0) -> Node:
+		var m = MobScene.instantiate()
+		m.setup(700, mob_data, hp_scale, dmg_scale, elite, 1.0, champion, variant)
+		holder.add_child(m)
+		m.global_position = pos
+		return m
+	var rec_with := func(mods: Array) -> Dictionary:
+		return {"seed": 42, "hp_band": 1.0, "dmg_band": 1.0,
+			"size_band": 1.0, "speed_band": 1.0,
+			"modifiers": mods, "theme": "", "title": "", "special": ""}
+	# --- (i) regeneration: same seed + context, same record ----
+	var r1: Dictionary = MV.call("roll", 4471, "slime", 1, ctx)
+	var r2: Dictionary = MV.call("roll", 4471, "slime", 1, ctx)
+	_assert(r1 == r2, "292(i): same seed + context regenerates the same variant record")
+	_assert(bool(MV.call("validate", r1, "slime", 1, ctx)), "292(i): a rolled record validates by regeneration")
+	var tampered: Dictionary = r1.duplicate(true)
+	tampered["hp_band"] = float(tampered["hp_band"]) + 0.01
+	_assert(not bool(MV.call("validate", tampered, "slime", 1, ctx)), "292(i): a tampered record does not regenerate (client cannot invent a variant)")
+	var r3: Dictionary = MV.call("roll", 4472, "slime", 1, ctx)
+	_assert(r1 != r3, "292(i): a different seed rolls a different record")
+	# Band widths + modifier counts across many seeds (frequency
+	# is given-tier: regulars 0, elites 1, champions 2 distinct).
+	var bands_ok := true
+	var counts_ok := true
+	for s in range(1, 301):
+		var reg: Dictionary = MV.call("roll", s, "slime", 0, ctx)
+		if absf(float(reg["hp_band"]) - 1.0) > 0.1501 or absf(float(reg["dmg_band"]) - 1.0) > 0.1001:
+			bands_ok = false
+		if float(reg["size_band"]) < 0.8499 or float(reg["size_band"]) > 1.2001:
+			bands_ok = false
+		if float(reg["speed_band"]) < 0.8999 or float(reg["speed_band"]) > 1.1501:
+			bands_ok = false
+		if not (reg["modifiers"] as Array).is_empty():
+			counts_ok = false
+		var eli: Dictionary = MV.call("roll", s, "slime", 1, ctx)
+		if (eli["modifiers"] as Array).size() != 1:
+			counts_ok = false
+		var cha: Dictionary = MV.call("roll", s, "slime", 2, ctx)
+		var cmods: Array = cha["modifiers"]
+		if cmods.size() != 2 or str(cmods[0]["id"]) == str(cmods[1]["id"]):
+			counts_ok = false
+	_assert(bands_ok, "292: regular bands stay inside +-15% hp / +-10% dmg / size 0.85-1.2 / speed 0.9-1.15")
+	_assert(counts_ok, "292: modifier counts are given-tier (regular 0, elite 1, champion 2 distinct)")
+	# Theme weighting (Act 1 flavor): frost context rolls
+	# Frostbound more often than unthemed over the same seeds.
+	var frost_ctx := {"theme": "frost", "top_floor": false, "level": 1}
+	var frost_hits := 0
+	var plain_hits := 0
+	for s in range(1, 401):
+		if bool(MV.call("has_modifier", MV.call("roll", s, "slime", 1, frost_ctx), "frostbound")):
+			frost_hits += 1
+		if bool(MV.call("has_modifier", MV.call("roll", s, "slime", 1, ctx), "frostbound")):
+			plain_hits += 1
+	_assert(frost_hits > plain_hits, "292: frost theme weighting rolls Frostbound more often (%d > %d)" % [frost_hits, plain_hits])
+	# --- (v) bosses roll no bands -------------------------------
+	var boss_rec: Dictionary = MV.call("roll", 99, "boss_boar", 3, ctx)
+	_assert(float(boss_rec["hp_band"]) == 1.0 and float(boss_rec["dmg_band"]) == 1.0 \
+		and (boss_rec["modifiers"] as Array).is_empty(),
+		"292(v): a boss roll is neutral (no bands, no modifiers)")
+	var boss_mob = make_mob.call(Vector3(300, 0, 300), boss_data, false, false,
+		rec_with.call([{"id": "armored", "value": 0.5}]), 2.0, 1.0)
+	_assert(absf(float(boss_mob.get("max_hp")) - float(boss_data.get("health")) * 2.0) < 0.01,
+		"292(v): setup refuses bands on a boss even if handed a banded record")
+	# --- (iii) bands compose with difficulty scaling -------------
+	var banded: Dictionary = rec_with.call([])
+	banded["hp_band"] = 1.1
+	banded["dmg_band"] = 1.2
+	banded["size_band"] = 1.1
+	banded["speed_band"] = 1.1
+	var bm = make_mob.call(Vector3(0, 0, 0), slime_data, false, false, banded, 2.0, 3.0)
+	_assert(absf(float(bm.get("max_hp")) - 30.0 * 2.0 * 1.1) < 0.01,
+		"292(iii): hp band multiplies the already-scaled HP (composes, never replaces)")
+	_assert(absf(float(bm.call("_dmg_mult")) - 1.2) < 0.001,
+		"292(iii): dmg band folds into the outgoing damage multiplier")
+	_assert(absf(float(bm.call("_move_speed_mult")) - 1.1) < 0.001,
+		"292(iii): speed band folds into the move-speed multiplier")
+	_assert(absf((bm.get("_base_scale") as Vector3).x - 1.1) < 0.001,
+		"292(iii): size band multiplies the base scale")
+	# --- (vi) neutral roll is today's game ----------------------
+	var plain = make_mob.call(Vector3(5, 0, 0), slime_data, false, false, {})
+	var neutral = make_mob.call(Vector3(7, 0, 0), slime_data, false, false, MV.call("neutral"))
+	_assert(float(plain.get("max_hp")) == float(neutral.get("max_hp")) \
+		and float(plain.call("_dmg_mult")) == float(neutral.call("_dmg_mult")) \
+		and float(plain.call("_move_speed_mult")) == float(neutral.call("_move_speed_mult")) \
+		and (plain.get("_base_scale") as Vector3) == (neutral.get("_base_scale") as Vector3) \
+		and int(neutral.call("status_mask")) == 0,
+		"292(vi): a neutral (1.0-band) variant is behavior-identical to no variant")
+	# --- (iv) elite modifier readable before first hit ----------
+	var thorned = make_mob.call(Vector3(10, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "thorned", "value": 0.25}]))
+	var label: Label3D = thorned.get_node("Label3D")
+	_assert(label.text.begins_with("Thorned"), "292(iv): nameplate carries the modifier prefix (%s)" % label.text)
+	var sprite: AnimatedSprite3D = thorned.get_node("AnimatedSprite3D")
+	_assert(sprite.modulate != Color.WHITE, "292(iv): per-spawn tint is applied at setup")
+	_assert(thorned.get_node_or_null("VariantTell") != null, "292(iv): permanent effect tell rides spawn data")
+	# --- (ii) replay carries record + champion ------------------
+	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
+	_assert(dsrc.contains("mob.is_champion, mob.variant"),
+		"292(ii): the late-join replay passes is_champion AND the variant record")
+	var champ_rec: Dictionary = MV.call("roll", 1234, "slime", 2, ctx)
+	var host_side = make_mob.call(Vector3(15, 0, 0), slime_data, true, true, champ_rec)
+	var joiner_side = make_mob.call(Vector3(17, 0, 0), slime_data, true, true, champ_rec.duplicate(true))
+	_assert((host_side.get_node("Label3D") as Label3D).text == (joiner_side.get_node("Label3D") as Label3D).text \
+		and float(host_side.get("max_hp")) == float(joiner_side.get("max_hp")) \
+		and (host_side.get_node("AnimatedSprite3D") as AnimatedSprite3D).modulate \
+			== (joiner_side.get_node("AnimatedSprite3D") as AnimatedSprite3D).modulate,
+		"292(ii): a late joiner renders the same variant + champion tell as the host")
+	# --- Modifier behaviors (server-decided, real seams) --------
+	# Armored: damage reduction in take_damage.
+	var armored = make_mob.call(Vector3(20, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "armored", "value": 0.5}]))
+	var arm_hp0: float = float(armored.get("hp"))
+	armored.call("take_damage", 10.0, 0, Vector3(19, 0, 0))
+	_assert(absf((arm_hp0 - float(armored.get("hp"))) - 5.0) < 0.01,
+		"292: Armored halves incoming damage")
+	# Regenerating: HP regen tick.
+	var regen = make_mob.call(Vector3(25, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "regenerating", "value": 0.02}]))
+	regen.set("hp", float(regen.get("max_hp")) - 10.0)
+	regen.call("_tick_variant", 1.0)
+	_assert(float(regen.get("hp")) > float(regen.get("max_hp")) - 10.0,
+		"292: Regenerating restores HP over time")
+	# Swift: speed + attack cooldown.
+	var swift = make_mob.call(Vector3(30, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "swift", "value": 0.3}]))
+	_assert(float(swift.call("_move_speed_mult")) > 1.29, "292: Swift raises move speed")
+	_assert(float(swift.call("_attack_cooldown")) < float(slime_data.get("attack_cooldown")),
+		"292: Swift shortens the attack cooldown")
+	# Venomous: poison DoT on a mob victim + status ring bit.
+	var venom = make_mob.call(Vector3(35, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "venomous", "value": 0.6}]))
+	var venom_victim = make_mob.call(Vector3(36, 0, 0), slime_data, false, false, {})
+	venom.set("_target", venom_victim)
+	venom.call("_do_attack")
+	_assert(float(venom_victim.get("_poison_t")) > 0.0, "292: Venomous poisons its victim")
+	_assert(int(venom_victim.call("status_mask")) & 128 != 0, "292: poison feeds the status rings (bit 128)")
+	var vv_hp: float = float(venom_victim.get("hp"))
+	venom_victim.call("_tick_variant", 1.0)
+	_assert(float(venom_victim.get("hp")) < vv_hp, "292: poison ticks damage over time")
+	# Vampiric: hits heal the mob.
+	var vamp = make_mob.call(Vector3(40, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "vampiric", "value": 0.5}]))
+	vamp.set("hp", float(vamp.get("max_hp")) - 10.0)
+	var vamp_victim = make_mob.call(Vector3(41, 0, 0), slime_data, false, false, {})
+	vamp.set("_target", vamp_victim)
+	# Hostile-vs-hostile melee never happens via _pick_target;
+	# drive the hit-dealt hook directly (the arrow/melee seam).
+	vamp.call("_on_hit_dealt", vamp_victim, 6.0)
+	_assert(float(vamp.get("hp")) > float(vamp.get("max_hp")) - 10.0,
+		"292: Vampiric heals the mob on hit")
+	# Frostbound slows, Ember-touched burns, Storm-touched chains.
+	var frost = make_mob.call(Vector3(45, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "frostbound", "value": 0.3}]))
+	var frost_victim = make_mob.call(Vector3(46, 0, 0), slime_data, false, false, {})
+	frost.call("_on_hit_dealt", frost_victim, 6.0)
+	_assert(float(frost_victim.get("_slow_t")) > 0.0, "292: Frostbound slows its victim")
+	var ember = make_mob.call(Vector3(50, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "ember_touched", "value": 0.5}]))
+	var ember_victim = make_mob.call(Vector3(51, 0, 0), slime_data, false, false, {})
+	ember.call("_on_hit_dealt", ember_victim, 6.0)
+	_assert(float(ember_victim.get("_burn_t")) > 0.0, "292: Ember-touched burns its victim")
+	var storm = make_mob.call(Vector3(55, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "storm_touched", "value": 0.5}]))
+	storm.call("convert_to_side", 1)
+	var storm_victim = make_mob.call(Vector3(56, 0, 0), slime_data, false, false, {})
+	var storm_chain = make_mob.call(Vector3(58, 0, 0), slime_data, false, false, {})
+	var chain_hp: float = float(storm_chain.get("hp"))
+	storm.call("_on_hit_dealt", storm_victim, 6.0)
+	_assert(float(storm_chain.get("hp")) < chain_hp, "292: Storm-touched chains to a nearby opposing mob")
+	# Volatile: explodes on death against the opposing side.
+	var volatile = make_mob.call(Vector3(60, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "volatile", "value": 2.0}]))
+	volatile.call("convert_to_side", 1)
+	var blast_victim = make_mob.call(Vector3(61, 0, 0), slime_data, false, false, {})
+	var blast_hp: float = float(blast_victim.get("hp"))
+	volatile.call("take_damage", 999.0, 0, Vector3(59, 0, 0))
+	_assert(not bool(volatile.get("alive")) and float(blast_victim.get("hp")) < blast_hp,
+		"292: Volatile explodes on death (converted: against its former side)")
+	# --- (vii) converted variant keeps its variant --------------
+	var conv_thorned = make_mob.call(Vector3(70, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "thorned", "value": 0.5}]))
+	var record_before: Dictionary = (conv_thorned.get("variant") as Dictionary).duplicate(true)
+	conv_thorned.call("convert_to_side", 1)
+	_assert((conv_thorned.get("variant") as Dictionary) == record_before,
+		"292(vii): conversion touches no spawn-side variant state")
+	var former_ally = make_mob.call(Vector3(71, 0, 0), slime_data, false, false, {})
+	var ally_hp: float = float(former_ally.get("hp"))
+	conv_thorned.call("take_damage", 10.0, 0, former_ally.global_position, false, former_ally)
+	_assert(float(former_ally.get("hp")) < ally_hp,
+		"292(vii): a converted Thorned brute reflects its former allies' hits")
+	_assert(conv_thorned.get_node_or_null("VariantTell") != null \
+		and int(conv_thorned.call("status_mask")) & 64 != 0,
+		"292(vii): variant tell and golden conversion ring compose")
+	# --- Named mini-boss (champion + title + special) -----------
+	var top_ctx := {"theme": "", "top_floor": true, "level": 6}
+	var mini_rec: Dictionary = MV.call("roll", 777, "slime", 2, top_ctx)
+	_assert(str(mini_rec.get("title", "")) != "" and str(mini_rec.get("special", "")) in ["slam", "charge"],
+		"292: a top-floor champion rolls a generated title + one special (mini-boss)")
+	var mini = make_mob.call(Vector3(80, 0, 0), slime_data, true, true, mini_rec)
+	_assert(bool(mini.get("_is_miniboss")), "292: the mini-boss flag is set from the record")
+	_assert((mini.get_node("Label3D") as Label3D).text.contains(str(mini_rec["title"])),
+		"292: the mini-boss nameplate carries its generated title")
+	var plain_champ_rec: Dictionary = MV.call("roll", 777, "slime", 2, ctx)
+	_assert(str(plain_champ_rec.get("title", "")) == "",
+		"292: a non-top-floor champion rolls no mini-boss title")
+	# --- Converted arrows never hit players ---------------------
+	var ply = VariantPlayerStub.new()
+	ply.name = "VariantPlayer"
+	holder.add_child(ply)
+	ply.add_to_group("players")
+	ply.global_position = Vector3(90, 0, 90)
+	var arr = load("res://scripts/combat/enemy_arrow.gd").new()
+	arr.setup(Vector3.ZERO, 8.0, 1, 1)
+	holder.add_child(arr)
+	arr.global_position = Vector3(90, 1.0, 90)
+	arr.call("_physics_process", 0.016)
+	_assert(float(ply.get("hp")) == 100.0, "292: a converted mob's arrow never damages a player")
+	holder.free()
+	print("[Playtest] Procedural mob variety (issue #292 P8) done.")

@@ -1878,7 +1878,12 @@ func request_state() -> void:
 	for m in $Mobs.get_children():
 		var mob := m as Mob
 		if mob != null and mob.alive:
-			rpc_id(sender, "spawn_mob", mob.mob_id, mob.data.id, mob.position, mob.hp_scale, mob.dmg_scale, mob.is_elite, mob.reward_scale)
+			# Issue #292 P8: the replay carries the full variant
+			# record AND is_champion (the pre-existing omission,
+			# fixed here) — a late joiner renders the same
+			# variant + champion tell as the host (pin ii). The
+			# snapshot still carries no variant identity.
+			rpc_id(sender, "spawn_mob", mob.mob_id, mob.data.id, mob.position, mob.hp_scale, mob.dmg_scale, mob.is_elite, mob.reward_scale, mob.is_champion, mob.variant)
 	for p in $Pickups.get_children():
 		var pickup := p as ItemPickup
 		if pickup != null and not pickup.claimed:
@@ -2339,7 +2344,7 @@ func _spawn_market_mob() -> void:
 	_mob_id += 1
 	var hp_scale := _hp_scale()
 	var dmg_scale := _danger_mult() * NetworkManager.host_difficulty
-	rpc("spawn_mob", _mob_id, data.id, pos, hp_scale, dmg_scale, elite and not data.is_boss, _danger_mult(), champion and not data.is_boss)
+	rpc("spawn_mob", _mob_id, data.id, pos, hp_scale, dmg_scale, elite and not data.is_boss, _danger_mult(), champion and not data.is_boss, _roll_variant(data, elite, champion))
 
 
 func _spawn_market_loot() -> void:
@@ -3380,7 +3385,7 @@ func _process_waves(delta: float) -> void:
 				var tier := int(pick.get("tier", 1 if bool(pick.get("elite", false)) else 0))
 				var elite := tier >= 1 and not data.is_boss
 				var champion := tier >= 2 and not data.is_boss
-				rpc("spawn_mob", _mob_id, data.id, _random_mob_pos(), hp_scale, dmg_scale, elite, _danger_mult(), champion)
+				rpc("spawn_mob", _mob_id, data.id, _random_mob_pos(), hp_scale, dmg_scale, elite, _danger_mult(), champion, _roll_variant(data, elite, champion))
 			# Issue #27: count ALIVE mobs, not raw $Mobs children — a lingering
 			# non-mob child (or dead mob awaiting free) must not stall the wave.
 			if mobs_to_spawn <= 0:
@@ -3781,14 +3786,50 @@ func _pick_mob_type() -> MobData:
 	return _mob_data(type_id)
 
 
+## Issue #292 P8 (Amendment 1 §A2.1): server-roll a variant
+## record at the same decision point that computes
+## hp_scale/dmg_scale. The seed is server-allocated; clients
+## never roll — the record rides spawn_mob as data and applies
+## in Mob.setup() on every peer. Bosses roll neutral.
+func _roll_variant(data: MobData, elite: bool, champion: bool) -> Dictionary:
+	if data == null:
+		return {}
+	var tier := MobVariant.TIER_REGULAR
+	if data.is_boss:
+		tier = MobVariant.TIER_BOSS
+	elif champion:
+		tier = MobVariant.TIER_CHAMPION
+	elif elite:
+		tier = MobVariant.TIER_ELITE
+	return MobVariant.roll(_server_rng.randi(), data.id, tier, _variant_ctx())
+
+
+## Issue #292 P8: the roll context — Act 1 floor flavor from
+## the LevelTheme's variant_theme family ("" = unthemed),
+## top-floor gate for named mini-bosses, and level depth.
+## Act 2 building-theme weighting is HELD until P5 lands
+## (§A2.4) — no identity function is invented here; the
+## top-floor read below is what is reachable today: the final
+## wave of an Act 1 floor, or an Act 2 building floor at
+## depth >= 2 (true building-top identity rides P5).
+func _variant_ctx() -> Dictionary:
+	var family := ""
+	if theme != null:
+		family = theme.variant_theme
+	var top_floor := wave >= TOTAL_WAVES
+	if act2_context == "building" and floor_index >= 2:
+		top_floor = true
+	return {"theme": family, "top_floor": top_floor, "level": level_number}
+
+
 @rpc("any_peer", "call_local")
-func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0, dmg_scale: float = 1.0, elite: bool = false, reward_scale: float = 1.0, champion: bool = false) -> void:
+func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0, dmg_scale: float = 1.0, elite: bool = false, reward_scale: float = 1.0, champion: bool = false, variant: Dictionary = {}) -> void:
 	var data := _mob_data(type_id)
 	if data == null:
 		return
 	var m := MobScene.instantiate() as Mob
 	m.name = "Mob_%d" % mob_id
-	m.setup(mob_id, data, hp_scale, dmg_scale, elite, reward_scale, champion)
+	m.setup(mob_id, data, hp_scale, dmg_scale, elite, reward_scale, champion, variant)
 	m.position = pos
 	$Mobs.add_child(m)
 	if data.is_boss:
@@ -3808,9 +3849,9 @@ func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0
 ## Fires an enemy arrow on all peers. Each peer simulates its own copy;
 ## only the server applies damage (see EnemyArrow).
 @rpc("any_peer", "call_local")
-func spawn_arrow(origin: Vector3, dir: Vector3, damage: float, speed: float, shooter_name: String = "Goblin Archer", shooter_team: int = 0, shooter_attacker: int = 0) -> void:
+func spawn_arrow(origin: Vector3, dir: Vector3, damage: float, speed: float, shooter_name: String = "Goblin Archer", shooter_team: int = 0, shooter_attacker: int = 0, shooter_mob_id: int = 0) -> void:
 	var arrow := EnemyArrow.new()
-	arrow.setup(dir.normalized() * speed, damage, shooter_team, shooter_attacker)
+	arrow.setup(dir.normalized() * speed, damage, shooter_team, shooter_attacker, shooter_mob_id)
 	arrow.attacker_name = shooter_name
 	add_child(arrow)
 	arrow.global_position = origin
@@ -3996,7 +4037,7 @@ func server_spawn_mob(type_id: String, pos: Vector3, force_elite: bool = false) 
 	_mob_id += 1
 	var data := _mob_data(type_id)
 	var elite := data != null and not data.is_boss and (force_elite or randf() < 0.10)
-	rpc("spawn_mob", _mob_id, type_id, pos, _danger_mult() * NetworkManager.host_difficulty, _danger_mult() * NetworkManager.host_difficulty, elite, _danger_mult())
+	rpc("spawn_mob", _mob_id, type_id, pos, _danger_mult() * NetworkManager.host_difficulty, _danger_mult() * NetworkManager.host_difficulty, elite, _danger_mult(), false, _roll_variant(data, elite, false))
 
 
 ## Random floor position in the arena (apex Horror phaseshift teleports).

@@ -60,6 +60,16 @@ var _phb_img_h: int = 22
 var damage := 10.0
 var attack_cooldown := 0.5
 var move_speed := 5.0
+## Issue #292 P8: mob-modifier status on the player —
+## Venomous/Ember DoT and Frostbound slow, delivered by
+## rpc_id to this player's authority peer and ticked there
+## through take_damage (breather gates apply).
+var _poison_t := 0.0
+var _poison_dps := 0.0
+var _poison_src := ""
+var _poison_tick := 0.0
+var _slow_t := 0.0
+var _slow_mult := 1.0
 var attack_range := 2.8
 var xp_mult := 1.0
 # Every carried item applies its bonuses and multipliers. Death wipes them all.
@@ -4257,6 +4267,7 @@ func _physics_process(delta: float) -> void:
 			_emit_snapshot(delta)
 		return
 	if is_multiplayer_authority():
+		_tick_variant_status(delta)
 		_tick_revive_channel(delta)
 		_tick_repair_channel(delta)
 		_tick_plant_hold(delta)
@@ -4374,6 +4385,10 @@ func _physics_process(delta: float) -> void:
 			# Second Wind folds where move_speed is
 			# consumed — below 25% HP, +X% move speed.
 			var spd := _buff_mult("speed")
+			# Issue #292 P8: Frostbound slow folds at the
+			# move-speed read.
+			if _slow_t > 0.0:
+				spd *= _slow_mult
 			if hp < max_hp * 0.25:
 				spd *= 1.0 + _tree_behavior_pct(
 					"second_wind") / 100.0
@@ -7567,6 +7582,40 @@ func _check_buff_expiry() -> void:
 			_buff_announced[stat] = false
 			if hud != null:
 				hud.toast("%s boost wore off." % stat.capitalize())
+
+
+## Issue #292 P8: Venomous/Ember DoT on the player. Authority
+## peer only (delivered by rpc_id); ticks through take_damage
+## so pause/inventory breathers and reductions apply.
+@rpc("any_peer", "call_local")
+func apply_poison(duration: float, dps: float, src_name: String = "") -> void:
+	if not is_multiplayer_authority() or not alive:
+		return
+	_poison_t = maxf(_poison_t, duration)
+	_poison_dps = maxf(_poison_dps, dps)
+	_poison_src = src_name
+
+
+## Issue #292 P8: Frostbound slow on the player.
+@rpc("any_peer", "call_local")
+func apply_slow(duration: float, mult: float) -> void:
+	if not is_multiplayer_authority() or not alive:
+		return
+	_slow_t = maxf(_slow_t, duration)
+	_slow_mult = minf(_slow_mult, clampf(mult, 0.0, 1.0))
+
+
+func _tick_variant_status(delta: float) -> void:
+	if _slow_t > 0.0:
+		_slow_t -= delta
+		if _slow_t <= 0.0:
+			_slow_mult = 1.0
+	if _poison_t > 0.0 and alive:
+		_poison_t -= delta
+		_poison_tick += delta
+		while _poison_tick >= 0.5:
+			_poison_tick -= 0.5
+			take_damage(_poison_dps * 0.5, _poison_src)
 
 
 @rpc("any_peer", "call_local")
