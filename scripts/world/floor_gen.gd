@@ -18,6 +18,7 @@ extends RefCounted
 const WorldGen := preload("res://scripts/world/world_gen.gd")
 const BuildingGen := preload("res://scripts/world/building_gen.gd")
 const BuildingSelect := preload("res://scripts/world/building_select.gd")
+const BuildingTheme := preload("res://scripts/world/building_theme.gd")
 
 const SALT_SEED := 5001
 ## The home building's floors, in order (issue #205 S3).
@@ -73,7 +74,8 @@ static func record_for(key: String,
 			"span_z": hspanz, "massing": 0, "origin": horigin,
 			"doorstep": hdw["doorstep"],
 			"gap_center": hdw["gap_center"], "density": 0.42,
-			"kind": "village", "playable": true}
+			"kind": "village", "playable": true,
+			"theme_family": "home"}
 	var b: Dictionary = WorldGen.building_at(seed, wlx, wlz)
 	if b.is_empty():
 		return {}
@@ -98,7 +100,13 @@ static func record_for(key: String,
 		"gap_center": dw["gap_center"],
 		"density": float(dens["density"]),
 		"kind": str(dens["kind"]),
-		"playable": BuildingSelect.is_playable(seed, wlx, wlz)}
+		"playable": BuildingSelect.is_playable(seed, wlx, wlz),
+		# Issue #289 (P5): the building theme identity
+		# rides the record, so the floors behind the
+		# door and the dressed shell in the street are
+		# the same derivation.
+		"theme_family": str(BuildingTheme.identity_for(
+			wlx, wlz)["family"])}
 
 
 static func is_home_key(key: String, home_anchor: Dictionary) -> bool:
@@ -202,8 +210,20 @@ static func theme_for(record: Dictionary, floor_idx: int,
 	var t := LevelTheme.new()
 	t.theme_id = "floor"
 	var kind := str(record.get("kind", "city"))
+	# Issue #289 (P5): floor synthesis derives from the
+	# building identity. The record stamp is the same pure
+	# derivation; a record without one (hand-built) derives
+	# from its key, so the family can never disagree with
+	# the street.
+	var family := str(record.get("theme_family", ""))
+	if family == "":
+		family = str(BuildingTheme.identity_for_key(
+			str(record.get("key", ""))).get("family", ""))
+	t.theme_family = family
+	var fam_label := family if family in ["fire", "frost",
+		"storm"] else kind
 	t.display_name = "%s — Floor %d" % [
-		kind.capitalize(), floor_idx + 1]
+		fam_label.capitalize(), floor_idx + 1]
 	t.grid_size = grid_for(record, floor_idx)
 	t.cell_size = 2.0
 	# District character drives the palette.
@@ -220,6 +240,14 @@ static func theme_for(record: Dictionary, floor_idx: int,
 			t.ground_color = Color(0.32, 0.33, 0.30)
 			t.wall_color = Color(0.42, 0.38, 0.34)
 			t.obstacle_color = Color(0.38, 0.36, 0.33)
+	# Issue #289 (P5): elemental floors lean into the
+	# building family; district floors keep the district
+	# palette exactly as before.
+	if family in ["fire", "frost", "storm"]:
+		var lean := BuildingTheme.floor_lean_for_family(family)
+		t.ground_color = t.ground_color.lerp(lean, 0.35)
+		t.wall_color = t.wall_color.lerp(lean, 0.30)
+		t.obstacle_color = t.obstacle_color.lerp(lean, 0.30)
 	t.obstacle_entries = [
 		{"type": "pillar", "weight": 3.0, "size": 1},
 		{"type": "rubble", "weight": 2.0, "size": 1},

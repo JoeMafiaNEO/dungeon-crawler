@@ -11,6 +11,11 @@ extends Resource
 ## modifier rolls weight toward the family. Act 2 building
 ## weighting rides P5; this is the Act 1 floor-flavor leg.
 @export var variant_theme: String = ""
+## Issue #289 (P5): the Act 2 building theme family this
+## synthesized floor belongs to (fire/frost/storm or a
+## district kind); "" on authored themes (Act 1, home).
+## The boss loot pool reads it — street and pool agree.
+@export var theme_family: String = ""
 
 # --- Layout ---
 @export var grid_size: int = 24 ## cells per side (arena is grid_size x grid_size)

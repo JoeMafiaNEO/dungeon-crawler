@@ -326,6 +326,7 @@ func _run() -> void:
 	_test_proc_chains_285()
 	_test_proc_effects_287()
 	_test_build_portability_290()
+	_test_building_theme_289()
 	_print_results()
 	quit()
 
@@ -7641,6 +7642,196 @@ func _test_build_portability_290() -> void:
 			DirAccess.remove_absolute(scratch.path_join(f))
 		DirAccess.remove_absolute(scratch)
 	print("[Playtest] Build portability (issue #290) done.")
+## Issue #289 (P5): Act 2 building theme dressing. The
+## building theme identity (anchor-lot key + WORLD_SEED)
+## connects the shell to the floors: street read and boss
+## loot pool agree by construction.
+func _test_building_theme_289() -> void:
+	print("[Playtest] Building theme dressing (issue #289)...")
+	var BT = load("res://scripts/world/building_theme.gd")
+	if BT == null:
+		_assert(false, "289: BuildingTheme exists (ii)")
+		print("[Playtest] Building theme dressing (issue #289) done.")
+		return
+	var WorldGenRes = load("res://scripts/world/world_gen.gd")
+	var FloorGenRes = load("res://scripts/world/floor_gen.gd")
+	var ProcItemsRes = load("res://scripts/items/proc_items.gd")
+	var seed: int = WorldGenRes.WORLD_SEED
+	# (i) the identity is a pure function of the anchor lot:
+	# same building, same identity and dressing, every peer,
+	# zero wire cost.
+	var id1: Dictionary = BT.call("identity_for", 3, -7)
+	var id2: Dictionary = BT.call("identity_for", 3, -7)
+	_assert(JSON.stringify(id1) == JSON.stringify(id2),
+		"289: same lot derives the identical identity twice (i)")
+	var idk: Dictionary = BT.call("identity_for_key", "3,-7")
+	_assert(JSON.stringify(id1) == JSON.stringify(idk),
+		"289: the key form derives the same identity (i)")
+	_assert(not id1.has("peer") and not id1.has("wire")
+			and not id1.has("rpc"),
+		"289: the identity carries no peer/wire payload (i)")
+	var fams := {}
+	for wlx in range(-10, 10):
+		for wlz in range(-10, 10):
+			var fam := str(BT.call("identity_for",
+				wlx, wlz).get("family", ""))
+			fams[fam] = true
+	_assert(fams.has("fire") and fams.has("frost")
+			and fams.has("storm") and not fams.has("")
+			and (fams.has("city") or fams.has("village")
+				or fams.has("wilderness")),
+		"289: identity space = elementals + district kinds (i)")
+	_assert(str(BT.call("boss_profile_for_family", "fire"))
+			== "boss_fire"
+		and str(BT.call("boss_profile_for_family", "frost"))
+			== "boss_frost"
+		and str(BT.call("boss_profile_for_family", "storm"))
+			== "boss_storm",
+		"289: elemental families map to their boss pools (ii)")
+	_assert(str(BT.call("boss_profile_for_family", "city")) == ""
+		and str(BT.call("boss_profile_for_family", "home")) == "",
+		"289: district/home families carry no boss pool (ii)")
+	var banner_cols := {}
+	for fam in ["fire", "frost", "storm"]:
+		var bc: Color = BT.call("banner_color_for_family", fam)
+		banner_cols[bc] = true
+	_assert(banner_cols.size() == 3,
+		"289: signage colors distinguish the families (i)")
+	# (ii) a building's boss draws from its theme pool: find
+	# a real fire building near a fixture city, then walk
+	# record -> floor theme -> boss profile -> rolled affixes.
+	var city: Dictionary = {}
+	for gx in range(-6, 7):
+		for gz in range(-6, 7):
+			var st: Dictionary = WorldGenRes.settlement_in_cell(
+				seed, gx, gz)
+			if not st.is_empty() and str(st["kind"]) == "city":
+				city = st
+				break
+		if not city.is_empty():
+			break
+	_assert(not city.is_empty(), "289: fixture city found (ii)")
+	var fire_key := ""
+	var fire_rec: Dictionary = {}
+	var fire_chunk := Vector2i(2147483647, 0)
+	if not city.is_empty():
+		var ccen: Vector2 = city.get("center", Vector2.ZERO)
+		var ccx := int(floor(ccen.x
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		var ccz := int(floor(ccen.y
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		for cx in range(ccx - 2, ccx + 3):
+			for cz in range(ccz - 2, ccz + 3):
+				var chunk = WorldGenRes.generate_chunk(cx, cz, seed)
+				for b in chunk.buildings:
+					var wlx2 := cx * 16 + int(b[0])
+					var wlz2 := cz * 16 + int(b[1])
+					if str(BT.call("identity_for", wlx2,
+							wlz2).get("family", "")) != "fire":
+						continue
+					var k := "%d,%d" % [wlx2, wlz2]
+					var r: Dictionary = FloorGenRes.record_for(k)
+					if r.is_empty():
+						continue
+					fire_key = k
+					fire_rec = r
+					fire_chunk = Vector2i(cx, cz)
+					break
+				if fire_key != "":
+					break
+			if fire_key != "":
+				break
+	_assert(fire_key != "",
+		"289: fixture fire building found (ii)")
+	if fire_key != "":
+		_assert(str(fire_rec.get("theme_family", "")) == "fire",
+			"289: the record carries the building identity (ii)")
+		var top := int(fire_rec["floors"]) - 1
+		var th = FloorGenRes.theme_for(fire_rec, top, 2, false)
+		_assert(str(th.get("theme_family")) == "fire",
+			"289: floor synthesis derives from the identity (ii)")
+		_assert(str(th.boss_id) != "",
+			"289: the top floor still seats its boss (ii)")
+		var prof := str(BT.call("boss_profile_for_family",
+			str(th.get("theme_family"))))
+		var rec2: Dictionary = ProcItemsRes.roll_record(424242,
+			"iron_sword", 4, {"profile": prof, "luck": 100.0,
+			"cycle": 1, "buildings": 0, "depth": top + 1,
+			"mob_id": str(th.boss_id), "theme": "fire"})
+		var affs: Array = rec2.get("affixes", [])
+		var all_fire := not affs.is_empty()
+		for a in affs:
+			var d: Dictionary = ProcItemsRes.affix_def(
+				str(a["id"]))
+			if str(d.get("theme", "")) != "fire":
+				all_fire = false
+		_assert(all_fire,
+			"289: the boss pool rolls only its theme (ii)")
+	var mob_src := FileAccess.get_file_as_string(
+		"res://scripts/mobs/mob.gd")
+	_assert(mob_src.contains("theme_family"),
+		"289: the boss drop reads the building family (ii)")
+	# (iii) the home building is unchanged: six Act 1
+	# floors, no theme, no dressing on the standalone path.
+	var home_rect := {"rect_x": 800.0, "rect_z": 800.0,
+		"rect_w": 64.0, "rect_d": 64.0, "footprint": 64.0}
+	var hrec: Dictionary = FloorGenRes.record_for("100,100",
+		home_rect)
+	_assert(str(hrec.get("theme_family", "")) == "home"
+			and int(hrec["floors"]) == 6,
+		"289: the home record reads home, six floors (iii)")
+	var home_ids := ["village", "dungeon", "depths",
+		"supermarket", "misty_docks", "warlord"]
+	var home_ok := true
+	for i in 6:
+		var hth = FloorGenRes.theme_for(hrec, i, 0, true)
+		if hth.theme_id != home_ids[i] \
+				or str(hth.get("theme_family")) != "":
+			home_ok = false
+	_assert(home_ok,
+		"289: home floors stay the six Act 1 themes, unthemed (iii)")
+	var streamer_src := FileAccess.get_file_as_string(
+		"res://scripts/world/world_streamer.gd")
+	var standalone_body := _bughunt_body(streamer_src,
+		"build_standalone_building")
+	_assert(not standalone_body.contains("BuildingTheme"),
+		"289: the home shell path carries no theme dressing (iii)")
+	# (iv) cold-cache: the identity derivation reads no
+	# cache (the suite itself runs fresh-XDG = cold), and
+	# dressing adds instances without collision, so it
+	# cannot mask a spawn fall-through.
+	var bt_src := FileAccess.get_file_as_string(
+		"res://scripts/world/building_theme.gd")
+	_assert(not bt_src.contains("WorldCache"),
+		"289: identity derivation is cache-independent (iv)")
+	if fire_key != "":
+		var StreamerRes = load(
+			"res://scripts/world/world_streamer.gd")
+		var st2 = StreamerRes.new()
+		get_root().add_child(st2)
+		st2.call("_build_chunk", fire_chunk.x, fire_chunk.y)
+		var arec: Dictionary = (st2.get("_active")
+			as Dictionary)["%d,%d" % [fire_chunk.x, fire_chunk.y]]
+		var bnode: Node = st2.call("_make_buildings", arec)
+		var astate: Dictionary = st2.call("debug_chunk_state",
+			fire_chunk.x, fire_chunk.y)
+		var dress_mat = st2.get("_dressing_mat")
+		var dress_instances := 0
+		for c in bnode.get_children():
+			if c is MultiMeshInstance3D and \
+					(c as MultiMeshInstance3D).material_override \
+					== dress_mat:
+				dress_instances += (c as MultiMeshInstance3D)\
+					.multimesh.instance_count
+		_assert(dress_instances > 0,
+			"289: the themed chunk wears its dressing (iv)")
+		_assert(int(astate["collision_shapes"])
+				== int(astate["shell_pieces"])
+				+ int(astate["playable_doors"]),
+			"289: dressing adds no collision (iv)")
+		get_root().remove_child(st2)
+		st2.free()
+	print("[Playtest] Building theme dressing (issue #289) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
@@ -12935,6 +13126,8 @@ func _test_facades_208() -> void:
 	if fc.x != 2147483647:
 		var exp_shells := 0
 		var exp_playable := 0
+		var exp_dress := 0
+		var BTRes = load("res://scripts/world/building_theme.gd")
 		var tint_set := {}
 		for b in fdata.buildings:
 			var plan: Dictionary = BuildingGenRes.plan_for(seed,
@@ -12954,6 +13147,13 @@ func _test_facades_208() -> void:
 				exp_playable += 1
 			else:
 				exp_shells += 1
+			# Issue #289 (P5): every building also wears
+			# its theme dressing (banner + ground marks).
+			exp_dress += 1 + int(BTRes.call(
+				"ground_instances_for_family",
+				str(BTRes.call("identity_for",
+					fc.x * 16 + int(b[0]),
+					fc.y * 16 + int(b[1])).get("family", ""))))
 		var st2 = StreamerRes.new()
 		root.add_child(st2)
 		st2.call("_build_chunk", fc.x, fc.y)
@@ -12980,12 +13180,12 @@ func _test_facades_208() -> void:
 				mats[(c as MultiMeshInstance3D).material_override] = true
 				inst_total += mm.instance_count
 		_assert(inst_total == exp_shells
-				+ int(astate2["playable_doors"]),
-			"208: instanced pieces == shells + door slabs")
+				+ int(astate2["playable_doors"]) + exp_dress,
+			"208: instanced pieces == shells + door slabs + dressing (#289)")
 		_assert(mats.size() == fvars.size()
 				+ (1 if int(astate2["playable_doors"]) > 0
-					else 0),
-			"208: shells batch by exactly the buildings' texture variants (+ the door batch)")
+					else 0) + 1,
+			"208: shells batch by exactly the buildings' texture variants (+ door + dressing batches)")
 		_assert(tint_set.size() >= 2,
 			"208: the fixture chunk's buildings wear more than one tint")
 		root.remove_child(st2)

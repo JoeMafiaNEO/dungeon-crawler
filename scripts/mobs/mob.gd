@@ -2499,14 +2499,28 @@ func _drop_and_reward(attacker: int) -> void:
 						luck = float(apl2.call("luck_stat"))
 					var lvl_v = dungeon.get("level_number")
 					var lvl := int(lvl_v) if lvl_v != null else 1
+					# Issue #289 (P5): a boss in a themed
+					# building draws from the building's
+					# theme pool — the street read and the
+					# loot pool agree by construction.
+					# District/home/Act 1 floors carry no
+					# family, so the drop-table profile
+					# stands there.
+					var profile: String = d.profile
+					if data.is_boss and theme_res != null:
+						var fam_v = theme_res.get("theme_family")
+						var bp := BuildingTheme.boss_profile_for_family(
+							str(fam_v) if fam_v != null else "")
+						if bp != "":
+							profile = bp
 					var ctx := {
 						"cycle": Dungeon.loop_index_for(lvl) + 1,
 						"buildings": int(dungeon.call("danger_index")) \
 							if dungeon.has_method("danger_index") else 0,
 						"depth": lvl,
 						"mob_id": data.id,
-						"profile": d.profile,
-						"theme": str(ProcItems.PROFILES.get(d.profile, {})
+						"profile": profile,
+						"theme": str(ProcItems.PROFILES.get(profile, {})
 							.get("theme", "")),
 						"luck": luck,
 					}
