@@ -120,14 +120,9 @@ func _assign_gatherers() -> void:
 	for u in get_tree().get_nodes_in_group("rts_units"):
 		if u.get("faction") != faction_id or u.get("unit_type") != "villager":
 			continue
-		# Skip if busy (has orders).
-		if u.get("_move_target") != Vector3.INF:
-			continue
-		if u.get("_attack_target") != null:
-			continue
-		if u.get("_gather_node") != null:
-			continue
-		if u.get("_build_target") != null:
+		# Skip if busy (has orders). Issue #294 (spec §7.1):
+		# the shared idle predicate — a queued unit is not idle.
+		if u.has_method("_is_idle") and not bool(u.call("_is_idle")):
 			continue
 		# Find nearest resource node.
 		var best: Node3D = null
@@ -268,7 +263,8 @@ func _order_build(btype: String) -> void:
 		for u in get_tree().get_nodes_in_group("rts_units"):
 			if int(u.get("faction")) != faction_id or str(u.get("unit_type")) != "villager":
 				continue
-			if u.get("_move_target") == Vector3.INF and u.get("_attack_target") == null and u.get("_gather_node") == null:
+			# Issue #294 (spec §7.1): shared idle predicate.
+			if u.has_method("_is_idle") and bool(u.call("_is_idle")):
 				picks.append(u.get_path())
 				if picks.size() >= 3:
 					break

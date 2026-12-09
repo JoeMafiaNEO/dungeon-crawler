@@ -32,6 +32,25 @@ var _sprite: Sprite3D = null
 var _attack_target: Node3D = null
 var _gather_node: RTSResourceNode = null
 var _gather_tick := 0.0
+## Issue #294 (RTS F1, spec §2.1): how the current target got
+## there. _target_ordered is set only on the player arrival
+## path (rpc_order_attack); AI orders arrive via the plain
+## functions, so AI waves are behavior-identical (ruled
+## option 3: only auto-acquired chains continue; a
+## player-ordered kill goes idle). _held is that idle: no
+## proactive acquisition (auto branch + dormancy wake gated),
+## return-fire only. Any new order clears both.
+var _target_ordered := false
+var _held := false
+## Issue #294 (spec §2.3): the order queue — server-side
+## state, entries {kind, pos, target, ordered, token}. A
+## plain order replaces it; a queued order appends. Cap is
+## server-enforced (ruled §9.3).
+const ORDER_QUEUE_CAP := 10
+var _order_queue: Array = []
+var _from_queue := false
+var _is_selected := false
+var _queue_markers: Array = []
 # Jesse 2026-10-11: cached manager + spatial hash (avoid per-frame lookups).
 var _rts_mgr: RTSManager = null
 # Jesse 2026-10-11: dormancy — idle units skip per-frame work.
@@ -159,6 +178,9 @@ func set_selected(on: bool) -> void:
 		_select_t = 0.0
 	elif _select_ring != null and is_instance_valid(_select_ring):
 		_select_ring.visible = false
+	# Issue #294: queue waypoint markers show while selected.
+	_is_selected = on
+	_refresh_queue_markers()
 
 
 ## Gentle pulse on the selection ring so it catches the eye.
@@ -472,6 +494,7 @@ func _update_hp_bar() -> void:
 
 
 func order_move(pos: Vector3) -> void:
+	_replace_queue()
 	_wake()
 	_move_target = pos
 	_attack_target = null
@@ -506,6 +529,7 @@ func rpc_order_move(pos: Vector3) -> void:
 func order_gather(node: RTSResourceNode) -> void:
 	if unit_type != "villager":
 		return
+	_replace_queue()
 	_wake()
 	_gather_node = node
 	_attack_target = null
@@ -528,6 +552,7 @@ func rpc_order_gather(target_path: NodePath) -> void:
 
 
 func order_attack(target: Node3D) -> void:
+	_replace_queue()
 	_wake()
 	_attack_target = target
 	_move_target = Vector3.INF
@@ -562,6 +587,9 @@ func rpc_order_attack(target_path: NodePath) -> void:
 		if int(target.get("faction")) == faction:
 			return
 	order_attack(target)
+	# Issue #294: the player arrival path marks the target
+	# ordered — its kill goes idle instead of chaining.
+	_target_ordered = true
 
 
 ## Monk conversion: channel on an enemy unit for CONVERT_TIME seconds.
@@ -574,6 +602,7 @@ func order_convert(target_path: NodePath) -> void:
 		return
 	if unit_type != "monk" or not alive:
 		return
+	_replace_queue()
 	_wake()
 	var target := get_node_or_null(target_path) as Node3D
 	if target == null or not is_instance_valid(target):
@@ -659,11 +688,12 @@ func order_trade(target_market: Node3D) -> void:
 		return
 	if target_market == null or not is_instance_valid(target_market):
 		return
-	_wake()
 	# No self-trading: routing a cart to your own market would be a
 	# zero-distance loop printing min_payout gold every trip (infinite gold).
 	if int(target_market.get("faction")) == faction:
 		return
+	_replace_queue()
+	_wake()
 	# Home market = nearest friendly market to current position.
 	_home_market = _find_nearest_market(faction)
 	_trade_target = target_market
@@ -690,6 +720,7 @@ func rpc_order_trade(target_path: NodePath) -> void:
 func order_build(building: Node3D) -> void:
 	if unit_type != "villager":
 		return
+	_replace_queue()
 	_wake()
 	_build_target = building
 	_attack_target = null
@@ -709,6 +740,238 @@ func rpc_order_build(target_path: NodePath) -> void:
 	var building := get_node_or_null(target_path) as Node3D
 	if building != null:
 		order_build(building)
+
+
+## Issue #294 (spec §2.3): a plain order replaces the queue
+## and clears the held/ordered state. Queue execution sets
+## _from_queue so executing an entry does not clear the rest.
+func _replace_queue() -> void:
+	if _from_queue:
+		return
+	_order_queue.clear()
+	_held = false
+	_target_ordered = false
+	_refresh_queue_markers()
+
+
+## Append an order to the queue (server-side core). Returns
+## false at the cap. Kinds: move/attack/gather/build/convert
+## (trade is a loop that never completes — not queueable).
+func queue_order(entry: Dictionary) -> bool:
+	if _order_queue.size() >= ORDER_QUEUE_CAP:
+		return false
+	_order_queue.append(entry)
+	_wake()
+	_refresh_queue_markers()
+	return true
+
+
+## Queued-order arrival (shift-click): validated like single
+## orders — ownership here, #181 target refusal per order.
+@rpc("any_peer", "call_local")
+func rpc_queue_order(kind: String, pos: Vector3,
+		target_path: NodePath) -> void:
+	if not multiplayer.is_server():
+		return
+	if not _owns_me():
+		return
+	var target: Node3D = null
+	if target_path != NodePath(""):
+		target = get_node_or_null(target_path) as Node3D
+		if target == null:
+			return
+	if kind == "attack" and target != null:
+		if target.is_in_group("players"):
+			if int(target.get("rts_faction")) == faction:
+				return
+		elif target.is_in_group("rts_units") \
+				or target.is_in_group("rts_buildings"):
+			if int(target.get("faction")) == faction:
+				return
+	queue_order({"kind": kind, "pos": pos, "target": target,
+		"ordered": kind == "attack"})
+
+
+## Queue editing v1 (ruled §9.3): clear-all + remove-last.
+@rpc("any_peer", "call_local")
+func rpc_clear_queue() -> void:
+	if not multiplayer.is_server():
+		return
+	if not _owns_me():
+		return
+	_order_queue.clear()
+	_refresh_queue_markers()
+
+
+@rpc("any_peer", "call_local")
+func rpc_remove_last_queued() -> void:
+	if not multiplayer.is_server():
+		return
+	if not _owns_me():
+		return
+	if not _order_queue.is_empty():
+		_order_queue.pop_back()
+		_refresh_queue_markers()
+
+
+## All order slots empty (the queue-advance precondition;
+## _is_idle additionally requires an empty queue).
+func _slots_idle() -> bool:
+	return _move_target == Vector3.INF and _attack_target == null \
+		and _gather_node == null and _build_target == null \
+		and _trade_target == null and _convert_target == null
+
+
+## True while the queue head is a squad move still waiting
+## for its members (suppresses proactive acquisition).
+func _waiting_squad() -> bool:
+	return not _order_queue.is_empty() \
+		and str((_order_queue[0] as Dictionary).get("kind", "")) \
+			== "squad_move"
+
+
+## Advance the queue: pop entries until one validates and
+## executes. An order invalid by execution time (dead
+## target, depleted node, finished building) is skipped to
+## the next — never an error state (spec §2.3).
+func _advance_queue() -> void:
+	while not _order_queue.is_empty():
+		var entry: Dictionary = _order_queue[0]
+		var kind := str(entry.get("kind", ""))
+		if kind == "squad_move":
+			var mgr := _manager()
+			if mgr == null or not mgr.has_method("squad_move_ready"):
+				_order_queue.pop_front()
+				continue
+			var ready := int(mgr.call("squad_move_ready",
+				int(entry.get("token", -1)), self))
+			if ready == 0:
+				return  # still waiting for members
+			if ready < 0:
+				_order_queue.pop_front()
+			# ready == 1: the manager discharged the entry.
+			_refresh_queue_markers()
+			return
+		_order_queue.pop_front()
+		if _execute_queued(entry):
+			_refresh_queue_markers()
+			return
+	_refresh_queue_markers()
+
+
+func _execute_queued(entry: Dictionary) -> bool:
+	var kind := str(entry.get("kind", ""))
+	var target = entry.get("target")
+	_from_queue = true
+	var ok := false
+	match kind:
+		"move":
+			order_move(entry.get("pos", Vector3.ZERO))
+			ok = true
+		"attack":
+			if target != null and is_instance_valid(target) \
+					and target.get("alive") != false \
+					and not _own_faction_target(target):
+				order_attack(target)
+				_target_ordered = bool(entry.get("ordered", true))
+				ok = true
+		"gather":
+			if unit_type == "villager" and target != null \
+					and is_instance_valid(target) \
+					and int(target.get("amount")) > 0:
+				order_gather(target)
+				ok = true
+		"build":
+			if unit_type == "villager" and target != null \
+					and is_instance_valid(target) \
+					and bool(target.get("under_construction")):
+				order_build(target)
+				ok = true
+		"convert":
+			if unit_type == "monk" and target != null \
+					and is_instance_valid(target) \
+					and target.is_in_group("rts_units") \
+					and int(target.get("faction")) != faction \
+					and bool(target.get("alive")) \
+					and str(target.get("unit_type")) != "monk" \
+					and str(target.get("unit_type")) != "trade_cart":
+				_cancel_convert()
+				_attack_target = null
+				_gather_node = null
+				_move_target = Vector3.INF
+				_clear_trade()
+				_convert_target = target
+				_convert_timer = 0.0
+				target.rpc("set_convert_highlight", true)
+				ok = true
+	_from_queue = false
+	if ok:
+		_held = false
+		_wake()
+	return ok
+
+
+## Issue #181's refusal, shared by queued execution.
+func _own_faction_target(target: Node3D) -> bool:
+	if target.is_in_group("players"):
+		return int(target.get("rts_faction")) == faction
+	if target.is_in_group("rts_units") \
+			or target.is_in_group("rts_buildings"):
+		return int(target.get("faction")) == faction
+	return false
+
+
+## Waypoint markers (spec §2.3): flag pips at each queued
+## order's position, visible while selected, derived from
+## queue state. Children of the unit, positioned in world
+## space via top_level.
+static var _shared_marker_mesh: SphereMesh = null
+static var _shared_marker_mats: Dictionary = {}
+
+
+func _refresh_queue_markers() -> void:
+	for m in _queue_markers:
+		if is_instance_valid(m):
+			(m as Node).queue_free()
+	_queue_markers.clear()
+	if not _is_selected or _order_queue.is_empty():
+		return
+	if _shared_marker_mesh == null:
+		_shared_marker_mesh = SphereMesh.new()
+		_shared_marker_mesh.radius = 0.18
+		_shared_marker_mesh.height = 0.36
+	for entry in _order_queue:
+		var kind := str((entry as Dictionary).get("kind", ""))
+		if not _shared_marker_mats.has(kind):
+			var mat := StandardMaterial3D.new()
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			mat.albedo_color = {
+				"move": Color(0.3, 1.0, 0.4),
+				"attack": Color(1.0, 0.3, 0.25),
+				"gather": Color(1.0, 0.85, 0.3),
+				"build": Color(0.35, 0.6, 1.0),
+				"convert": Color(0.85, 0.5, 1.0),
+				"squad_move": Color(0.3, 1.0, 0.4),
+			}.get(kind, Color.WHITE)
+			_shared_marker_mats[kind] = mat
+		var marker := MeshInstance3D.new()
+		marker.mesh = _shared_marker_mesh
+		marker.material_override = _shared_marker_mats[kind]
+		marker.top_level = true
+		add_child(marker)
+		_queue_markers.append(marker)
+	_update_queue_marker_positions()
+
+
+func _update_queue_marker_positions() -> void:
+	for i in mini(_queue_markers.size(), _order_queue.size()):
+		var entry: Dictionary = _order_queue[i]
+		var pos: Vector3 = entry.get("pos", Vector3.ZERO)
+		var target = entry.get("target")
+		if target != null and is_instance_valid(target):
+			pos = (target as Node3D).global_position
+		(_queue_markers[i] as Node3D).global_position = \
+			pos + Vector3(0, 0.9, 0)
 
 
 func _clear_trade() -> void:
@@ -747,6 +1010,29 @@ func take_damage(amount: float, attacker: Node3D = null) -> void:
 	# the server path (RTS-unit attacks call this directly).
 	_note_attacker(attacker)
 	_apply_damage(amount)
+	_return_fire(attacker)
+
+
+## Issue #294 (spec §2.1): a held unit defends itself — it
+## attacks only a unit that attacks it, within aggro range;
+## it never proactively acquires. The return-fire target is
+## auto-acquired but _held persists, so its death re-holds
+## instead of chaining.
+func _return_fire(attacker: Node3D) -> void:
+	if not alive or attacker == null \
+			or not is_instance_valid(attacker):
+		return
+	if not _held and not _waiting_squad():
+		return
+	if _attack_target != null or unit_type in NO_AUTO_ATTACK:
+		return
+	if _own_faction_target(attacker):
+		return
+	if global_position.distance_to(attacker.global_position) > 8.0:
+		return
+	_attack_target = attacker
+	_target_ordered = false
+	_wake()
 
 
 @rpc("any_peer", "call_local")
@@ -769,6 +1055,11 @@ func rpc_take_damage(amount: float, attacker_peer_id: int) -> void:
 	# Issue #266: the wire sender is the only identity (D7).
 	last_attacker_faction = _faction_for_peer(sender)
 	_apply_damage(applied)
+	# Issue #294: return-fire against the attacking player.
+	for p in get_tree().get_nodes_in_group("players"):
+		if (p as Node).get_multiplayer_authority() == sender:
+			_return_fire(p as Node3D)
+			break
 
 
 ## Issue #165 Part B (D7): validation bounds for remote damage
@@ -900,9 +1191,9 @@ func client_unit_died() -> void:
 
 ## Jesse 2026-10-11: dormancy helpers.
 func _is_idle() -> bool:
-	return _move_target == Vector3.INF and _attack_target == null \
-		and _gather_node == null and _build_target == null \
-		and _trade_target == null and _convert_target == null
+	# Issue #294 (spec §7.1): a queued unit is not idle — the
+	# AI reads this same predicate.
+	return _slots_idle() and _order_queue.is_empty()
 
 
 func _wake() -> void:
@@ -949,9 +1240,31 @@ func _physics_process(delta: float) -> void:
 		if _dormant_check <= 0.0:
 			# Stagger by instance id to avoid thundering herd.
 			_dormant_check = 0.5 + float(get_instance_id() % 10) * 0.05
-			if _find_nearest_enemy(8.0) != null:
+			# Issue #294: a held unit does not wake into
+			# auto-acquire (return-fire wakes it on damage);
+			# a queued unit wakes to advance its queue.
+			if not _order_queue.is_empty():
+				_wake()
+			elif not _held and _find_nearest_enemy(8.0) != null:
 				_wake()
 		return
+
+	# Issue #294 (ruled option 3): a player-ordered target
+	# that died/was freed goes idle — hold, return-fire
+	# only. (A freed reference reads == null, so this is
+	# checked on validity, not the slot's nullness.) A
+	# queued order advances instead of holding.
+	if _target_ordered and not is_instance_valid(_attack_target):
+		_attack_target = null
+		if _order_queue.is_empty():
+			_held = true
+		_target_ordered = false
+
+	# Issue #294 (spec §2.3): advance the queue the moment
+	# the current order completes — before auto-acquire can
+	# grab a target between queued orders.
+	if _slots_idle() and not _order_queue.is_empty():
+		_advance_queue()
 
 	# Jesse 2026-10-12: refresh the cached separation vector on a stagger.
 	if not _dormant:
@@ -1021,11 +1334,14 @@ func _physics_process(delta: float) -> void:
 	# Jesse 2026-10-12: staggered — scanning every physics frame for every
 	# unit was the dominant per-frame cost at 1500 units (3.7s/frame total).
 	# A 0.3s reaction delay is imperceptible in practice.
-	if not unit_type in NO_AUTO_ATTACK and _attack_target == null:
+	if not unit_type in NO_AUTO_ATTACK and _attack_target == null \
+			and not _held and not _waiting_squad():
 		_aggro_tick -= delta
 		if _aggro_tick <= 0.0:
 			_aggro_tick = 0.3
 			_attack_target = _find_nearest_enemy(8.0)
+			# Issue #294: self-acquired — chains continue.
+			_target_ordered = false
 
 	# Attack behavior.
 	if is_instance_valid(_attack_target):
@@ -1043,6 +1359,14 @@ func _physics_process(delta: float) -> void:
 		return
 	elif _attack_target != null:
 		_attack_target = null
+		# Issue #294 (ruled option 3): a player-ordered kill
+		# goes idle — hold position, return-fire only. An
+		# auto-acquired kill chains (the branch above
+		# re-acquires). A queued order advances instead of
+		# holding (the advance check at the top of physics).
+		if _target_ordered and _order_queue.is_empty():
+			_held = true
+		_target_ordered = false
 
 	# Gather behavior (villagers).
 	if _gather_node != null and is_instance_valid(_gather_node):
@@ -1127,6 +1451,8 @@ func _do_gather() -> void:
 ## Trade loop: head to target market, earn gold by distance, return home, repeat.
 func _process(_delta: float) -> void:
 	_process_select_ring(_delta)
+	if _is_selected and not _queue_markers.is_empty():
+		_update_queue_marker_positions()
 
 
 func _process_trade(delta: float) -> void:

@@ -405,6 +405,124 @@ func rpc_order_move_squad(unit_ids: Array, target: Vector3) -> void:
 	order_move_squad(unit_ids, target)
 
 
+## Issue #294 (spec §2.3): the batched squad move gains a
+## queued form. Each unit queues a squad_move entry under a
+## shared token; formation slots recompute on execution —
+## when every alive member reaches the entry, the squads
+## form then (order_move_squad), not at queue time.
+var _squad_queue: Dictionary = {}
+var _squad_queue_next := 1
+
+
+@rpc("any_peer", "call_local")
+func rpc_queue_move_squad(unit_ids: Array, target: Vector3) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0:
+		var wanted := {}
+		for id in unit_ids:
+			wanted[int(id)] = true
+		var owned: Array = []
+		for n in get_tree().get_nodes_in_group("rts_units"):
+			var u := n as RTSUnit
+			if u != null and wanted.has(u.unit_id):
+				var owner := int(faction_peers.get(u.faction, -2))
+				if owner == sender or owner == -1:
+					owned.append(u.unit_id)
+		unit_ids = owned
+		if unit_ids.is_empty():
+			return
+	queue_move_squad(unit_ids, target)
+
+
+func queue_move_squad(unit_ids: Array, target: Vector3) -> void:
+	var token := _squad_queue_next
+	_squad_queue_next += 1
+	_squad_queue[token] = {"ids": unit_ids.duplicate(),
+		"target": target}
+	var id_set := {}
+	for id in unit_ids:
+		id_set[int(id)] = true
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		var u := n as RTSUnit
+		if u != null and id_set.has(u.unit_id) \
+				and u.has_method("queue_order"):
+			u.call("queue_order", {"kind": "squad_move",
+				"pos": target, "target": null, "token": token})
+
+
+## A member reached its squad_move entry. Forms the squads
+## once every alive member is at the entry (dead or
+## re-tasked members are excluded by recount). Returns 1
+## when formed (the manager discharged every member's entry,
+## preserving orders queued after it), 0 while waiting, -1
+## when the token is gone (caller pops its own entry).
+func squad_move_ready(token: int, unit: Node) -> int:
+	if not _squad_queue.has(token):
+		return -1
+	var rec: Dictionary = _squad_queue[token]
+	var id_set := {}
+	for id in rec["ids"]:
+		id_set[int(id)] = true
+	var ready_ids: Array = []
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		var u := n as RTSUnit
+		if u == null or not id_set.has(u.unit_id):
+			continue
+		if not bool(u.get("alive")):
+			continue
+		var q: Array = u.get("_order_queue")
+		if q.is_empty() or str((q[0] as Dictionary) \
+				.get("kind", "")) != "squad_move" \
+				or int((q[0] as Dictionary).get("token", -1)) != token:
+			continue  # re-tasked: excluded from the formation
+		# Head entry + idle slots = actually reached it (a
+		# member still executing a prior order has the entry
+		# at head but has not arrived).
+		if u.has_method("_slots_idle") \
+				and not bool(u.call("_slots_idle")):
+			continue
+		ready_ids.append(u.unit_id)
+	# Every alive, still-queued member must be at the head;
+	# members whose entry is not yet head keep us waiting.
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		var u := n as RTSUnit
+		if u == null or not id_set.has(u.unit_id):
+			continue
+		if not bool(u.get("alive")):
+			continue
+		var q: Array = u.get("_order_queue")
+		for entry in q:
+			if str((entry as Dictionary).get("kind", "")) \
+					== "squad_move" \
+					and int((entry as Dictionary) \
+						.get("token", -1)) == token \
+					and not ready_ids.has(u.unit_id):
+				return 0  # a member is still en route
+	_squad_queue.erase(token)
+	# Discharge each member's entry, preserving orders queued
+	# after it (formation execution is not a plain order and
+	# must not replace the rest of the queue).
+	var tails := {}
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		var u := n as RTSUnit
+		if u != null and ready_ids.has(u.unit_id):
+			var q: Array = u.get("_order_queue")
+			if not q.is_empty():
+				q.pop_front()
+			tails[u.unit_id] = q.duplicate()
+			q.clear()
+	order_move_squad(ready_ids, rec["target"])
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		var u := n as RTSUnit
+		if u != null and tails.has(u.unit_id):
+			var q: Array = u.get("_order_queue")
+			q.append_array(tails[u.unit_id])
+			u.call("_refresh_queue_markers")
+	return 1
+
+
 func order_move_squad(unit_ids: Array, target: Vector3) -> void:
 	# Resolve IDs to units.
 	# Jesse 2026-10-12: was O(n*m) — `id in unit_ids` linear-scanned the

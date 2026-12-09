@@ -319,6 +319,7 @@ func _run() -> void:
 	_test_projectile_rts_283()
 	_test_ability_rts_283()
 	_test_hygiene_280()
+	_test_rts_order_semantics_294()
 	_print_results()
 	quit()
 
@@ -6773,6 +6774,225 @@ func _test_ability_rts_283() -> void:
 	dgn.free()
 	current_scene = prev_scene
 	print("[Playtest] Abilities vs RTS targets done.")
+
+
+## Issue #294 (RTS F1): order semantics — ordered-vs-auto
+## retargeting (ruled option 3) + the order queue core.
+func _test_rts_order_semantics_294() -> void:
+	print("[Playtest] RTS order semantics (issue #294)...")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var probe = UnitScript.new()
+	var has_surface: bool = probe.has_method("queue_order")
+	probe.free()
+	_assert(has_surface, "294: order queue core exists (i)")
+	if not has_surface:
+		print("[Playtest] RTS order semantics (issue #294) done.")
+		return
+	# Clean fixture: no leftover units/buildings/nodes/managers.
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS294Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)  # group-scan fallback, deterministic
+	var next_id := [9000]
+	var mk := func(faction: int, utype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.setup(faction, utype, null)
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var step := func(u: Node, times: int) -> void:
+		for i in times:
+			if is_instance_valid(u):
+				u.call("_physics_process", 0.1)
+	# (i) ordered kill goes idle (ruled option 3).
+	var a = mk.call(0, "spearman", Vector3(0, 0, 0))
+	var e1 = mk.call(1, "spearman", Vector3(2, 0, 0))
+	var e2 = mk.call(1, "spearman", Vector3(3, 0, 0))
+	a.call("rpc_order_attack", e1.get_path())
+	_assert(bool(a.get("_target_ordered")),
+		"294: player order marks the target ordered (i)")
+	e1.free()
+	step.call(a, 6)
+	_assert(bool(a.get("_held")) and a.get("_attack_target") == null,
+		"294: ordered kill goes idle, no chain (i)")
+	# (iii) held unit does not wake into auto-acquire; return-fire.
+	a.call("_sleep")
+	step.call(a, 8)
+	_assert(bool(a.get("_dormant")) and a.get("_attack_target") == null,
+		"294: held unit does not wake into auto-acquire (iii)")
+	a.call("take_damage", 1.0, e2)
+	_assert(a.get("_attack_target") == e2 and not bool(a.get("_dormant")),
+		"294: held unit return-fires on its attacker (iii)")
+	e2.free()
+	step.call(a, 6)
+	_assert(bool(a.get("_held")) and a.get("_attack_target") == null,
+		"294: return-fire kill re-holds, never chains (iii)")
+	a.free()
+	# (ii) auto-acquired kill chains.
+	var b = mk.call(0, "spearman", Vector3(10, 0, 0))
+	var f1 = mk.call(1, "spearman", Vector3(12, 0, 0))
+	var f2 = mk.call(1, "spearman", Vector3(13, 0, 0))
+	step.call(b, 6)
+	_assert(b.get("_attack_target") != null
+		and not bool(b.get("_target_ordered")),
+		"294: auto-acquire takes a target un-ordered (ii)")
+	var first_target = b.get("_attack_target")
+	first_target.free()
+	step.call(b, 8)
+	_assert(b.get("_attack_target") != null
+		and b.get("_attack_target") != first_target,
+		"294: auto-acquired kill chains (ii)")
+	b.free()
+	if is_instance_valid(f1):
+		f1.free()
+	if is_instance_valid(f2):
+		f2.free()
+	# (iv) AI arrival path behavior-identical: plain order chains.
+	var c = mk.call(0, "spearman", Vector3(20, 0, 0))
+	var g1 = mk.call(1, "spearman", Vector3(22, 0, 0))
+	var g2 = mk.call(1, "spearman", Vector3(23, 0, 0))
+	c.call("order_attack", g1)
+	_assert(not bool(c.get("_target_ordered")),
+		"294: AI plain order is not player-ordered (iv)")
+	g1.free()
+	step.call(c, 8)
+	_assert(c.get("_attack_target") == g2 and not bool(c.get("_held")),
+		"294: AI attack waves chain as today (iv)")
+	c.free()
+	g2.free()
+	# (v) queued chain move -> attack -> gather executes in order.
+	var vil = mk.call(0, "villager", Vector3(30, 0, 0))
+	var h1 = mk.call(1, "spearman", Vector3(36, 0, 0))
+	var node = load("res://scripts/rts/resource_node.gd").new()
+	node.name = "RTSNode294"
+	holder.add_child(node)
+	node.add_to_group("rts_resources")
+	node.setup("wood", 500)
+	node.global_position = Vector3(40, 0, 0)
+	vil.call("rpc_queue_order", "move", Vector3(33, 0, 0), NodePath(""))
+	vil.call("rpc_queue_order", "attack", Vector3.ZERO, h1.get_path())
+	vil.call("rpc_queue_order", "gather", Vector3.ZERO, node.get_path())
+	_assert((vil.get("_order_queue") as Array).size() == 3,
+		"294: queued orders append (v)")
+	step.call(vil, 40)
+	_assert(vil.get("_attack_target") == h1,
+		"294: queued move completes, attack executes (v)")
+	h1.free()
+	step.call(vil, 4)
+	_assert(vil.get("_gather_node") == node,
+		"294: queued attack completes, gather executes (v)")
+	# (vi) plain order replaces the queue.
+	vil.call("rpc_queue_order", "move", Vector3(31, 0, 0), NodePath(""))
+	vil.call("rpc_queue_order", "move", Vector3(32, 0, 0), NodePath(""))
+	vil.call("rpc_order_move", Vector3(34, 0, 0))
+	_assert((vil.get("_order_queue") as Array).is_empty(),
+		"294: plain order replaces the queue (vi)")
+	vil.free()
+	node.free()
+	# (vii) invalid queued order skipped, never an error.
+	var d = mk.call(0, "spearman", Vector3(50, 0, 0))
+	var i1 = mk.call(1, "spearman", Vector3(52, 0, 0))
+	d.call("rpc_queue_order", "attack", Vector3.ZERO, i1.get_path())
+	d.call("rpc_queue_order", "move", Vector3(55, 0, 0), NodePath(""))
+	i1.free()
+	step.call(d, 3)
+	_assert(d.get("_move_target") != Vector3.INF
+		and (d.get("_order_queue") as Array).is_empty(),
+		"294: invalid queued order skipped to the next (vii)")
+	# Cap + editing.
+	var accepted := 0
+	for i in 11:
+		if bool(d.call("queue_order", {"kind": "move",
+				"pos": Vector3(56, 0, 0), "target": null})):
+			accepted += 1
+	_assert(accepted == 10, "294: queue cap 10 server-enforced")
+	d.call("rpc_remove_last_queued")
+	_assert((d.get("_order_queue") as Array).size() == 9,
+		"294: remove-last editing")
+	d.call("rpc_clear_queue")
+	_assert((d.get("_order_queue") as Array).is_empty(),
+		"294: clear-all editing")
+	# Markers while selected.
+	d.call("queue_order", {"kind": "move",
+		"pos": Vector3(57, 0, 0), "target": null})
+	d.call("queue_order", {"kind": "move",
+		"pos": Vector3(58, 0, 0), "target": null})
+	d.call("set_selected", true)
+	_assert((d.get("_queue_markers") as Array).size() == 2,
+		"294: waypoint markers while selected")
+	d.call("set_selected", false)
+	_assert((d.get("_queue_markers") as Array).is_empty(),
+		"294: markers hide on deselect")
+	d.free()
+	# (viii) AI treats a queued unit as non-idle.
+	var vil2 = mk.call(1, "villager", Vector3(60, 0, 0))
+	vil2.call("queue_order", {"kind": "move",
+		"pos": Vector3(61, 0, 0), "target": null})
+	_assert(not bool(vil2.call("_is_idle")),
+		"294: queued unit is not idle (viii)")
+	var node2 = load("res://scripts/rts/resource_node.gd").new()
+	node2.name = "RTSNode294B"
+	holder.add_child(node2)
+	node2.add_to_group("rts_resources")
+	node2.setup("wood", 500)
+	node2.global_position = Vector3(62, 0, 0)
+	var ai = load("res://scripts/rts/ai_warlord.gd").new()
+	holder.add_child(ai)
+	ai.set("faction_id", 1)
+	ai.call("_assign_gatherers")
+	_assert(vil2.get("_gather_node") == null,
+		"294: AI does not reassign a queued villager (viii)")
+	ai.free()
+	vil2.free()
+	node2.free()
+	# Squad queue: >24 queue as a squad move; formation on execution.
+	var squad_units: Array = []
+	var squad_ids: Array = []
+	for i in 25:
+		var su = mk.call(0, "spearman",
+			Vector3(-40 + (i % 5), 0, -40 + (i / 5)))
+		squad_units.append(su)
+		squad_ids.append(int(su.get("unit_id")))
+	var busy = squad_units[0]
+	busy.call("order_move", Vector3(-30, 0, -40))
+	mgr.call("rpc_queue_move_squad", squad_ids, Vector3(-20, 0, -20))
+	var waiting = squad_units[1]
+	step.call(waiting, 3)
+	_assert(waiting.get("_move_target") == Vector3.INF,
+		"294: queued squad member waits for formation")
+	for i in 60:
+		step.call(busy, 1)
+		if busy.get("_move_target") == Vector3.INF:
+			break
+	step.call(busy, 2)
+	step.call(waiting, 2)
+	_assert(waiting.get("_move_target") != Vector3.INF
+		or (mgr.get("squads") as Array).size() > 0,
+		"294: queued squad move forms on execution")
+	for su in squad_units:
+		if is_instance_valid(su):
+			su.free()
+	current_scene = prev_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] RTS order semantics (issue #294) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing

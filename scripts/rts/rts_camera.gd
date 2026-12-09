@@ -269,6 +269,9 @@ func _select_box(p1: Vector2, p2: Vector2) -> void:
 func _issue_order(screen_pos: Vector2) -> void:
 	if _selected.is_empty():
 		return
+	# Issue #294 (spec §2.3): shift appends to each unit's
+	# order queue instead of replacing it.
+	var queued := Input.is_key_pressed(KEY_SHIFT)
 	var ground := _screen_to_ground(screen_pos)
 	# Check if clicked on enemy, resource, market, or friendly construction.
 	var target_unit := _pick_enemy_at(ground)
@@ -290,7 +293,12 @@ func _issue_order(screen_pos: Vector2) -> void:
 				# a Steam peer cannot rpc_id its own peer ID, so when
 				# this peer IS the server the handler is called
 				# directly; clients rpc_id the server as before.
-				if multiplayer.is_server():
+				if queued:
+					if multiplayer.is_server():
+						mgr.rpc_queue_move_squad(unit_ids, ground)
+					else:
+						mgr.rpc_id(_server_id(), "rpc_queue_move_squad", unit_ids, ground)
+				elif multiplayer.is_server():
 					mgr.rpc_order_move_squad(unit_ids, ground)
 				else:
 					mgr.rpc_id(_server_id(), "rpc_order_move_squad", unit_ids, ground)
@@ -318,7 +326,14 @@ func _issue_order(screen_pos: Vector2) -> void:
 			else:
 				n.rpc_id(_server_id(), "rpc_order_trade", target_market.get_path())
 		elif target_unit:
-			if str(n.get("unit_type")) == "monk" and target_unit.is_in_group("rts_units"):
+			if queued:
+				var qkind := "convert" if str(n.get("unit_type")) == "monk" \
+						and target_unit.is_in_group("rts_units") else "attack"
+				if multiplayer.is_server():
+					n.rpc_queue_order(qkind, Vector3.ZERO, target_unit.get_path())
+				else:
+					n.rpc_id(_server_id(), "rpc_queue_order", qkind, Vector3.ZERO, target_unit.get_path())
+			elif str(n.get("unit_type")) == "monk" and target_unit.is_in_group("rts_units"):
 				if multiplayer.is_server():
 					n.order_convert(target_unit.get_path())
 				else:
@@ -329,20 +344,35 @@ func _issue_order(screen_pos: Vector2) -> void:
 				else:
 					n.rpc_id(_server_id(), "rpc_order_attack", target_unit.get_path())
 		elif target_node and str(n.get("unit_type")) == "villager":
-			if multiplayer.is_server():
+			if queued:
+				if multiplayer.is_server():
+					n.rpc_queue_order("gather", Vector3.ZERO, target_node.get_path())
+				else:
+					n.rpc_id(_server_id(), "rpc_queue_order", "gather", Vector3.ZERO, target_node.get_path())
+			elif multiplayer.is_server():
 				n.rpc_order_gather(target_node.get_path())
 			else:
 				n.rpc_id(_server_id(), "rpc_order_gather", target_node.get_path())
 		elif target_construction and str(n.get("unit_type")) == "villager":
 			# Jesse 2026-10-11: more villagers on a building = faster construction.
-			if multiplayer.is_server():
+			if queued:
+				if multiplayer.is_server():
+					n.rpc_queue_order("build", Vector3.ZERO, target_construction.get_path())
+				else:
+					n.rpc_id(_server_id(), "rpc_queue_order", "build", Vector3.ZERO, target_construction.get_path())
+			elif multiplayer.is_server():
 				n.rpc_order_build(target_construction.get_path())
 			else:
 				n.rpc_id(_server_id(), "rpc_order_build", target_construction.get_path())
 		else:
 			# Spread move targets slightly.
 			var offset := Vector3(randf_range(-1, 1), 0, randf_range(-1, 1))
-			if multiplayer.is_server():
+			if queued:
+				if multiplayer.is_server():
+					n.rpc_queue_order("move", ground + offset, NodePath(""))
+				else:
+					n.rpc_id(_server_id(), "rpc_queue_order", "move", ground + offset, NodePath(""))
+			elif multiplayer.is_server():
 				n.rpc_order_move(ground + offset)
 			else:
 				n.rpc_id(_server_id(), "rpc_order_move", ground + offset)
