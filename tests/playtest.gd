@@ -324,6 +324,7 @@ func _run() -> void:
 	_test_radial_menu_295()
 	_test_rts_troop_expansion_298()
 	_test_building_group_296()
+	_test_production_queue_299()
 	_print_results()
 	quit()
 
@@ -8047,6 +8048,148 @@ func _test_radial_menu_295() -> void:
 		if is_instance_valid(n):
 			(n as Node).add_to_group("rts_manager")
 	print("[Playtest] Radial menu (issue #295) done.")
+
+
+## Issue #299 (RTS F4): production queue management.
+func _test_production_queue_299() -> void:
+	print("[Playtest] Production queue (issue #299)...")
+	var probe = load("res://scripts/rts/building.gd").new()
+	var has_surface: bool = probe.has_method("cancel_queue_item")
+	probe.free()
+	_assert(has_surface, "299: queue management exists (i)")
+	if not has_surface:
+		print("[Playtest] Production queue (issue #299) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS299Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var res := func(k: String) -> int:
+		return int(mgr.call("get_resources", 0).get(k, 0))
+	var mk_building := func(btype: String, pos: Vector3) -> Node3D:
+		var b = load("res://scripts/rts/building.gd").new()
+		b.name = "RTSBuilding_299_" + btype
+		holder.add_child(b)
+		b.setup(0, btype, load("res://scripts/rts/civ_data.gd").new())
+		b.global_position = pos
+		b.set("rts_manager", mgr)
+		b.set_process(false)
+		return b
+	var barracks = mk_building.call("barracks", Vector3(0, 0, 0))
+	# (i) queue syncs to the owner replica.
+	barracks.call("queue_unit", "spearman")
+	barracks.call("queue_unit", "spearman")
+	barracks.call("queue_unit", "spearman")
+	_assert((barracks.get("_synced_queue") as Array).size() == 3,
+		"299: queue contents sync to owner (i)")
+	# (ii) cancel unstarted = full refund (60 food/20 gold).
+	var food0: int = res.call("food")
+	barracks.call("cancel_queue_item", 2)
+	_assert(res.call("food") == food0 + 60,
+		"299: cancel unstarted refunds full (ii)")
+	# Cancel in-progress at half time = half refund.
+	barracks.set("_train_t",
+		float(barracks.call("_train_time_for", "spearman")) / 2.0)
+	food0 = res.call("food")
+	barracks.call("cancel_queue_item", 0)
+	_assert(res.call("food") == food0 + 30,
+		"299: cancel in-progress refunds remaining fraction (ii)")
+	# Reorder changes spawn order.
+	barracks.call("queue_unit", "spearman")
+	barracks.call("reorder_queue_item", 1, -1)
+	_assert((barracks.get("production_queue") as Array).size() == 2,
+		"299: reorder keeps queue intact")
+	# (iv) repeat re-queues on completion.
+	barracks.call("set_repeat", true)
+	barracks.set("_train_t", 0.01)
+	barracks.call("_process", 0.05)
+	_assert((barracks.get("production_queue") as Array).size() == 2,
+		"299: repeat re-queues on completion (iv)")
+	barracks.call("set_repeat", false)
+	# (iii) destroyed building refunds unstarted.
+	var hall = mk_building.call("town_hall", Vector3(10, 0, 0))
+	hall.call("queue_unit", "villager")
+	hall.call("queue_unit", "villager")
+	hall.call("queue_unit", "villager")
+	food0 = res.call("food")
+	hall.set("hp", 1.0)
+	hall.call("take_damage", 9999.0, null)
+	_assert(bool(hall.get("destroyed"))
+		and res.call("food") == food0 + 100,
+		"299: destroyed building refunds unstarted (iii)")
+	# (v) allocation idle first, then longest-gathering.
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var next_id := [9900]
+	var mk_vil := func(pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.setup(0, "villager", null)
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var gold_node = load("res://scripts/rts/resource_node.gd").new()
+	gold_node.name = "RTSNode299Gold"
+	holder.add_child(gold_node)
+	gold_node.add_to_group("rts_resources")
+	gold_node.setup("gold", 500)
+	gold_node.global_position = Vector3(30, 0, 0)
+	var wood_node = load("res://scripts/rts/resource_node.gd").new()
+	wood_node.name = "RTSNode299Wood"
+	holder.add_child(wood_node)
+	wood_node.add_to_group("rts_resources")
+	wood_node.setup("wood", 500)
+	wood_node.global_position = Vector3(32, 0, 0)
+	var idle_vil = mk_vil.call(Vector3(28, 0, 0))
+	var wood_vil = mk_vil.call(Vector3(31, 0, 0))
+	wood_vil.call("order_gather", wood_node)
+	wood_vil.set("_gather_since", 1.0)
+	var counts: Dictionary = mgr.call("villager_counts", 0)
+	_assert(int(counts.get("wood", 0)) == 1
+		and int(counts.get("idle", 0)) == 1,
+		"299: counts derived from live order state (v)")
+	mgr.call("allocate_villagers", 0, "gold", 1)
+	_assert(idle_vil.get("_gather_node") == gold_node
+		and wood_vil.get("_gather_node") == wood_node,
+		"299: allocation moves idle first (v)")
+	mgr.call("allocate_villagers", 0, "gold", 1)
+	_assert(wood_vil.get("_gather_node") == gold_node,
+		"299: allocation then longest-gathering (v)")
+	# (vi) group popup combined queue rows.
+	var hud = load("res://scripts/rts/rts_hud.gd").new()
+	root.add_child(hud)
+	hud.set("_manager", mgr)
+	hud.set("_faction_id", 0)
+	var barracks2 = mk_building.call("barracks", Vector3(5, 0, 0))
+	barracks2.call("queue_unit", "spearman")
+	hud.set("_train_group", [barracks, barracks2])
+	hud.call("_refresh_queue_popup")
+	var rows: int = (hud.get("_queue_rows") as Node).get_child_count()
+	_assert(rows > 8, "299: group popup combined queue (vi)")
+	hud.free()
+	current_scene = prev_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] Production queue (issue #299) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing

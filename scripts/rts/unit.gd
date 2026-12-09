@@ -737,12 +737,17 @@ func rpc_order_repair(target_path: NodePath) -> void:
 		order_repair(target)
 
 
+## Issue #299: gather start stamp (allocation ordering only).
+var _gather_since := 0.0
+
+
 func order_gather(node: RTSResourceNode) -> void:
 	if unit_type != "villager":
 		return
 	_replace_queue()
 	_wake()
 	_gather_node = node
+	_gather_since = Time.get_ticks_msec() / 1000.0
 	_attack_target = null
 	_build_target = null
 	_repair_target = null

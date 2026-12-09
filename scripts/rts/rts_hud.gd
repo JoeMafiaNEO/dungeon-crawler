@@ -180,7 +180,13 @@ func _build_panels() -> void:
 	tgrid.add_theme_constant_override("v_separation", 4)
 	tvb.add_child(tgrid)
 	tgrid.name = "TrainGrid"
+	# Issue #299 (RTS F4): gear opens the queue popup.
+	var gear := Button.new()
+	gear.text = "⚙ Queue"
+	gear.pressed.connect(_toggle_queue_popup)
+	tvb.add_child(gear)
 	add_child(_train_panel)
+	_build_queue_popup()
 
 
 func _building_button_text(btype: String) -> String:
@@ -677,3 +683,178 @@ func _on_season_started(event_id: String) -> void:
 func _on_season_ended(event_id: String) -> void:
 	# Countdown line will update to the next event automatically.
 	pass
+
+
+# Issue #299 (RTS F4, spec §4): gear popup — production
+# queue management + villager assignment. Fit-to-screen,
+# no scroll, never pauses (plain Control overlay).
+var _queue_popup: PanelContainer = null
+var _queue_rows: VBoxContainer = null
+
+
+func _build_queue_popup() -> void:
+	_queue_popup = PanelContainer.new()
+	_queue_popup.set_anchors_preset(Control.PRESET_CENTER)
+	_queue_popup.custom_minimum_size = Vector2(460, 0)
+	_queue_popup.visible = false
+	_queue_rows = VBoxContainer.new()
+	_queue_rows.add_theme_constant_override("separation", 3)
+	_queue_popup.add_child(_queue_rows)
+	add_child(_queue_popup)
+
+
+func _toggle_queue_popup() -> void:
+	_queue_popup.visible = not _queue_popup.visible
+	if _queue_popup.visible:
+		_refresh_queue_popup()
+
+
+func _queue_of(b: Node) -> Array:
+	# Server reads the live queue; clients the synced replica.
+	if multiplayer.is_server():
+		return (b.get("production_queue") as Array).duplicate()
+	return (b.get("_synced_queue") as Array).duplicate()
+
+
+func _refresh_queue_popup() -> void:
+	for c in _queue_rows.get_children():
+		c.queue_free()
+	var title := Label.new()
+	title.text = "Production queue"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_queue_rows.add_child(title)
+	var total_cost := {}
+	var total_time := 0.0
+	for b in _train_group:
+		if not is_instance_valid(b):
+			continue
+		var queue := _queue_of(b)
+		var head := Label.new()
+		head.text = "%s — rally %s" % [
+			CivData.type_display_name(str(b.get("building_type"))),
+			str(b.get("rally_point"))]
+		_queue_rows.add_child(head)
+		for i in queue.size():
+			var utype := str(queue[i])
+			var cost: Dictionary = RTSManager.UNIT_COSTS.get(utype, {})
+			for k in cost:
+				total_cost[k] = int(total_cost.get(k, 0)) + int(cost[k])
+			var ttime := float(RTSBuilding.TRAIN_TIMES.get(utype, 10.0))
+			total_time += ttime
+			var row := HBoxContainer.new()
+			var lbl := Label.new()
+			lbl.text = "%d. %s (%s, %ds)" % [i + 1,
+				CivData.type_display_name(utype),
+				_cost_text(cost), int(ttime)]
+			lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			row.add_child(lbl)
+			var up := Button.new()
+			up.text = "↑"
+			up.pressed.connect(_on_queue_reorder.bind(b, i, -1))
+			row.add_child(up)
+			var down := Button.new()
+			down.text = "↓"
+			down.pressed.connect(_on_queue_reorder.bind(b, i, 1))
+			row.add_child(down)
+			var cancel := Button.new()
+			cancel.text = "✕"
+			cancel.pressed.connect(_on_queue_cancel.bind(b, i))
+			row.add_child(cancel)
+			_queue_rows.add_child(row)
+		var repeat_btn := CheckBox.new()
+		repeat_btn.text = "Repeat production"
+		repeat_btn.button_pressed = bool(b.get("repeat_queue")) \
+			if multiplayer.is_server() \
+			else bool(b.get("_synced_repeat"))
+		repeat_btn.toggled.connect(_on_repeat_toggled.bind(b))
+		_queue_rows.add_child(repeat_btn)
+	var totals := Label.new()
+	totals.text = "Total: %s · %ds" % [_cost_text(total_cost),
+		int(total_time)]
+	_queue_rows.add_child(totals)
+	# Villager assignment (derived counts, +/- allocation).
+	var vtitle := Label.new()
+	vtitle.text = "Villagers"
+	vtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_queue_rows.add_child(vtitle)
+	var counts: Dictionary = _manager.villager_counts(_faction_id) \
+		if _manager != null else {}
+	for res in ["wood", "food", "gold", "stone"]:
+		var row := HBoxContainer.new()
+		var lbl := Label.new()
+		lbl.text = "%s: %d" % [res.capitalize(),
+			int(counts.get(res, 0))]
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(lbl)
+		var minus := Button.new()
+		minus.text = "−"
+		minus.pressed.connect(_on_allocate.bind(res, -1))
+		row.add_child(minus)
+		var plus := Button.new()
+		plus.text = "+"
+		plus.pressed.connect(_on_allocate.bind(res, 1))
+		row.add_child(plus)
+		_queue_rows.add_child(row)
+	var idle := Label.new()
+	idle.text = "Idle: %d" % int(counts.get("idle", 0))
+	_queue_rows.add_child(idle)
+	var close := Button.new()
+	close.text = "Close"
+	close.pressed.connect(func() -> void:
+		_queue_popup.visible = false)
+	_queue_rows.add_child(close)
+	# Fit-to-screen: recenter once rows have sized.
+	call_deferred("_recenter_queue_popup")
+
+
+func _recenter_queue_popup() -> void:
+	if _queue_popup == null:
+		return
+	_queue_popup.reset_size()
+	var vp := get_viewport().get_visible_rect().size
+	var sz := _queue_popup.size
+	_queue_popup.position = Vector2(
+		clampf((vp.x - sz.x) / 2.0, 4.0, maxf(4.0, vp.x - sz.x - 4.0)),
+		clampf((vp.y - sz.y) / 2.0, 4.0, maxf(4.0, vp.y - sz.y - 4.0)))
+
+
+func _cost_text(cost: Dictionary) -> String:
+	var parts: Array = []
+	for k in ["wood", "food", "gold", "stone"]:
+		if int(cost.get(k, 0)) > 0:
+			parts.append("%d %s" % [int(cost[k]), k.capitalize()])
+	return ", ".join(parts) if not parts.is_empty() else "free"
+
+
+func _send_building(b: Node, method: String, args: Array) -> void:
+	if multiplayer.is_server():
+		b.callv(method, args)
+	elif args.size() == 1:
+		b.rpc_id(1, method, args[0])
+	elif args.size() == 2:
+		b.rpc_id(1, method, args[0], args[1])
+
+
+func _on_queue_cancel(b: Node, index: int) -> void:
+	_send_building(b, "rpc_cancel_queue_item", [index])
+	_refresh_queue_popup()
+
+
+func _on_queue_reorder(b: Node, index: int, dir: int) -> void:
+	_send_building(b, "rpc_reorder_queue_item", [index, dir])
+	_refresh_queue_popup()
+
+
+func _on_repeat_toggled(on: bool, b: Node) -> void:
+	_send_building(b, "rpc_set_repeat", [on])
+
+
+func _on_allocate(resource: String, delta: int) -> void:
+	if _manager == null:
+		return
+	if multiplayer.is_server():
+		_manager.rpc_allocate_villagers(_faction_id, resource, delta)
+	else:
+		_manager.rpc_id(1, "rpc_allocate_villagers", _faction_id,
+			resource, delta)
+	_refresh_queue_popup()

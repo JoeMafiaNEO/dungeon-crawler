@@ -94,6 +94,12 @@ var hp := 100.0
 var max_hp := 100.0
 var civ: CivData = null
 var production_queue: Array = [] # Array[String] unit type ids
+## Issue #299 (RTS F4, spec §4): repeat/loop production +
+## the client replica of the queue (owner-visible sync;
+## the server queue above stays authoritative).
+var repeat_queue := false
+var _synced_queue: Array = []
+var _synced_repeat := false
 var rally_point := Vector3.ZERO
 ## Set by the spawner (the RTS manager). Knights need Fortress age+.
 var knights_unlocked := false
@@ -257,7 +263,108 @@ func queue_unit(unit_type: String) -> bool:
 	if _train_t <= 0.0:
 		_train_t = _train_time_for(unit_type)
 		rpc("train_fx", unit_type)
+	_sync_queue()
 	return true
+
+
+## Issue #299 (spec §4): queue sync to the owner client
+## (other factions do not need it). Local/solo applies
+## directly; the replica feeds the gear popup + panel.
+func _sync_queue() -> void:
+	_synced_queue = production_queue.duplicate()
+	_synced_repeat = repeat_queue
+	if not multiplayer.is_server():
+		return
+	var owner := -1
+	if rts_manager != null:
+		owner = int(rts_manager.faction_peers.get(faction, -1))
+	if owner > 0 and owner != multiplayer.get_unique_id():
+		rpc_id(owner, "sync_queue", production_queue.duplicate(),
+			repeat_queue)
+
+
+@rpc("any_peer", "call_local")
+func sync_queue(queue: Array, repeat_on: bool) -> void:
+	_synced_queue = queue.duplicate()
+	_synced_repeat = repeat_on
+
+
+func _refund(unit_type: String, fraction: float) -> void:
+	if rts_manager == null or fraction <= 0.0:
+		return
+	var cost: Dictionary = RTSTuning.get_cost(
+		"unit_costs", unit_type, RTSManager.UNIT_COSTS.get(unit_type, {}))
+	for key in cost:
+		var amount := int(floor(float(cost[key]) * fraction))
+		if amount > 0 and rts_manager.has_method("add_resource"):
+			rts_manager.call("add_resource", faction, key, amount)
+
+
+## Issue #299 (ruled §9.5): cancel refunds full for
+## unstarted items, remaining fraction for the in-progress
+## head. Money never vanishes silently.
+func cancel_queue_item(index: int) -> bool:
+	if index < 0 or index >= production_queue.size():
+		return false
+	var unit_type := str(production_queue[index])
+	var fraction := 1.0
+	if index == 0 and _train_t > 0.0:
+		var full := _train_time_for(unit_type)
+		fraction = clampf(_train_t / full, 0.0, 1.0) if full > 0.0 else 0.0
+	production_queue.remove_at(index)
+	if index == 0:
+		_train_t = _train_time_for(str(production_queue[0])) \
+			if not production_queue.is_empty() else 0.0
+	_refund(unit_type, fraction)
+	_sync_queue()
+	return true
+
+
+func reorder_queue_item(index: int, dir: int) -> bool:
+	var other := index + dir
+	if index < 0 or index >= production_queue.size() \
+			or other < 0 or other >= production_queue.size():
+		return false
+	# The in-progress head keeps its timer; swapping it out
+	# restarts the new head's timer.
+	var tmp = production_queue[index]
+	production_queue[index] = production_queue[other]
+	production_queue[other] = tmp
+	if index == 0 or other == 0:
+		_train_t = _train_time_for(str(production_queue[0]))
+	_sync_queue()
+	return true
+
+
+func set_repeat(on: bool) -> void:
+	repeat_queue = on
+	_sync_queue()
+
+
+func _owns_me_building() -> bool:
+	var sender := multiplayer.get_remote_sender_id()
+	if sender == 0:
+		return true
+	var owner := int(rts_manager.faction_peers.get(faction, -2)) if rts_manager else -2
+	return owner == sender or owner == -1
+
+
+@rpc("any_peer", "call_local")
+func rpc_cancel_queue_item(index: int) -> void:
+	if multiplayer.is_server() and _owns_me_building():
+		cancel_queue_item(index)
+
+
+@rpc("any_peer", "call_local")
+func rpc_reorder_queue_item(index: int, dir: int) -> void:
+	if multiplayer.is_server() and _owns_me_building():
+		reorder_queue_item(index, dir)
+
+
+@rpc("any_peer", "call_local")
+func rpc_set_repeat(on: bool) -> void:
+	if multiplayer.is_server() and _owns_me_building():
+		set_repeat(on)
 
 
 ## RPC wrapper so clients can queue units from the training panel.
@@ -403,6 +510,11 @@ func _process(delta: float) -> void:
 	else:
 		_train_t = 0.0
 	_spawn_unit(unit_type)
+	# Issue #299 (ruled §9.5): repeat re-queues the completed
+	# type (charged again; unaffordable/full just stops).
+	if repeat_queue and not destroyed:
+		queue_unit(unit_type)
+	_sync_queue()
 	# Pulse the selection ring.
 	if _select_ring != null and is_instance_valid(_select_ring) and _select_ring.visible:
 		_select_t += delta
@@ -582,6 +694,15 @@ func _apply_damage(amount: float) -> void:
 	if hp <= 0.0:
 		hp = 0.0
 		destroyed = true
+		# Issue #299 (ruled §9.5): a destroyed building refunds
+		# its unstarted queue items (the in-progress head is
+		# lost with the building). Money never vanishes silently.
+		if multiplayer.is_server():
+			for i in range(1, production_queue.size()):
+				_refund(str(production_queue[i]), 1.0)
+			production_queue.clear()
+			_train_t = 0.0
+			_sync_queue()
 		rpc("destroy_fx")
 		# Issue #266: record the destruction (server-side) before the
 		# elimination check — the results timeline needs the killer.

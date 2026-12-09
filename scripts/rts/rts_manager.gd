@@ -1055,6 +1055,104 @@ func rpc_queue_unit_group(building_ids: Array,
 			return
 
 
+## Issue #299 (RTS F4, spec §4): villager assignment counts
+## derived from live order state (zero new state).
+func villager_counts(faction_id: int) -> Dictionary:
+	var counts := {"wood": 0, "food": 0, "gold": 0, "stone": 0,
+		"idle": 0}
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if int(u.get("faction")) != faction_id \
+				or str(u.get("unit_type")) != "villager" \
+				or not bool(u.get("alive")):
+			continue
+		var node = u.get("_gather_node")
+		if node != null and is_instance_valid(node):
+			var rt := str(node.get("resource_type"))
+			counts[rt] = int(counts.get(rt, 0)) + 1
+		elif u.has_method("_is_idle") and bool(u.call("_is_idle")):
+			counts["idle"] = int(counts["idle"]) + 1
+	return counts
+
+
+## Issue #299 (ruled §9.5): allocation commands idle
+## villagers first, then longest-gathering of other
+## resources. delta > 0 sends more to the resource;
+## delta < 0 pulls gatherers of it back to idle (hold).
+func allocate_villagers(faction_id: int, resource: String,
+		delta: int) -> int:
+	var moved := 0
+	if delta > 0:
+		var nodes: Array = []
+		for n in get_tree().get_nodes_in_group("rts_resources"):
+			if str(n.get("resource_type")) == resource \
+					and int(n.get("amount")) > 0:
+				nodes.append(n)
+		if nodes.is_empty():
+			return 0
+		var idle: Array = []
+		var gatherers: Array = []
+		for u in get_tree().get_nodes_in_group("rts_units"):
+			if int(u.get("faction")) != faction_id \
+					or str(u.get("unit_type")) != "villager" \
+					or not bool(u.get("alive")):
+				continue
+			var node = u.get("_gather_node")
+			if node != null and is_instance_valid(node):
+				if str(node.get("resource_type")) != resource:
+					gatherers.append(u)
+			elif u.has_method("_is_idle") \
+					and bool(u.call("_is_idle")):
+				idle.append(u)
+		gatherers.sort_custom(func(a, b):
+			return float(a.get("_gather_since")) \
+				< float(b.get("_gather_since")))
+		for u in idle + gatherers:
+			if moved >= delta:
+				break
+			var best: Node3D = null
+			var best_d := INF
+			for n in nodes:
+				var d: float = u.global_position.distance_to(
+					n.global_position)
+				if d < best_d:
+					best_d = d
+					best = n
+			u.call("order_gather", best)
+			moved += 1
+	elif delta < 0:
+		var on_it: Array = []
+		for u in get_tree().get_nodes_in_group("rts_units"):
+			if int(u.get("faction")) != faction_id \
+					or str(u.get("unit_type")) != "villager":
+				continue
+			var node = u.get("_gather_node")
+			if node != null and is_instance_valid(node) \
+					and str(node.get("resource_type")) == resource:
+				on_it.append(u)
+		on_it.sort_custom(func(a, b):
+			return float(a.get("_gather_since")) \
+				> float(b.get("_gather_since")))
+		for u in on_it:
+			if moved >= -delta:
+				break
+			u.call("order_hold")
+			moved += 1
+	return moved
+
+
+@rpc("any_peer", "call_local")
+func rpc_allocate_villagers(faction_id: int, resource: String,
+		delta: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0:
+		var owner := int(faction_peers.get(faction_id, -2))
+		if owner != sender and owner != -1:
+			return
+	allocate_villagers(faction_id, resource, delta)
+
+
 ## Server-side unit production. The cost was already paid when queued.
 func spawn_unit(unit_type: String, faction_id: int, pos: Vector3, civ: CivData) -> void:
 	if not multiplayer.is_server():
