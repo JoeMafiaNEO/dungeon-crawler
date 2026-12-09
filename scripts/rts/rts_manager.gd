@@ -1013,6 +1013,48 @@ func can_train(faction_id: int, unit_type: String) -> bool:
 	return can_afford(faction_id, cost)
 
 
+## Issue #296 (RTS F3, spec §3): group training
+## distribution. One train click over a building group
+## queues at the shortest production queue among the
+## group members that can produce the unit — decided
+## server-side, where queue lengths are exact on every
+## peer (queue sync to clients is F4). Round-robin by
+## shortest queue: 3 barracks, 6 spearmen = 2/2/2
+## (pin iii). The AI never calls this; it keeps
+## queue_unit per building (pin vi).
+@rpc("any_peer", "call_local")
+func rpc_queue_unit_group(building_ids: Array,
+		unit_type: String) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	var candidates: Array = []
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if not int(b.get("building_id")) in building_ids:
+			continue
+		if bool(b.get("destroyed")) \
+				or bool(b.get("under_construction")):
+			continue
+		# No static RTSBuilding reference here: building.gd
+		# names autoloads, and a static ref would pull it
+		# into the suite's startup compile chain. Whether
+		# the building can produce the unit is queue_unit's
+		# own validation — a refusal falls to the next
+		# candidate below.
+		if sender != 0:
+			var owner := int(faction_peers.get(
+				int(b.get("faction")), -2))
+			if owner != sender and owner != -1:
+				continue
+		candidates.append(b)
+	candidates.sort_custom(func(a, b):
+		return (a.get("production_queue") as Array).size() \
+			< (b.get("production_queue") as Array).size())
+	for b in candidates:
+		if bool(b.call("queue_unit", unit_type)):
+			return
+
+
 ## Server-side unit production. The cost was already paid when queued.
 func spawn_unit(unit_type: String, faction_id: int, pos: Vector3, civ: CivData) -> void:
 	if not multiplayer.is_server():

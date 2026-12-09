@@ -18,6 +18,10 @@ var _ghost_valid := false
 # Issue #295 (RTS F2): adaptive radial menu + its context.
 var _radial: RTSRadialMenu = null
 var _radial_ctx: Dictionary = {}
+# Issue #296 (RTS F3): control groups (units and buildings
+# in one group) + rally markers for the selected buildings.
+var _control_groups: Dictionary = {}
+var _rally_markers: Array = []
 
 
 func _ready() -> void:
@@ -155,17 +159,32 @@ func _input(event: InputEvent) -> void:
 			elif event.button_index == MOUSE_BUTTON_RIGHT:
 				cancel_placement()
 		return
-	# Left click/drag: selection.
+	# Issue #296 (RTS F3): control groups — Ctrl+N assigns
+	# the selection (units and buildings together), N
+	# recalls it, Shift+N adds it to the selection.
+	if event is InputEventKey and event.pressed and not event.echo \
+			and event.physical_keycode >= KEY_1 \
+			and event.physical_keycode <= KEY_9:
+		var slot := int(event.physical_keycode - KEY_1) + 1
+		if event.ctrl_pressed:
+			assign_control_group(slot)
+		else:
+			recall_control_group(slot, event.shift_pressed)
+		get_viewport().set_input_as_handled()
+		return
+	# Left click/drag: selection. Shift adds to the
+	# selection instead of replacing it (issue #296).
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed:
 			_drag_start = event.position
 		else:
 			if _drag_start != Vector2.INF:
 				var drag_dist: float = event.position.distance_to(_drag_start)
+				var additive := Input.is_key_pressed(KEY_SHIFT)
 				if drag_dist < 10.0:
-					_select_single(event.position)
+					_select_single(event.position, additive)
 				else:
-					_select_box(_drag_start, event.position)
+					_select_box(_drag_start, event.position, additive)
 				_drag_start = Vector2.INF
 				_drag_box.visible = false
 	# Right click: order.
@@ -254,8 +273,101 @@ func _screen_to_ground(screen_pos: Vector2) -> Vector3:
 	return hit if hit else Vector3.ZERO
 
 
-func _select_single(screen_pos: Vector2) -> void:
-	_clear_selection()
+## Issue #296 (RTS F3, spec §3): the selection model is
+## units+buildings. Shift-click adds (additive); mixed
+## selections are allowed — unit orders apply to the
+## units, building orders (train/rally) to the buildings.
+func selected_buildings() -> Array:
+	var out: Array = []
+	for n in _selected:
+		if is_instance_valid(n) and n.is_in_group("rts_buildings"):
+			out.append(n)
+	return out
+
+
+func selected_units() -> Array:
+	var out: Array = []
+	for n in _selected:
+		if is_instance_valid(n) and not n.is_in_group("rts_buildings"):
+			out.append(n)
+	return out
+
+
+func _add_to_selection(n: Node3D) -> void:
+	if n in _selected:
+		return
+	_selected.append(n)
+	_show_selection_ring(n)
+
+
+## Train panel + rally markers follow the building subset
+## of the selection (single or group).
+func _refresh_selection_ui() -> void:
+	var rhud := _find_rts_hud()
+	var blds := selected_buildings()
+	if rhud != null:
+		if blds.size() == 1 and rhud.has_method("show_train_menu"):
+			rhud.call("show_train_menu", blds[0])
+		elif blds.size() > 1 and rhud.has_method("show_train_menu_group"):
+			rhud.call("show_train_menu_group", blds)
+		elif rhud.has_method("hide_train_menu"):
+			rhud.call("hide_train_menu")
+	_refresh_rally_markers(blds)
+
+
+## Rally display: a cyan ring at each selected building's
+## rally point (the acceptance frame surface).
+func _refresh_rally_markers(blds: Array) -> void:
+	for m in _rally_markers:
+		if is_instance_valid(m):
+			(m as Node).queue_free()
+	_rally_markers.clear()
+	var host := _host()
+	if host == null:
+		host = get_tree().current_scene
+	if host == null:
+		return
+	for b in blds:
+		var ring := MeshInstance3D.new()
+		var tm := TorusMesh.new()
+		tm.inner_radius = 0.55
+		tm.outer_radius = 0.8
+		ring.mesh = tm
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = Color(0.3, 0.85, 1.0)
+		mat.emission_enabled = true
+		mat.emission = Color(0.3, 0.85, 1.0)
+		mat.emission_energy_multiplier = 1.5
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		ring.material_override = mat
+		host.add_child(ring)
+		var rp: Vector3 = b.get("rally_point")
+		ring.global_position = rp + Vector3(0, 0.12, 0)
+		_rally_markers.append(ring)
+
+
+## Issue #296: control groups hold units and buildings
+## together; recall prunes freed members.
+func assign_control_group(slot: int) -> void:
+	_control_groups[slot] = _selected.duplicate()
+
+
+func recall_control_group(slot: int, additive: bool) -> void:
+	var group: Array = _control_groups.get(slot, [])
+	if group.is_empty():
+		return
+	if not additive:
+		_clear_selection()
+	for n in group:
+		if is_instance_valid(n):
+			_add_to_selection(n)
+	_refresh_selection_ui()
+
+
+func _select_single(screen_pos: Vector2,
+		additive: bool = false) -> void:
+	if not additive:
+		_clear_selection()
 	var ground := _screen_to_ground(screen_pos)
 	# Try friendly buildings first (for the training panel).
 	var bbest: Node3D = null
@@ -270,16 +382,10 @@ func _select_single(screen_pos: Vector2) -> void:
 			bbest_d = d
 			bbest = b
 	if bbest != null:
-		_selected.append(bbest)
-		_show_selection_ring(bbest)
-		var rhud := _find_rts_hud()
-		if rhud != null and rhud.has_method("show_train_menu"):
-			rhud.call("show_train_menu", bbest)
+		_add_to_selection(bbest)
+		_refresh_selection_ui()
 		return
 	# Otherwise try friendly units.
-	var rhud2 := _find_rts_hud()
-	if rhud2 != null and rhud2.has_method("hide_train_menu"):
-		rhud2.call("hide_train_menu")
 	var best: Node3D = null
 	var best_d := 2.0
 	for n in get_tree().get_nodes_in_group("rts_units"):
@@ -290,24 +396,54 @@ func _select_single(screen_pos: Vector2) -> void:
 			best_d = d
 			best = n
 	if best:
-		_selected.append(best)
-		_show_selection_ring(best)
+		_add_to_selection(best)
+	_refresh_selection_ui()
 
 
-func _select_box(p1: Vector2, p2: Vector2) -> void:
-	_clear_selection()
+func _select_box(p1: Vector2, p2: Vector2,
+		additive: bool = false) -> void:
+	if not additive:
+		_clear_selection()
 	var rect := Rect2(p1, p2 - p1).abs()
 	for n in get_tree().get_nodes_in_group("rts_units"):
 		if int(n.get("faction")) != faction_id:
 			continue
 		var sp := unproject_position(n.global_position)
 		if rect.has_point(sp):
-			_selected.append(n)
-			_show_selection_ring(n)
+			_add_to_selection(n)
+	# Issue #296 (ruled §9.4): the drag-box includes
+	# buildings BY DEFAULT — selecting several barracks
+	# fast is the point. Under-construction sites stay
+	# out, matching single-click.
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) != faction_id:
+			continue
+		if bool(b.get("under_construction")):
+			continue
+		var sp := unproject_position(b.global_position)
+		if rect.has_point(sp):
+			_add_to_selection(b)
+	_refresh_selection_ui()
 
 
 func _issue_order(screen_pos: Vector2) -> void:
 	if _selected.is_empty():
+		return
+	# Issue #296 (RTS F3): right-click with a buildings-only
+	# selection sets the rally point for the whole group
+	# (synced building state). With units in the selection
+	# the click is a unit order and buildings are skipped
+	# (pin v) — rally never moves under a unit order.
+	var blds := selected_buildings()
+	if not blds.is_empty() and selected_units().is_empty():
+		var rally_ground := _screen_to_ground(screen_pos)
+		for b in blds:
+			if multiplayer.is_server():
+				b.rpc_set_rally(rally_ground)
+			else:
+				b.rpc_id(_server_id(), "rpc_set_rally",
+					rally_ground)
+		_refresh_rally_markers(blds)
 		return
 	# Issue #294 (spec §2.3): shift appends to each unit's
 	# order queue instead of replacing it.
@@ -319,10 +455,12 @@ func _issue_order(screen_pos: Vector2) -> void:
 	var target_market := _pick_market_at(ground)
 	var target_construction := _pick_construction_at(ground)
 	var target_friendly := _pick_friendly_at(ground)
+	var target_repair := _pick_repair_at(ground)
 	# Jesse 2026-10-11: adaptive squads — large move orders go through
 	# the manager's batch path, which partitions into squads.
 	if target_unit == null and target_node == null and target_market == null \
-			and target_construction == null and target_friendly == null:
+			and target_construction == null and target_friendly == null \
+			and target_repair == null:
 		var unit_ids: Array = []
 		for n in _selected:
 			if is_instance_valid(n) and not n.is_in_group("rts_buildings"):
@@ -412,6 +550,18 @@ func _issue_order(screen_pos: Vector2) -> void:
 				n.rpc_order_gather(target_node.get_path())
 			else:
 				n.rpc_id(_server_id(), "rpc_order_gather", target_node.get_path())
+		elif target_repair and str(n.get("unit_type")) in ["villager", "engineer"]:
+			# Issue #296: group repair — villagers (and F6
+			# engineers) channel building.repair().
+			if queued:
+				if multiplayer.is_server():
+					n.rpc_queue_order("repair", Vector3.ZERO, target_repair.get_path())
+				else:
+					n.rpc_id(_server_id(), "rpc_queue_order", "repair", Vector3.ZERO, target_repair.get_path())
+			elif multiplayer.is_server():
+				n.rpc_order_repair(target_repair.get_path())
+			else:
+				n.rpc_id(_server_id(), "rpc_order_repair", target_repair.get_path())
 		elif target_construction and str(n.get("unit_type")) in ["villager", "engineer"]:
 			# Jesse 2026-10-11: more villagers on a building = faster construction.
 			if queued:
@@ -504,6 +654,30 @@ func _pick_construction_at(ground: Vector3) -> Node3D:
 	return best
 
 
+## Issue #296: a damaged friendly completed building
+## under the click — the group-repair target. Construction
+## sites keep their build pick (precedence in _issue_order
+## checks construction first via its own branch order:
+## repair is checked before build only for completed
+## buildings, which the construction pick never returns).
+func _pick_repair_at(ground: Vector3) -> Node3D:
+	var best: Node3D = null
+	var best_d := 3.5
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) != faction_id:
+			continue
+		if bool(b.get("under_construction")) \
+				or bool(b.get("destroyed")):
+			continue
+		if float(b.get("hp")) >= float(b.get("max_hp")):
+			continue
+		var d := ground.distance_to(b.global_position)
+		if d < best_d:
+			best_d = d
+			best = b
+	return best
+
+
 func _pick_resource_at(ground: Vector3) -> RTSResourceNode:
 	var best: RTSResourceNode = null
 	var best_d := 2.0
@@ -533,6 +707,7 @@ func _clear_selection() -> void:
 		if is_instance_valid(n) and n.has_method("set_selected"):
 			n.rpc("set_selected", false)
 	_selected.clear()
+	_refresh_rally_markers([])
 	var rhud := _find_rts_hud()
 	if rhud != null and rhud.has_method("hide_train_menu"):
 		rhud.call("hide_train_menu")

@@ -323,6 +323,7 @@ func _run() -> void:
 	_test_rts_civ_identity_297()
 	_test_radial_menu_295()
 	_test_rts_troop_expansion_298()
+	_test_building_group_296()
 	_print_results()
 	quit()
 
@@ -6781,6 +6782,192 @@ func _test_ability_rts_283() -> void:
 
 ## Issue #294 (RTS F1): order semantics — ordered-vs-auto
 ## retargeting (ruled option 3) + the order queue core.
+## Issue #296 (RTS F3): building group selection + rally
+## setter. Box includes buildings by default, shift-click
+## adds, mixed selections allowed, group training
+## distributes round-robin by shortest queue, rally is
+## player-settable synced building state, control groups
+## cover units and buildings, villagers repair on order.
+func _test_building_group_296() -> void:
+	print("[Playtest] Building group selection (issue #296)...")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS296Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var rts_node := Node3D.new()
+	rts_node.name = "RTS"
+	holder.add_child(rts_node)
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("match_host", holder)
+	(mgr.get("factions") as Dictionary)[0] = {
+		"alive": true, "age": 1, "civ": null,
+		"resources": {"wood": 9999, "food": 9999,
+			"gold": 9999, "stone": 9999}}
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var next_bid := [9100]
+	var mk_b := func(btype: String, pos: Vector3) -> Node3D:
+		next_bid[0] += 1
+		var b = BldScript.new()
+		b.name = "RTSBuilding_%d" % next_bid[0]
+		b.call("setup", 0, btype, null)
+		b.set("building_id", next_bid[0])
+		b.set("rts_manager", mgr)
+		rts_node.add_child(b)
+		b.global_position = pos
+		b.set_process(false)
+		return b
+	var next_uid := [9200]
+	var mk_u := func(utype: String, pos: Vector3) -> Node3D:
+		next_uid[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_uid[0]
+		rts_node.add_child(u)
+		u.call("setup", 0, utype, null)
+		u.set("unit_id", next_uid[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var cam = load("res://scripts/rts/rts_camera.gd").new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.global_position = Vector3(0, 40, 0)
+	cam.rotation = Vector3(-PI / 2, 0, 0)
+	cam.set("active", true)
+	var b1 = mk_b.call("barracks", Vector3(-6, 0, 0))
+	var b2 = mk_b.call("barracks", Vector3(0, 0, 0))
+	var b3 = mk_b.call("barracks", Vector3(6, 0, 0))
+	var sp = mk_u.call("spearman", Vector3(0, 0, 4))
+	# (i) a box over 3 barracks selects all 3 (red-before:
+	# the box selects units only).
+	var p1: Vector2 = cam.call("unproject_position",
+		Vector3(-9, 0, -3))
+	var p2: Vector2 = cam.call("unproject_position",
+		Vector3(9, 0, 6))
+	cam.call("_select_box", p1, p2)
+	var sel: Array = cam.get("_selected")
+	var n_bld := 0
+	for n in sel:
+		if (n as Node).is_in_group("rts_buildings"):
+			n_bld += 1
+	_assert(n_bld == 3,
+		"296: drag-box includes buildings by default (i)")
+	if not cam.has_method("selected_buildings"):
+		print("[Playtest] Building group selection (issue #296) done.")
+		holder.free()
+		current_scene = prev_scene
+		for n in displaced:
+			if is_instance_valid(n):
+				(n as Node).add_to_group("rts_manager")
+		return
+	# (ii) shift-click adds without clearing.
+	cam.call("_clear_selection")
+	cam.call("_select_single",
+		cam.call("unproject_position", b1.global_position), false)
+	cam.call("_select_single",
+		cam.call("unproject_position", b2.global_position), true)
+	_assert((cam.call("selected_buildings") as Array).size() == 2,
+		"296: shift-click adds without clearing (ii)")
+	# (iii) group training distributes 2/2/2.
+	var ids: Array = [int(b1.get("building_id")),
+		int(b2.get("building_id")), int(b3.get("building_id"))]
+	for i in 6:
+		mgr.call("rpc_queue_unit_group", ids, "spearman")
+	_assert((b1.get("production_queue") as Array).size() == 2
+		and (b2.get("production_queue") as Array).size() == 2
+		and (b3.get("production_queue") as Array).size() == 2,
+		"296: group training distributes 2/2/2 (iii)")
+	# (iv) a set rally point is where trained units spawn.
+	b1.call("rpc_set_rally", Vector3(20, 0, 20))
+	_assert((b1.get("rally_point") as Vector3)
+		.distance_to(Vector3(20, 0, 20)) < 0.01,
+		"296: rally setter stores the point (iv)")
+	var before: int = root.get_tree().get_nodes_in_group(
+		"rts_units").size()
+	b1.call("_process", 60.0)
+	var spawned: Node3D = null
+	for n in root.get_tree().get_nodes_in_group("rts_units"):
+		if n != sp:
+			spawned = n
+	_assert(spawned != null and root.get_tree().get_nodes_in_group(
+		"rts_units").size() == before + 1
+		and spawned.global_position.distance_to(
+			Vector3(20, 0, 20)) < 0.5,
+		"296: trained unit spawns at the set rally (iv)")
+	if spawned != null:
+		spawned.free()
+	# Group rally: buildings-only right-click sets all.
+	cam.call("_clear_selection")
+	cam.call("_select_box", p1, p2)
+	# Remove the spearman from the selection: buildings only.
+	var only_b: Array = cam.call("selected_buildings")
+	cam.set("_selected", only_b.duplicate())
+	cam.call("_issue_order",
+		cam.call("unproject_position", Vector3(-15, 0, 10)))
+	_assert((b2.get("rally_point") as Vector3)
+		.distance_to(Vector3(-15, 0, 10)) < 1.5
+		and (b3.get("rally_point") as Vector3)
+		.distance_to(Vector3(-15, 0, 10)) < 1.5,
+		"296: group rally set together (iv)")
+	# (v) mixed selection: unit orders apply to units only.
+	cam.call("_clear_selection")
+	(cam.get("_selected") as Array).append(sp)
+	(cam.get("_selected") as Array).append(b2)
+	var rally_before: Vector3 = b2.get("rally_point")
+	cam.call("_issue_order",
+		cam.call("unproject_position", Vector3(12, 0, 12)))
+	_assert((sp.get("_move_target") as Vector3) != Vector3.INF
+		and (b2.get("rally_point") as Vector3) == rally_before,
+		"296: mixed-selection order moves units, buildings skipped (v)")
+	# Control groups: units and buildings in one group.
+	cam.call("assign_control_group", 1)
+	cam.call("_clear_selection")
+	cam.call("recall_control_group", 1, false)
+	_assert((cam.get("_selected") as Array).size() == 2
+		and (cam.call("selected_buildings") as Array).size() == 1,
+		"296: control group holds units and buildings")
+	# Group repair: villager order repairs a damaged building.
+	b3.set("hp", float(b3.get("max_hp")) * 0.5)
+	var vil = mk_u.call("villager", Vector3(6, 0, 2))
+	vil.call("rpc_order_repair", b3.get_path())
+	_assert(vil.get("_repair_target") == b3,
+		"296: villager repair order targets the building")
+	var hp_before := float(b3.get("hp"))
+	for i in 10:
+		vil.call("_physics_process", 0.1)
+	_assert(float(b3.get("hp")) > hp_before,
+		"296: villager channel repairs the building")
+	# (vi) AI unaffected: plain queue_unit still per-building,
+	# and the AI surface never calls the group/rally RPCs.
+	var q_before: int = (b2.get("production_queue") as Array).size()
+	_assert(bool(b2.call("queue_unit", "spearman"))
+		and (b2.get("production_queue") as Array).size()
+		== q_before + 1,
+		"296: plain queue_unit unchanged for AI (vi)")
+	var ai_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/ai_warlord.gd")
+	_assert(ai_src.contains("queue_unit")
+		and not ai_src.contains("rpc_queue_unit_group")
+		and not ai_src.contains("rpc_set_rally"),
+		"296: AI keeps per-building queue_unit (vi)")
+	holder.free()
+	current_scene = prev_scene
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] Building group selection (issue #296) done.")
+
+
 func _test_rts_order_semantics_294() -> void:
 	print("[Playtest] RTS order semantics (issue #294)...")
 	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")

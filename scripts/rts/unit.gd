@@ -621,6 +621,7 @@ func order_move(pos: Vector3) -> void:
 	_attack_target = null
 	_gather_node = null
 	_build_target = null
+	_repair_target = null
 	_clear_trade()
 	_cancel_convert()
 
@@ -744,6 +745,7 @@ func order_gather(node: RTSResourceNode) -> void:
 	_gather_node = node
 	_attack_target = null
 	_build_target = null
+	_repair_target = null
 	_move_target = Vector3.INF
 	_clear_trade()
 	_cancel_convert()
@@ -768,6 +770,7 @@ func order_attack(target: Node3D) -> void:
 	_move_target = Vector3.INF
 	_gather_node = null
 	_build_target = null
+	_repair_target = null
 	_clear_trade()
 	_cancel_convert()
 
@@ -1044,6 +1047,7 @@ func order_trade(target_market: Node3D) -> void:
 	_attack_target = null
 	_gather_node = null
 	_build_target = null
+	_repair_target = null
 	_move_target = Vector3.INF
 
 
@@ -1069,6 +1073,7 @@ func order_build(building: Node3D) -> void:
 	_attack_target = null
 	_gather_node = null
 	_move_target = Vector3.INF
+	_repair_target = null
 	_clear_trade()
 	_cancel_convert()
 
@@ -1342,6 +1347,7 @@ func _refresh_queue_markers() -> void:
 				"attack": Color(1.0, 0.3, 0.25),
 				"gather": Color(1.0, 0.85, 0.3),
 				"build": Color(0.35, 0.6, 1.0),
+				"repair": Color(0.55, 0.95, 0.6),
 				"convert": Color(0.85, 0.5, 1.0),
 				"squad_move": Color(0.3, 1.0, 0.4),
 			}.get(kind, Color.WHITE)

@@ -44,6 +44,9 @@ var _train_buttons: Dictionary = {}
 var _train_building: Node3D = null
 # Issue #297 (F5): tech buttons in the unique building's panel.
 var _tech_buttons: Dictionary = {}
+# Issue #296 (RTS F3): the selected building group behind
+# the train panel (size 1 = the classic single menu).
+var _train_group: Array = []
 
 
 func _ready() -> void:
@@ -287,6 +290,7 @@ func show_train_menu(building: Node3D) -> void:
 		hide_train_menu()
 		return
 	_train_building = building
+	_train_group = [building]
 	_build_panel.visible = false
 	_train_panel.visible = true
 	call_deferred("_pin_train_panel")
@@ -320,6 +324,57 @@ func show_train_menu(building: Node3D) -> void:
 func hide_train_menu() -> void:
 	_train_panel.visible = false
 	_train_building = null
+	_train_group = []
+
+
+## Issue #296 (RTS F3): train panel for a building group.
+## Buttons are the union of the group's production; each
+## click distributes server-side to the shortest queue
+## (rpc_queue_unit_group — pin iii).
+func show_train_menu_group(buildings: Array) -> void:
+	var group: Array = []
+	var allowed: Array = []
+	for b in buildings:
+		if not is_instance_valid(b):
+			continue
+		var prod: Array = RTSBuilding.PRODUCTION.get(
+			str(b.get("building_type")), [])
+		if prod.is_empty():
+			continue
+		group.append(b)
+		for utype in prod:
+			if not utype in allowed:
+				allowed.append(utype)
+	if group.is_empty() or allowed.is_empty():
+		hide_train_menu()
+		return
+	_train_building = group[0]
+	_train_group = group
+	_build_panel.visible = false
+	_train_panel.visible = true
+	call_deferred("_pin_train_panel")
+	var btype := str(group[0].get("building_type"))
+	var same_type := true
+	for b in group:
+		if str(b.get("building_type")) != btype:
+			same_type = false
+	_train_title.text = ("%s x%d — train units" % [
+		btype.replace("_", " ").capitalize(), group.size()]) \
+		if same_type else ("Buildings x%d — train units"
+			% group.size())
+	var grid := _train_panel.get_node("VBoxContainer/TrainGrid")
+	for c in grid.get_children():
+		c.queue_free()
+	_train_buttons.clear()
+	for utype in allowed:
+		if utype == "knight" and _manager.get_age(_faction_id) < 1:
+			continue
+		var btn := Button.new()
+		btn.text = _unit_button_text(utype)
+		btn.pressed.connect(_on_train_button.bind(utype))
+		grid.add_child(btn)
+		_train_buttons[utype] = btn
+	_refresh_train_buttons()
 
 
 func _unit_button_text(utype: String) -> String:
@@ -382,6 +437,23 @@ func _on_tech_button(tech_id: String) -> void:
 func _on_train_button(utype: String) -> void:
 	if _train_building == null or not is_instance_valid(_train_building):
 		hide_train_menu()
+		return
+	# Issue #296: a group click distributes to the
+	# shortest queue, decided on the server.
+	var group: Array = []
+	for b in _train_group:
+		if is_instance_valid(b):
+			group.append(b)
+	if group.size() > 1 and _manager != null:
+		var ids: Array = []
+		for b in group:
+			ids.append(int(b.get("building_id")))
+		if multiplayer.is_server():
+			_manager.rpc_queue_unit_group(ids, utype)
+		else:
+			_manager.rpc_id(NetworkManager.server_peer_id,
+				"rpc_queue_unit_group", ids, utype)
+		_refresh_train_buttons()
 		return
 	# Server validates cost/pop via building.queue_unit.
 	# (SteamMultiplayerPeer can't rpc_id its own peer ID: call directly as server.)
