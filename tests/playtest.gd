@@ -322,6 +322,7 @@ func _run() -> void:
 	_test_rts_order_semantics_294()
 	_test_rts_civ_identity_297()
 	_test_radial_menu_295()
+	_test_rts_troop_expansion_298()
 	_print_results()
 	quit()
 
@@ -7334,6 +7335,374 @@ func _test_rts_civ_identity_297() -> void:
 
 ## Issue #295 (RTS F2): adaptive radial menu + attack-move /
 ## hold / repair orders.
+## Issue #298 (RTS F6): troop type expansion — 17 new types
+## (menu minus war_galley, which exists, minus Golem = F5's
+## golem_engineer, already Architect-gated), civ-doubled gates,
+## support mechanics, transport, naval pond-bound, AI parity.
+class _PondStub298 extends Node3D:
+	func is_on_water(pos: Vector3) -> bool:
+		return pos.x < 0.0
+	func ground_height_at(_pos: Vector3) -> float:
+		return 0.0
+
+
+func _test_rts_troop_expansion_298() -> void:
+	print("[Playtest] RTS troop expansion (issue #298)...")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var CivScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var new_types: Array = ["swordsman", "pikeman", "berserker",
+		"crossbowman", "javelin_thrower", "ballista",
+		"scout_cavalry", "lancer", "medic", "standard_bearer",
+		"engineer", "trebuchet", "siege_tower", "transport_ship",
+		"fire_ship", "war_hound", "battle_mage"]
+	var base_stats: Dictionary = UnitScript.get_script_constant_map() \
+		.get("BASE_STATS", {})
+	var has_types := true
+	for t in new_types:
+		if not base_stats.has(t):
+			has_types = false
+	_assert(has_types,
+		"298(i) RED-BEFORE: 17 new troop types exist in BASE_STATS")
+	if not has_types:
+		print("[Playtest] RTS troop expansion (issue #298) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS298Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	var civ_ids: Array = ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	var classes: Array = ["warrior", "rogue", "mage", "architect"]
+	for i in 4:
+		mgr.call("register_faction", i, -1, classes[i], civ_ids[i])
+		var f: Dictionary = mgr.factions[i]
+		f["resources"] = {"wood": 100000, "food": 100000,
+			"gold": 100000, "stone": 100000}
+	var next_id := [9800]
+	var mk_bldg := func(faction: int, btype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var b = BldScript.new()
+		b.call("setup", faction, btype, mgr.call("get_civ", faction))
+		b.name = "RTSBuilding_%d" % next_id[0]
+		b.set("building_id", next_id[0])
+		holder.add_child(b)
+		b.set("rts_manager", mgr)
+		b.global_position = pos
+		b.set_process(false)
+		return b
+	var mk_unit := func(faction: int, utype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.call("setup", faction, utype, mgr.call("get_civ", faction))
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	# (i) Each type trains at its building for cost/age; stats in
+	# BASE_STATS (10x) and cfg (live scale), cost + train time set.
+	# [type, building, age_req, training faction]
+	var rows: Array = [
+		["swordsman", "barracks", 0, 0], ["pikeman", "barracks", 0, 0],
+		["berserker", "barracks", 1, 1],
+		["crossbowman", "archery_range", 1, 0],
+		["javelin_thrower", "archery_range", 0, 0],
+		["ballista", "siege_workshop", 1, 0],
+		["scout_cavalry", "town_hall", 0, 0],
+		["lancer", "town_hall", 1, 0],
+		["medic", "monastery", 1, 0],
+		["standard_bearer", "barracks", 1, 0],
+		["engineer", "town_hall", 0, 0],
+		["trebuchet", "siege_workshop", 2, 0],
+		["siege_tower", "siege_workshop", 1, 0],
+		["transport_ship", "dock", 0, 0],
+		["fire_ship", "dock", 1, 0],
+		["war_hound", "barracks", 0, 0],
+		["battle_mage", "monastery", 1, 2],
+	]
+	var TuningScript: GDScript = load("res://scripts/rts/rts_tuning.gd")
+	for ri in rows.size():
+		var row: Array = rows[ri]
+		var t := str(row[0])
+		var cfg_stats: Dictionary = TuningScript.call("get_dict",
+			"unit_stats", t, {})
+		_assert(not cfg_stats.is_empty()
+			and absf(float(base_stats[t].get("hp", 0.0))
+				- float(cfg_stats.get("hp", -1.0)) * 10.0) < 0.01
+			and MgrScript.UNIT_COSTS.has(t)
+			and BldScript.TRAIN_TIMES.has(t),
+			"298(i): %s has stats (both), cost, train time" % t)
+		var fac := int(row[3])
+		var age_req := int(row[2])
+		var fdict: Dictionary = mgr.factions[fac]
+		fdict["age"] = 0
+		var b = mk_bldg.call(fac, str(row[1]),
+			Vector3(-90 + ri * 10, 0, 80))
+		if age_req > 0:
+			_assert(not bool(b.call("queue_unit", t)),
+				"298(i): %s age-gated below age %d" % [t, age_req])
+		fdict["age"] = 2
+		var res0: Dictionary = mgr.call("get_resources", fac)
+		var sum0 := 0
+		for k in res0:
+			sum0 += int(res0[k])
+		_assert(bool(b.call("queue_unit", t)),
+			"298(i): %s trains at %s" % [t, str(row[1])])
+		var res1: Dictionary = mgr.call("get_resources", fac)
+		var sum1 := 0
+		for k in res1:
+			sum1 += int(res1[k])
+		_assert(sum1 < sum0, "298(i): %s costs resources" % t)
+		b.set("production_queue", [])
+		b.set("_train_t", 0.0)
+	# (ii) Civ-doubled types civ-gated; others universal.
+	_assert(str(CivScript.call("unique_owner", "berserker"))
+		== "shadow_covenant"
+		and str(CivScript.call("unique_owner", "battle_mage"))
+			== "arcane_dominion"
+		and str(CivScript.call("unique_owner", "golem_engineer"))
+			== "architect"
+		and str(CivScript.call("unique_owner", "swordsman")) == ""
+		and str(CivScript.call("unique_owner", "engineer")) == "",
+		"298(ii): civ-doubled gate map (engineer universal)")
+	var wrong_b = mk_bldg.call(0, "barracks", Vector3(0, 0, 95))
+	_assert(not bool(wrong_b.call("queue_unit", "berserker")),
+		"298(ii): Vanguard cannot train Berserker")
+	var wrong_m = mk_bldg.call(1, "monastery", Vector3(20, 0, 95))
+	_assert(not bool(wrong_m.call("queue_unit", "battle_mage")),
+		"298(ii): Covenant cannot train Battle mage")
+	var wrong_g = mk_bldg.call(0, "barracks", Vector3(40, 0, 95))
+	_assert(not bool(wrong_g.call("queue_unit", "golem_engineer")),
+		"298(ii): Vanguard cannot train Golem-Engineer")
+	# Counter identity (implicit vocabulary).
+	var pikeman = mk_unit.call(0, "pikeman", Vector3(-80, 0, -80))
+	var knight = mk_unit.call(1, "knight", Vector3(-78, 0, -80))
+	_assert(float(pikeman.call("_counter_mult", knight)) > 2.0,
+		"298(i): Pikeman anti-cavalry multiplier")
+	var knight_hp := float(knight.get("hp"))
+	pikeman.set("_attack_cd", 0.0)
+	pikeman.call("_attack_tick", 0.1, knight)
+	_assert(knight_hp - float(knight.get("hp"))
+		> float(pikeman.get("damage")) * 2.0,
+		"298(i): Pikeman hit lands the counter damage")
+	var cross = mk_unit.call(0, "crossbowman", Vector3(-60, 0, -80))
+	var leg = mk_unit.call(1, "legionary", Vector3(-60, 0, -84))
+	var leg_hp := float(leg.get("hp"))
+	cross.set("_attack_cd", 0.0)
+	cross.call("_attack_tick", 0.1, leg)
+	_assert(leg_hp - float(leg.get("hp"))
+		> float(cross.get("damage")) * 0.75,
+		"298(i): Crossbowman pierces frontal reduction")
+	var lancer = mk_unit.call(0, "lancer", Vector3(-40, 0, -80))
+	var archer = mk_unit.call(1, "archer", Vector3(-38, 0, -80))
+	_assert(float(lancer.call("_counter_mult", archer)) > 1.5,
+		"298(i): Lancer runs down ranged")
+	var hound = mk_unit.call(0, "war_hound", Vector3(-20, 0, -80))
+	var vil = mk_unit.call(1, "villager", Vector3(-18, 0, -80))
+	_assert(float(hound.call("_counter_mult", vil)) > 1.4
+		and float(hound.get("move_speed")) > 4.0,
+		"298(i): War hound fast, mauls villagers")
+	var ballista = mk_unit.call(0, "ballista", Vector3(0, 0, -80))
+	_assert(float(ballista.call("_counter_mult", knight)) > 1.8
+		and float(ballista.get("attack_range")) >= 15.0,
+		"298(i): Ballista long-range anti-cavalry bolt")
+	var treb = mk_unit.call(0, "trebuchet", Vector3(20, 0, -80))
+	var wall = mk_bldg.call(1, "house", Vector3(24, 0, -80))
+	var wall_hp := float(wall.get("hp"))
+	treb.set("_attack_cd", 0.0)
+	treb.call("_attack_tick", 0.1, wall)
+	_assert(wall_hp - float(wall.get("hp"))
+		> float(treb.get("damage")) * 3.0
+		and float(treb.get("attack_range")) >= 20.0,
+		"298(i): Trebuchet outranges and crushes buildings")
+	var berserker = mk_unit.call(1, "berserker", Vector3(40, 0, -80))
+	var dummy = mk_unit.call(0, "spearman", Vector3(42, 0, -80))
+	berserker.set("hp", float(berserker.get("max_hp")) * 0.4)
+	var dummy_hp := float(dummy.get("hp"))
+	berserker.set("_attack_cd", 0.0)
+	berserker.call("_attack_tick", 0.1, dummy)
+	_assert(dummy_hp - float(dummy.get("hp"))
+		> float(berserker.get("damage")) * 1.4,
+		"298(i): Berserker frenzy below half hp")
+	var mage = mk_unit.call(2, "battle_mage", Vector3(60, 0, -80))
+	var mtgt = mk_unit.call(0, "spearman", Vector3(66, 0, -80))
+	var mby = mk_unit.call(0, "spearman", Vector3(67, 0, -80))
+	var mby_hp := float(mby.get("hp"))
+	mage.set("_attack_cd", 0.0)
+	mage.set("_burst_cd", 0.0)
+	mage.call("_attack_tick", 0.1, mtgt)
+	_assert(float(mby.get("hp")) < mby_hp,
+		"298(i): Battle mage burst splashes")
+	# (iii) Support mechanics.
+	var medic = mk_unit.call(0, "medic", Vector3(-80, 0, -40))
+	var wounded = mk_unit.call(0, "swordsman", Vector3(-78, 0, -40))
+	wounded.set("hp", float(wounded.get("max_hp")) * 0.5)
+	var wounded_hp := float(wounded.get("hp"))
+	medic.call("order_heal", wounded)
+	for k in 20:
+		medic.call("_physics_process", 0.1)
+	_assert(float(wounded.get("hp")) > wounded_hp + 5.0,
+		"298(iii): Medic heal channel restores hp")
+	var standard = mk_unit.call(0, "standard_bearer", Vector3(-60, 0, -40))
+	var boosted = mk_unit.call(0, "swordsman", Vector3(-58, 0, -40))
+	var far_away = mk_unit.call(0, "swordsman", Vector3(-30, 0, -40))
+	_assert(float(boosted.call("_standard_aura_mult")) > 1.1
+		and absf(float(far_away.call("_standard_aura_mult")) - 1.0) < 0.001,
+		"298(iii): Standard aura buffs nearby only")
+	var engineer = mk_unit.call(0, "engineer", Vector3(-40, 0, -40))
+	var hurt_b = mk_bldg.call(0, "barracks", Vector3(-38, 0, -40))
+	hurt_b.set("hp", float(hurt_b.get("max_hp")) - 500.0)
+	var hurt_hp := float(hurt_b.get("hp"))
+	engineer.call("order_repair", hurt_b)
+	for k in 10:
+		engineer.call("_physics_process", 0.1)
+	_assert(float(hurt_b.get("hp")) - hurt_hp > 50.0,
+		"298(iii): Engineer repairs faster than a villager")
+	# (iv) Transport: siege tower + transport ship, one system.
+	var tower = mk_unit.call(0, "siege_tower", Vector3(-80, 0, 0))
+	var rider1 = mk_unit.call(0, "swordsman", Vector3(-76, 0, 0))
+	var rider2 = mk_unit.call(0, "pikeman", Vector3(-75, 0, 2))
+	rider1.call("order_board", tower)
+	rider2.call("order_board", tower)
+	for k in 40:
+		rider1.call("_physics_process", 0.1)
+		rider2.call("_physics_process", 0.1)
+	_assert((tower.get("_cargo") as Array).size() == 2
+		and bool(rider1.get("_carried"))
+		and not rider1.visible,
+		"298(iv): Siege tower loads infantry")
+	var foe = mk_unit.call(1, "spearman", Vector3(-72, 0, 0))
+	_assert(foe.call("_find_nearest_enemy", 20.0) != rider1,
+		"298(iv): carried infantry is not targetable")
+	foe.global_position = Vector3(-72, 0, 30)
+	tower.call("order_move", Vector3(-60, 0, 0))
+	for k in 60:
+		tower.call("_physics_process", 0.1)
+	_assert(tower.global_position.x > -70.0
+		and rider1.global_position.distance_to(tower.global_position) < 1.0,
+		"298(iv): Siege tower carries its cargo")
+	tower.call("order_unload")
+	_assert((tower.get("_cargo") as Array).is_empty()
+		and not bool(rider1.get("_carried")) and rider1.visible,
+		"298(iv): Siege tower unloads infantry")
+	var ferry = mk_unit.call(0, "transport_ship", Vector3(-80, 0, 30))
+	var sailor = mk_unit.call(0, "swordsman", Vector3(-77, 0, 30))
+	sailor.call("order_board", ferry)
+	for k in 40:
+		sailor.call("_physics_process", 0.1)
+	_assert((ferry.get("_cargo") as Array).size() == 1,
+		"298(iv): Transport ship ferries infantry")
+	ferry.call("order_unload")
+	_assert((ferry.get("_cargo") as Array).is_empty()
+		and sailor.visible,
+		"298(iv): Transport ship unloads")
+	# (v) Naval: water movement, pond-bound on Standard (host
+	# water = pond half-plane x<0), fire ship burn.
+	var pond := _PondStub298.new()
+	holder.add_child(pond)
+	mgr.set("match_host", pond)
+	var galley = mk_unit.call(0, "fire_ship", Vector3(-20, 0, 60))
+	_assert(bool(galley.call("_is_ship"))
+		and bool(galley.call("_is_on_water", galley.global_position)),
+		"298(v): Fire ship is a ship on pond water")
+	galley.call("order_move", Vector3(20, 0, 60))
+	for k in 120:
+		galley.call("_physics_process", 0.1)
+	_assert(galley.global_position.x < 0.5,
+		"298(v): naval unit is pond-bound (shore stop)")
+	var enemy_galley = mk_unit.call(1, "war_galley", Vector3(-16, 0, 60))
+	var eg_hp := float(enemy_galley.get("hp"))
+	galley.set("_attack_cd", 0.0)
+	galley.call("_attack_tick", 0.1, enemy_galley)
+	_assert(eg_hp - float(enemy_galley.get("hp"))
+		> float(galley.get("damage")) * 1.8
+		and float(enemy_galley.get("_poison_t")) > 0.0,
+		"298(v): Fire ship burns ships (bonus + DoT)")
+	mgr.set("match_host", null)
+	# (vi) AI fields new types: picks civ-flavored, _try_train
+	# routes every new type through the same queue gate.
+	var AIScript: GDScript = load("res://scripts/rts/ai_warlord.gd")
+	var ai = AIScript.new()
+	holder.add_child(ai)
+	ai.set("manager", mgr)
+	var all_picks: Array = []
+	for i in 4:
+		for p in ai.call("_unit_picks", civ_ids[i], 2):
+			if not all_picks.has(p):
+				all_picks.append(p)
+	for t in ["swordsman", "pikeman", "berserker", "crossbowman",
+			"javelin_thrower", "ballista", "scout_cavalry", "lancer",
+			"medic", "standard_bearer", "engineer", "trebuchet",
+			"siege_tower", "transport_ship", "fire_ship",
+			"war_hound", "battle_mage"]:
+		_assert(all_picks.has(t),
+			"298(vi): AI compositions field %s" % t)
+	var prod_buildings: Array = ["town_hall", "barracks",
+		"archery_range", "siege_workshop", "monastery", "dock",
+		"hideout", "spire"]
+	for i in 4:
+		for bi in prod_buildings.size():
+			mk_bldg.call(i, prod_buildings[bi],
+				Vector3(-90 + bi * 12, 0, -95 + i * 4))
+	for row in rows:
+		var fac2 := int(row[3])
+		ai.set("faction_id", fac2)
+		var before := 0
+		for b in get_nodes_in_group("rts_buildings"):
+			if int(b.get("faction")) == fac2:
+				before += (b.get("production_queue") as Array) \
+					.count(str(row[0]))
+		ai.call("_try_train", str(row[0]))
+		var after := 0
+		for b in get_nodes_in_group("rts_buildings"):
+			if int(b.get("faction")) == fac2:
+				after += (b.get("production_queue") as Array) \
+					.count(str(row[0]))
+		_assert(after > before,
+			"298(vi): AI trains %s through the gate" % str(row[0]))
+	# Existing types behavior-identical (cfg values unchanged).
+	var legacy: Dictionary = {
+		"villager": 40.0, "spearman": 80.0, "archer": 50.0,
+		"knight": 140.0, "trade_cart": 60.0, "catapult": 80.0,
+		"ram": 200.0, "monk": 40.0, "fishing_ship": 80.0,
+		"war_galley": 120.0, "legionary": 95.0, "ranger": 55.0,
+		"spellblade": 150.0, "golem_engineer": 220.0}
+	var legacy_ok := true
+	for t in legacy:
+		var s: Dictionary = TuningScript.call("get_dict",
+			"unit_stats", t, {})
+		if absf(float(s.get("hp", -1.0)) - float(legacy[t])) > 0.01:
+			legacy_ok = false
+	_assert(legacy_ok,
+		"298: existing 14 types' cfg hp unchanged")
+	ai.free()
+	pond.free()
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	mgr.free()
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	current_scene = prev_scene
+	print("[Playtest] RTS troop expansion (issue #298) done.")
+
+
 func _test_radial_menu_295() -> void:
 	print("[Playtest] Radial menu (issue #295)...")
 	if not ResourceLoader.exists("res://scripts/rts/radial_menu.gd"):

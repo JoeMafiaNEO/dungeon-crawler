@@ -55,6 +55,8 @@ func _think() -> void:
 
 	# 0. Assign idle villagers to gather.
 	_assign_gatherers()
+	# Issue #298 (F6): idle Engineers repair damaged buildings.
+	_assign_engineers()
 
 	# 1. Train villagers up to target (Vanguard wants more army, fewer vils).
 	var vil_target := _villager_target()
@@ -98,32 +100,45 @@ func _think() -> void:
 ## Issue #297 (F5, §7.4): civ-flavored compositions field the
 ## civ unique in its replaced slot.
 func _unit_picks(civ_id: String, age: int) -> Array:
+	# Issue #298 (F6, §7.3): compositions grow per type,
+	# civ-flavored; age gates mirror queue_unit's.
 	match civ_id:
 		"iron_vanguard":
 			# Heavy infantry focus (Legionaries hold the line).
-			var picks := ["legionary", "legionary", "knight"]
+			var picks := ["legionary", "legionary", "knight",
+				"swordsman", "pikeman", "war_hound",
+				"scout_cavalry", "engineer"]
 			if age >= 1:
-				picks.append("ram")
+				picks.append_array(["ram", "standard_bearer",
+					"lancer", "medic", "ballista",
+					"transport_ship", "fire_ship"])
+			if age >= 2:
+				picks.append("trebuchet")
 			return picks
 		"shadow_covenant":
 			# Ranged harassment (Rangers raid).
-			var picks := ["ranger", "ranger", "spearman"]
+			var picks := ["ranger", "ranger", "spearman",
+				"javelin_thrower", "war_hound", "scout_cavalry"]
 			if age >= 1:
-				picks.append("monk")
+				picks.append_array(["monk", "berserker",
+					"crossbowman"])
 			return picks
 		"arcane_dominion":
 			# Balanced with siege (Spellblades from Fortress).
-			var picks := ["spearman", "archer"]
+			var picks := ["spearman", "archer", "javelin_thrower"]
 			if age >= 1:
-				picks.append("spellblade")
-				picks.append("catapult")
+				picks.append_array(["spellblade", "catapult",
+					"battle_mage", "crossbowman", "medic"])
+			if age >= 2:
+				picks.append("trebuchet")
 			return picks
 		"architect":
 			# Golem-Engineers in front, siege behind.
-			var picks := ["golem_engineer", "golem_engineer", "archer"]
+			var picks := ["golem_engineer", "golem_engineer",
+				"archer", "pikeman", "engineer"]
 			if age >= 1:
-				picks.append("catapult")
-				picks.append("ram")
+				picks.append_array(["catapult", "ram",
+					"ballista", "siege_tower", "standard_bearer"])
 			return picks
 	return ["spearman"]
 
@@ -178,6 +193,31 @@ func _assign_gatherers() -> void:
 			u.order_gather(best)
 
 
+## Issue #298 (F6): AI Engineers fast-repair the most
+## damaged friendly building (same order players issue).
+func _assign_engineers() -> void:
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if u.get("faction") != faction_id \
+				or u.get("unit_type") != "engineer":
+			continue
+		if u.has_method("_is_idle") and not bool(u.call("_is_idle")):
+			continue
+		var best: Node3D = null
+		var best_frac := 0.999
+		for b in get_tree().get_nodes_in_group("rts_buildings"):
+			if int(b.get("faction")) != faction_id \
+					or bool(b.get("destroyed")) \
+					or bool(b.get("under_construction")):
+				continue
+			var frac := float(b.get("hp")) \
+				/ maxf(float(b.get("max_hp")), 1.0)
+			if frac < best_frac:
+				best_frac = frac
+				best = b
+		if best != null and u.has_method("order_repair"):
+			u.order_repair(best)
+
+
 func _count_units(unit_type: String) -> int:
 	var count := 0
 	for u in get_tree().get_nodes_in_group("rts_units"):
@@ -203,21 +243,27 @@ func _try_train(unit_type: String) -> void:
 			continue
 		var btype := str(b.get("building_type"))
 		var can_train := false
+		# Issue #298 (F6): every new type routes to its
+		# training building (queue_unit enforces civ/age).
 		match unit_type:
-			"villager":
+			"villager", "scout_cavalry", "engineer":
 				can_train = btype == "town_hall"
-			"spearman", "legionary", "golem_engineer":
+			"spearman", "legionary", "golem_engineer", "swordsman", "pikeman", "standard_bearer", "war_hound":
 				can_train = btype == "barracks"
-			"archer":
+			"berserker":
+				can_train = btype in ["barracks", "hideout"]
+			"archer", "crossbowman", "javelin_thrower":
 				can_train = btype == "archery_range"
 			"ranger":
 				can_train = btype in ["archery_range", "hideout"]
-			"knight", "spellblade":
+			"knight", "spellblade", "lancer":
 				can_train = btype == "town_hall" and manager.get_age(faction_id) >= 1
-			"catapult", "ram":
+			"catapult", "ram", "ballista", "trebuchet", "siege_tower":
 				can_train = btype == "siege_workshop"
-			"monk":
+			"monk", "medic", "battle_mage":
 				can_train = btype in ["monastery", "spire"]
+			"transport_ship", "fire_ship", "fishing_ship", "war_galley":
+				can_train = btype == "dock"
 		if can_train and b.has_method("queue_unit"):
 			b.queue_unit(unit_type)
 			break
@@ -231,16 +277,16 @@ func _building_plan(civ_id: String) -> Array:
 	match civ_id:
 		"shadow_covenant":
 			return ["archery_range", "barracks", "tower", unique,
-				"monastery", "siege_workshop"]
+				"monastery", "siege_workshop", "dock"]
 		"arcane_dominion":
 			return ["barracks", "archery_range", "tower", "monastery",
-				unique, "siege_workshop"]
+				unique, "siege_workshop", "dock"]
 		"architect":
 			return ["barracks", unique, "archery_range", "tower",
-				"siege_workshop", "monastery"]
+				"siege_workshop", "monastery", "dock"]
 		_:
 			return ["barracks", "archery_range", "tower", unique,
-				"siege_workshop", "monastery"]
+				"siege_workshop", "monastery", "dock"]
 
 
 func _ensure_buildings(civ_id: String) -> void:
@@ -333,7 +379,15 @@ func _attack(civ_id: String = "") -> void:
 	if civ_id == "shadow_covenant" and troops.size() > 4:
 		troops = troops.slice(0, troops.size() / 2)
 	for u in troops:
-		if u.has_method("order_attack"):
+		# Issue #298 (F6): support/carriers follow the wave
+		# instead of suicide-attacking (Medic auto-heals en
+		# route; Standard aura rides along).
+		if str(u.get("unit_type")) in ["medic", "engineer",
+				"standard_bearer", "siege_tower",
+				"transport_ship", "monk"]:
+			if u.has_method("order_move"):
+				u.order_move(target.global_position)
+		elif u.has_method("order_attack"):
 			u.order_attack(target)
 
 

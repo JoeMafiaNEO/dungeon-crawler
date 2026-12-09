@@ -296,8 +296,9 @@ func show_train_menu(building: Node3D) -> void:
 		c.queue_free()
 	_train_buttons.clear()
 	for utype in allowed:
-		# Knights (and Spellblades, #297) need Fortress+.
-		if utype in ["knight", "spellblade"] and _manager.get_age(_faction_id) < 1:
+		# Issue #298 (F6): per-type age gates (knight/spellblade
+		# Fortress as before, trebuchet Empire, etc.).
+		if _manager.get_age(_faction_id) < RTSBuilding.age_req_for(utype):
 			continue
 		var btn := Button.new()
 		btn.text = _unit_button_text(utype)

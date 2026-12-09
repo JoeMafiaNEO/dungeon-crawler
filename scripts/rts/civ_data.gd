@@ -65,6 +65,14 @@ const REPLACED_SLOTS := {
 	"arcane_dominion": "knight",
 	"architect": "spearman",
 }
+## Issue #298 (F6, ruled §9.7): civ-doubled menu types —
+## a second gated type per civ (Architect's is F5's
+## golem_engineer, already in UNIQUE_UNITS; Engineer is the
+## universal support type). Same queue_unit gate.
+const DOUBLED_UNITS := {
+	"berserker": "shadow_covenant",
+	"battle_mage": "arcane_dominion",
+}
 ## Issue #297: unique building per civ (civ-gated build-menu entry;
 ## hosts the civ's techs, ruled §9.6).
 const UNIQUE_BUILDINGS := {
@@ -134,6 +142,8 @@ static func unique_owner(type_id: String) -> String:
 	for civ_id in UNIQUE_BUILDINGS:
 		if UNIQUE_BUILDINGS[civ_id] == type_id:
 			return civ_id
+	if DOUBLED_UNITS.has(type_id):
+		return str(DOUBLED_UNITS[type_id])
 	return ""
 
 
@@ -168,6 +178,22 @@ static func type_display_name(type_id: String) -> String:
 			return "Spire"
 		"guild_hall":
 			return "Guild Hall"
+		"javelin_thrower":
+			return "Javelin Thrower"
+		"scout_cavalry":
+			return "Scout Cavalry"
+		"standard_bearer":
+			return "Standard Bearer"
+		"siege_tower":
+			return "Siege Tower"
+		"transport_ship":
+			return "Transport Ship"
+		"fire_ship":
+			return "Fire Ship"
+		"war_hound":
+			return "War Hound"
+		"battle_mage":
+			return "Battle Mage"
 	return type_id.replace("_", " ").capitalize()
 
 

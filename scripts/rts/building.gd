@@ -26,7 +26,26 @@ const TRAIN_TIMES := {
 	"ranger": 13.0,
 	"spellblade": 16.0,
 	"golem_engineer": 16.0,
+	# Issue #298 (F6): troop type expansion.
+	"swordsman": 11.0, "pikeman": 11.0, "berserker": 12.0,
+	"crossbowman": 14.0, "javelin_thrower": 10.0, "ballista": 22.0,
+	"scout_cavalry": 10.0, "lancer": 15.0, "medic": 12.0,
+	"standard_bearer": 14.0, "engineer": 10.0, "trebuchet": 30.0,
+	"siege_tower": 24.0, "transport_ship": 16.0, "fire_ship": 18.0,
+	"war_hound": 8.0, "battle_mage": 18.0,
 }
+## Issue #298 (F6): per-type age gates (0 Settlement, 1 Fortress,
+## 2 Empire). The single gate lookup for queue_unit and the HUD.
+const AGE_REQ := {
+	"knight": 1, "spellblade": 1, "berserker": 1,
+	"crossbowman": 1, "ballista": 1, "lancer": 1, "medic": 1,
+	"standard_bearer": 1, "trebuchet": 2, "siege_tower": 1,
+	"fire_ship": 1, "battle_mage": 1,
+}
+
+
+static func age_req_for(unit_type: String) -> int:
+	return int(AGE_REQ.get(unit_type, 0))
 const MAX_QUEUE := 5
 
 # Base HP per building type (town hall gets civ.townhall_hp_mult).
@@ -48,16 +67,22 @@ const BASE_HP := {
 }
 # Which unit types each building may train.
 const PRODUCTION := {
-	"town_hall": ["villager", "knight", "spellblade"],
-	"barracks": ["spearman", "legionary", "golem_engineer"],
-	"archery_range": ["archer", "ranger"],
+	"town_hall": ["villager", "knight", "spellblade",
+		"scout_cavalry", "lancer", "engineer"],
+	"barracks": ["spearman", "legionary", "golem_engineer",
+		"swordsman", "pikeman", "berserker", "standard_bearer",
+		"war_hound"],
+	"archery_range": ["archer", "ranger", "crossbowman",
+		"javelin_thrower"],
 	"market": ["trade_cart"],
-	"siege_workshop": ["catapult", "ram"],
-	"monastery": ["monk"],
-	"dock": ["fishing_ship", "war_galley"],
+	"siege_workshop": ["catapult", "ram", "ballista",
+		"trebuchet", "siege_tower"],
+	"monastery": ["monk", "medic", "battle_mage"],
+	"dock": ["fishing_ship", "war_galley", "transport_ship",
+		"fire_ship"],
 	# Issue #297 (F5): unique buildings that also produce.
-	"hideout": ["ranger"],
-	"spire": ["monk"],
+	"hideout": ["ranger", "berserker"],
+	"spire": ["monk", "medic", "battle_mage"],
 }
 
 var faction := 0
@@ -204,12 +229,15 @@ func queue_unit(unit_type: String) -> bool:
 	# the replaced base slot is closed to the owning civ.
 	if not unit_type in production_types():
 		return false
-	if unit_type in ["knight", "spellblade"]:
+	# Issue #298 (F6): generalized age gate (knight/spellblade
+	# Fortress as before, plus the new types' gates).
+	var age_req := age_req_for(unit_type)
+	if age_req > 0:
 		# Check live age — the cached knights_unlocked goes stale on age-up.
 		var age := 0
 		if rts_manager != null and rts_manager.has_method("get_age"):
 			age = int(rts_manager.call("get_age", faction))
-		if age < 1:
+		if age < age_req:
 			return false
 	if production_queue.size() >= RTSTuning.get_int("buildings", "max_queue", MAX_QUEUE):
 		return false

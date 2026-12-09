@@ -318,10 +318,11 @@ func _issue_order(screen_pos: Vector2) -> void:
 	var target_node := _pick_resource_at(ground)
 	var target_market := _pick_market_at(ground)
 	var target_construction := _pick_construction_at(ground)
+	var target_friendly := _pick_friendly_at(ground)
 	# Jesse 2026-10-11: adaptive squads — large move orders go through
 	# the manager's batch path, which partitions into squads.
 	if target_unit == null and target_node == null and target_market == null \
-			and target_construction == null:
+			and target_construction == null and target_friendly == null:
 		var unit_ids: Array = []
 		for n in _selected:
 			if is_instance_valid(n) and not n.is_in_group("rts_buildings"):
@@ -383,6 +384,24 @@ func _issue_order(screen_pos: Vector2) -> void:
 					n.rpc_order_attack(target_unit.get_path())
 				else:
 					n.rpc_id(_server_id(), "rpc_order_attack", target_unit.get_path())
+		elif target_friendly and str(n.get("unit_type")) == "medic":
+			# Issue #298 (F6): right-click a friendly unit with
+			# a Medic selected heals it.
+			if queued:
+				_send_unit(n, "rpc_queue_order",
+					["heal", Vector3.ZERO, target_friendly.get_path()])
+			else:
+				_send_unit(n, "rpc_order_heal",
+					[target_friendly.get_path()])
+		elif target_friendly and target_friendly.has_method("is_carrier") \
+				and bool(target_friendly.call("is_carrier")):
+			# Issue #298: right-click a carrier boards infantry.
+			if queued:
+				_send_unit(n, "rpc_queue_order",
+					["board", Vector3.ZERO, target_friendly.get_path()])
+			else:
+				_send_unit(n, "rpc_order_board",
+					[target_friendly.get_path()])
 		elif target_node and str(n.get("unit_type")) == "villager":
 			if queued:
 				if multiplayer.is_server():
@@ -393,7 +412,7 @@ func _issue_order(screen_pos: Vector2) -> void:
 				n.rpc_order_gather(target_node.get_path())
 			else:
 				n.rpc_id(_server_id(), "rpc_order_gather", target_node.get_path())
-		elif target_construction and str(n.get("unit_type")) == "villager":
+		elif target_construction and str(n.get("unit_type")) in ["villager", "engineer"]:
 			# Jesse 2026-10-11: more villagers on a building = faster construction.
 			if queued:
 				if multiplayer.is_server():
@@ -416,6 +435,23 @@ func _issue_order(screen_pos: Vector2) -> void:
 				n.rpc_order_move(ground + offset)
 			else:
 				n.rpc_id(_server_id(), "rpc_order_move", ground + offset)
+
+
+## Issue #298 (F6): nearest friendly unit under the click
+## (Medic heal / carrier boarding targets).
+func _pick_friendly_at(ground: Vector3) -> Node3D:
+	var best: Node3D = null
+	var best_d := 2.0
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		if int(n.get("faction")) != faction_id:
+			continue
+		if n in _selected:
+			continue
+		var d := ground.distance_to(n.global_position)
+		if d < best_d:
+			best_d = d
+			best = n
+	return best
 
 
 func _pick_enemy_at(ground: Vector3) -> Node3D:
@@ -665,9 +701,12 @@ func _cursor_context(screen_pos: Vector2) -> Dictionary:
 		if d < bd:
 			bd = d
 			building = b
+	var friendly := _pick_friendly_at(ground)
 	var cursor := "ground"
 	if enemy != null:
 		cursor = "enemy"
+	elif friendly != null:
+		cursor = "friendly"
 	elif node != null:
 		cursor = "node"
 	elif construction != null:
@@ -678,7 +717,8 @@ func _cursor_context(screen_pos: Vector2) -> Dictionary:
 		cursor = "building"
 	return {"ground": ground, "enemy": enemy, "node": node,
 		"market": market, "construction": construction,
-		"building": building, "cursor": cursor}
+		"building": building, "friendly": friendly,
+		"cursor": cursor}
 
 
 func _open_radial(screen_pos: Vector2) -> void:
@@ -787,9 +827,30 @@ func _issue_slice(id: String, queued: bool) -> void:
 					else:
 						_send_unit(n, "rpc_order_gather",
 							[node.get_path()])
+			"heal":
+				var fr = _radial_ctx.get("friendly")
+				if utype == "medic" and fr != null \
+						and is_instance_valid(fr):
+					if queued:
+						_send_unit(n, "rpc_queue_order",
+							["heal", Vector3.ZERO, fr.get_path()])
+					else:
+						_send_unit(n, "rpc_order_heal",
+							[fr.get_path()])
+			"board":
+				var fr2 = _radial_ctx.get("friendly")
+				if fr2 != null and is_instance_valid(fr2):
+					if queued:
+						_send_unit(n, "rpc_queue_order",
+							["board", Vector3.ZERO, fr2.get_path()])
+					else:
+						_send_unit(n, "rpc_order_board",
+							[fr2.get_path()])
+			"unload":
+				_send_unit(n, "rpc_order_unload", [])
 			"build":
 				var con = _radial_ctx.get("construction")
-				if utype == "villager" and con != null \
+				if utype in ["villager", "engineer"] and con != null \
 						and is_instance_valid(con):
 					if queued:
 						_send_unit(n, "rpc_queue_order",
@@ -799,7 +860,7 @@ func _issue_slice(id: String, queued: bool) -> void:
 							[con.get_path()])
 			"repair":
 				var bld = _radial_ctx.get("building")
-				if utype == "villager" and bld != null \
+				if utype in ["villager", "engineer"] and bld != null \
 						and is_instance_valid(bld):
 					if queued:
 						_send_unit(n, "rpc_queue_order",

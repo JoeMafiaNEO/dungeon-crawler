@@ -30,14 +30,23 @@ static func derive_slices(kinds: Array, cursor: String) -> Array:
 	# Single-building selection (group slices land with F3).
 	if kinds.size() == 1 and str(kinds[0]).begins_with("building:"):
 		var btype := str(kinds[0]).substr(9)
+		# Issue #298 (F6): production mirrors RTSBuilding.
+		# PRODUCTION (queue_unit enforces civ/age gates).
 		var production := {
-			"town_hall": ["villager", "knight"],
-			"barracks": ["spearman"],
-			"archery_range": ["archer"],
+			"town_hall": ["villager", "knight", "scout_cavalry",
+				"lancer", "engineer"],
+			"barracks": ["spearman", "swordsman", "pikeman",
+				"berserker", "standard_bearer", "war_hound"],
+			"archery_range": ["archer", "crossbowman",
+				"javelin_thrower"],
 			"market": ["trade_cart"],
-			"siege_workshop": ["catapult", "ram"],
-			"monastery": ["monk"],
-			"dock": ["fishing_ship", "war_galley"],
+			"siege_workshop": ["catapult", "ram", "ballista",
+				"trebuchet", "siege_tower"],
+			"monastery": ["monk", "medic", "battle_mage"],
+			"dock": ["fishing_ship", "war_galley",
+				"transport_ship", "fire_ship"],
+			"hideout": ["ranger", "berserker"],
+			"spire": ["monk", "medic", "battle_mage"],
 		}
 		for t in production.get(btype, []):
 			add.call("train:" + str(t), "Train " + str(t), "")
@@ -46,10 +55,16 @@ static func derive_slices(kinds: Array, cursor: String) -> Array:
 	var has_villager := kinds.has("villager")
 	var has_monk := kinds.has("monk")
 	var has_cart := kinds.has("trade_cart")
+	# Issue #298 (F6): support/carrier slices.
+	var has_medic := kinds.has("medic")
+	var has_engineer := kinds.has("engineer")
+	var has_carrier := kinds.has("siege_tower") \
+		or kinds.has("transport_ship")
 	var has_military := false
 	for k in kinds:
 		if not str(k) in ["villager", "monk", "trade_cart",
-				"fishing_ship"]:
+				"fishing_ship", "medic", "engineer",
+				"siege_tower", "transport_ship"]:
 			has_military = true
 	# Cursor-context slice first (matches right-click
 	# precedence outcomes, pin (ii)).
@@ -63,11 +78,16 @@ static func derive_slices(kinds: Array, cursor: String) -> Array:
 			if has_villager:
 				add.call("gather", "Gather", "G")
 		"construction":
-			if has_villager:
+			if has_villager or has_engineer:
 				add.call("build", "Build", "U")
 		"building":
-			if has_villager:
+			if has_villager or has_engineer:
 				add.call("repair", "Repair", "R")
+		"friendly":
+			if has_medic:
+				add.call("heal", "Heal", "E")
+			elif has_military:
+				add.call("board", "Board", "B")
 		"market":
 			if has_cart:
 				add.call("trade", "Trade", "E")
@@ -84,6 +104,13 @@ static func derive_slices(kinds: Array, cursor: String) -> Array:
 		add.call("gather", "Gather", "G")
 		add.call("build", "Build", "U")
 		add.call("repair", "Repair", "R")
+	if has_engineer and not has_military:
+		add.call("repair", "Repair", "R")
+		add.call("build", "Build", "U")
+	if has_medic and not has_military:
+		add.call("heal", "Heal", "E")
+	if has_carrier:
+		add.call("unload", "Unload", "U")
 	if has_monk and not has_military and not has_villager:
 		add.call("convert", "Convert", "C")
 	add.call("hold", "Hold", "H")

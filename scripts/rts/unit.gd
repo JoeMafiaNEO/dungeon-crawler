@@ -94,6 +94,15 @@ var _near_hideout := false
 var _burst_cd := 0.0
 var _poison_t := 0.0
 var _poison_dps := 0.0
+## Issue #298 (F6): support + transport state. Medic heal
+## channel target (convert shape); carrier cargo / carried
+## flag (one transport system, siege tower + transport ship).
+var _heal_target: Node3D = null
+var _heal_tick := 0.0
+var _board_target: Node3D = null
+var _cargo: Array = []
+var _carried := false
+var _carrier: Node3D = null
 # Selection ring (RTS command view).
 var _select_ring: MeshInstance3D = null
 var _select_t := 0.0
@@ -321,10 +330,55 @@ const BASE_STATS := {
 	"ranger": {"hp": 550.0, "dmg": 120.0, "range": 11.0, "speed": 3.2},
 	"spellblade": {"hp": 1500.0, "dmg": 150.0, "range": 1.8, "speed": 3.8},
 	"golem_engineer": {"hp": 2200.0, "dmg": 120.0, "range": 1.8, "speed": 2.2},
+	# Issue #298 (F6): troop type expansion (cfg live scale).
+	"swordsman": {"hp": 950.0, "dmg": 110.0, "range": 1.5, "speed": 3.1},
+	"pikeman": {"hp": 850.0, "dmg": 90.0, "range": 2.2, "speed": 2.9},
+	"berserker": {"hp": 700.0, "dmg": 160.0, "range": 1.5, "speed": 3.6},
+	"crossbowman": {"hp": 550.0, "dmg": 160.0, "range": 9.0, "speed": 2.7},
+	"javelin_thrower": {"hp": 600.0, "dmg": 100.0, "range": 6.0, "speed": 3.4},
+	"ballista": {"hp": 900.0, "dmg": 300.0, "range": 16.0, "speed": 1.8},
+	"scout_cavalry": {"hp": 900.0, "dmg": 80.0, "range": 1.8, "speed": 5.0},
+	"lancer": {"hp": 1300.0, "dmg": 160.0, "range": 2.0, "speed": 4.4},
+	"medic": {"hp": 500.0, "dmg": 0.0, "range": 0.0, "speed": 3.2},
+	"standard_bearer": {"hp": 1000.0, "dmg": 50.0, "range": 1.5, "speed": 3.0},
+	"engineer": {"hp": 600.0, "dmg": 40.0, "range": 1.5, "speed": 3.2},
+	"trebuchet": {"hp": 1000.0, "dmg": 500.0, "range": 22.0, "speed": 1.5},
+	"siege_tower": {"hp": 3500.0, "dmg": 0.0, "range": 0.0, "speed": 2.0},
+	"transport_ship": {"hp": 1800.0, "dmg": 0.0, "range": 0.0, "speed": 3.2},
+	"fire_ship": {"hp": 1400.0, "dmg": 180.0, "range": 6.0, "speed": 3.6},
+	"war_hound": {"hp": 600.0, "dmg": 100.0, "range": 1.2, "speed": 4.6},
+	"battle_mage": {"hp": 900.0, "dmg": 180.0, "range": 9.0, "speed": 3.0},
 }
 
+## Issue #298 (F6): implicit counter vocabulary — unit classes
+## for damage multipliers (no invented matrix, spec §6).
+const UNIT_CLASSES := {
+	"villager": "economic", "trade_cart": "economic",
+	"spearman": "infantry", "legionary": "infantry",
+	"swordsman": "infantry", "pikeman": "infantry",
+	"berserker": "infantry", "golem_engineer": "infantry",
+	"war_hound": "infantry", "standard_bearer": "support",
+	"archer": "ranged", "ranger": "ranged",
+	"crossbowman": "ranged", "javelin_thrower": "ranged",
+	"battle_mage": "ranged",
+	"knight": "cavalry", "spellblade": "cavalry",
+	"scout_cavalry": "cavalry", "lancer": "cavalry",
+	"catapult": "siege", "ram": "siege", "ballista": "siege",
+	"trebuchet": "siege", "siege_tower": "siege",
+	"monk": "support", "medic": "support", "engineer": "support",
+	"fishing_ship": "naval", "war_galley": "naval",
+	"transport_ship": "naval", "fire_ship": "naval",
+}
+## Carrier capacities (one transport system, two carriers).
+const CARGO_CAP := {"siege_tower": 6, "transport_ship": 8}
+
+
+static func unit_class(type_id: String) -> String:
+	return str(UNIT_CLASSES.get(type_id, "infantry"))
+
 # Unit types that never auto-attack (economic units).
-const NO_AUTO_ATTACK := ["villager", "trade_cart", "monk", "fishing_ship"]
+const NO_AUTO_ATTACK := ["villager", "trade_cart", "monk",
+	"fishing_ship", "medic", "siege_tower", "transport_ship"]
 
 
 func _ready() -> void:
@@ -404,6 +458,17 @@ func _build_visual() -> void:
 		var base_type: String = {
 			"legionary": "spearman", "ranger": "archer",
 			"spellblade": "knight", "golem_engineer": "spearman",
+			# Issue #298 (F6): fallback sprites until Art ships
+			# the new types (Art Director's lane).
+			"swordsman": "spearman", "pikeman": "spearman",
+			"berserker": "spearman", "crossbowman": "archer",
+			"javelin_thrower": "archer", "ballista": "catapult",
+			"scout_cavalry": "knight", "lancer": "knight",
+			"medic": "monk", "standard_bearer": "spearman",
+			"engineer": "villager", "trebuchet": "catapult",
+			"siege_tower": "ram", "transport_ship": "fishing_ship",
+			"fire_ship": "war_galley", "war_hound": "villager",
+			"battle_mage": "monk",
 		}.get(unit_type, unit_type)
 		if civ:
 			tex_path = "res://assets/sprites/rts/%s_%s.png" % [civ.civ_id, base_type]
@@ -414,7 +479,9 @@ func _build_visual() -> void:
 	# Normalize by texture height (~0.9 m tall; Issue #297 uniques
 	# read bigger: Legionary 1.1x, Golem-Engineer 1.7x).
 	var type_scale: float = {"legionary": 1.1, "golem_engineer": 1.7,
-		"spellblade": 1.15}.get(unit_type, 1.0)
+		"spellblade": 1.15, "siege_tower": 2.2, "trebuchet": 1.6,
+		"ballista": 1.4, "transport_ship": 1.8, "fire_ship": 1.5,
+		"war_hound": 0.8, "standard_bearer": 1.2}.get(unit_type, 1.0)
 	if sprite.texture != null and sprite.texture.get_height() > 0:
 		sprite.pixel_size = 0.9 * type_scale / sprite.texture.get_height()
 	else:
@@ -546,6 +613,8 @@ func _update_hp_bar() -> void:
 
 
 func order_move(pos: Vector3) -> void:
+	if _carried:
+		return  # Issue #298: cargo unloads via the carrier.
 	_replace_queue()
 	_wake()
 	_move_target = pos
@@ -640,7 +709,8 @@ const REPAIR_RATE := 25.0  # hp/sec, placeholder tuning
 
 
 func order_repair(target: Node3D) -> void:
-	if unit_type != "villager" or target == null:
+	# Issue #298 (F6): Engineer fast repair, villager-style order.
+	if not unit_type in ["villager", "engineer"] or target == null:
 		return
 	_replace_queue()
 	_wake()
@@ -766,6 +836,139 @@ func order_convert(target_path: NodePath) -> void:
 	target.rpc("set_convert_highlight", true)
 
 
+## Issue #298 (F6): Medic heal channel (convert shape) —
+## walk into range, channel hp back. Friendly units only.
+const HEAL_RATE := 10.0  # hp/sec, placeholder tuning
+const HEAL_RANGE := 4.5
+
+
+func order_heal(target: Node3D) -> void:
+	if unit_type != "medic" or target == null or _carried:
+		return
+	if int(target.get("faction")) != faction:
+		return
+	_replace_queue()
+	_wake()
+	_heal_target = target
+	_attack_target = null
+	_gather_node = null
+	_build_target = null
+	_move_target = Vector3.INF
+	_attack_move_dest = Vector3.INF
+	_clear_trade()
+	_cancel_convert()
+
+
+@rpc("any_peer", "call_local")
+func rpc_order_heal(target_path: NodePath) -> void:
+	if not multiplayer.is_server() or not _owns_me():
+		return
+	var target := get_node_or_null(target_path) as Node3D
+	if target != null and target.is_in_group("rts_units"):
+		order_heal(target)
+
+
+## Server-side heal application (Medic channel + tests).
+func heal(amount: float) -> void:
+	if not alive or amount <= 0.0:
+		return
+	hp = minf(max_hp, hp + amount)
+	_update_hp_bar()
+	rpc("sync_unit_hp", hp)
+
+
+## Issue #298 (F6): transport — infantry boards a carrier
+## (siege tower / transport ship, one system). Cargo rides
+## hidden + untargetable; the carrier unloads around itself.
+func is_carrier() -> bool:
+	return CARGO_CAP.has(unit_type)
+
+
+func order_board(carrier: Node3D) -> void:
+	if _carried or carrier == null or carrier == self:
+		return
+	if unit_class(unit_type) != "infantry":
+		return
+	if not carrier.has_method("is_carrier") \
+			or not bool(carrier.call("is_carrier")):
+		return
+	if int(carrier.get("faction")) != faction:
+		return
+	_replace_queue()
+	_wake()
+	_board_target = carrier
+	_attack_target = null
+	_gather_node = null
+	_build_target = null
+	_move_target = Vector3.INF
+	_attack_move_dest = Vector3.INF
+	_clear_trade()
+	_cancel_convert()
+
+
+@rpc("any_peer", "call_local")
+func rpc_order_board(target_path: NodePath) -> void:
+	if not multiplayer.is_server() or not _owns_me():
+		return
+	var target := get_node_or_null(target_path) as Node3D
+	if target != null and target.is_in_group("rts_units"):
+		order_board(target)
+
+
+func _embark(carrier: Node3D) -> bool:
+	var cargo: Array = carrier.get("_cargo")
+	if cargo.size() >= int(CARGO_CAP.get(
+			str(carrier.get("unit_type")), 0)):
+		return false
+	cargo.append(self)
+	_carried = true
+	_carrier = carrier
+	_board_target = null
+	_attack_target = null
+	_move_target = Vector3.INF
+	velocity = Vector3.ZERO
+	visible = false
+	global_position = carrier.global_position
+	rpc("client_set_carried", true)
+	return true
+
+
+func order_unload() -> void:
+	if not is_carrier() or _cargo.is_empty():
+		return
+	_wake()
+	var i := 0
+	for passenger in _cargo.duplicate():
+		if passenger == null or not is_instance_valid(passenger):
+			continue
+		var ang := TAU * float(i) / float(maxi(_cargo.size(), 1))
+		var spot := global_position + Vector3(cos(ang), 0, sin(ang)) * 2.5
+		passenger.set("_carried", false)
+		passenger.set("_carrier", null)
+		passenger.global_position = spot
+		passenger.visible = true
+		passenger.rpc("client_set_carried", false)
+		passenger.call("_wake")
+		i += 1
+	_cargo.clear()
+
+
+@rpc("any_peer", "call_local")
+func rpc_order_unload() -> void:
+	if not multiplayer.is_server() or not _owns_me():
+		return
+	order_unload()
+
+
+## Client replica of carried state (hidden while aboard).
+@rpc("any_peer", "call_local")
+func client_set_carried(on: bool) -> void:
+	if multiplayer.is_server():
+		return
+	_carried = on
+	visible = not on
+
+
 ## Called on the conversion target: show/hide the golden channel ring.
 @rpc("any_peer", "call_local")
 func set_convert_highlight(on: bool) -> void:
@@ -858,7 +1061,7 @@ func rpc_order_trade(target_path: NodePath) -> void:
 
 ## Villager: walk to a building under construction and build it.
 func order_build(building: Node3D) -> void:
-	if unit_type != "villager":
+	if not unit_type in ["villager", "engineer"]:
 		return
 	_replace_queue()
 	_wake()
@@ -896,6 +1099,8 @@ func _replace_queue() -> void:
 	# order_repair set theirs after this call).
 	_attack_move_dest = Vector3.INF
 	_repair_target = null
+	_heal_target = null
+	_board_target = null
 	_refresh_queue_markers()
 
 
@@ -965,7 +1170,8 @@ func _slots_idle() -> bool:
 	return _move_target == Vector3.INF and _attack_target == null \
 		and _gather_node == null and _build_target == null \
 		and _trade_target == null and _convert_target == null \
-		and _repair_target == null \
+		and _repair_target == null and _heal_target == null \
+		and _board_target == null and not _carried \
 		and _attack_move_dest == Vector3.INF
 
 
@@ -1030,7 +1236,8 @@ func _execute_queued(entry: Dictionary) -> bool:
 			_held = true
 			ok = true
 		"repair":
-			if unit_type == "villager" and target != null \
+			if unit_type in ["villager", "engineer"] \
+					and target != null \
 					and is_instance_valid(target) \
 					and target.is_in_group("rts_buildings") \
 					and int(target.get("faction")) == faction \
@@ -1052,10 +1259,25 @@ func _execute_queued(entry: Dictionary) -> bool:
 				order_gather(target)
 				ok = true
 		"build":
-			if unit_type == "villager" and target != null \
+			if unit_type in ["villager", "engineer"] \
+					and target != null \
 					and is_instance_valid(target) \
 					and bool(target.get("under_construction")):
 				order_build(target)
+				ok = true
+		"heal":
+			if unit_type == "medic" and target != null \
+					and is_instance_valid(target) \
+					and target.is_in_group("rts_units") \
+					and int(target.get("faction")) == faction \
+					and bool(target.get("alive")):
+				order_heal(target)
+				ok = true
+		"board":
+			if target != null and is_instance_valid(target) \
+					and target.is_in_group("rts_units") \
+					and int(target.get("faction")) == faction:
+				order_board(target)
 				ok = true
 		"convert":
 			if unit_type == "monk" and target != null \
@@ -1299,6 +1521,8 @@ func _srv_validate_hit(amount: float, sender: int) -> float:
 ## Bastion garrison (friendly units near a Bastion take less).
 func _damage_reduction_mult(attacker: Node3D) -> float:
 	var mult := 1.0
+	# Issue #298 (F6): Crossbowman armor-piercing — ignores
+	# half of any damage reduction (computed at the end).
 	if unit_type == "legionary" and attacker != null \
 			and is_instance_valid(attacker):
 		var to_atk := attacker.global_position - global_position
@@ -1317,6 +1541,9 @@ func _damage_reduction_mult(attacker: Node3D) -> float:
 					and global_position.distance_to(b.global_position) <= 6.0:
 				mult *= 0.7
 				break
+	if attacker != null and is_instance_valid(attacker) \
+			and str(attacker.get("unit_type")) == "crossbowman":
+		mult = 1.0 - (1.0 - mult) * 0.5
 	return mult
 
 
@@ -1354,6 +1581,14 @@ func sync_unit_hp(new_hp: float) -> void:
 func _die() -> void:
 	# Small poof, then free. Broadcast so clients despawn too.
 	_cancel_convert()
+	# Issue #298 (F6): cargo ejects when the carrier dies;
+	# a dying passenger leaves its carrier's manifest.
+	if is_carrier() and not _cargo.is_empty():
+		order_unload()
+	if _carrier != null and is_instance_valid(_carrier):
+		(_carrier.get("_cargo") as Array).erase(self)
+		_carrier = null
+		_carried = false
 	# Jesse 2026-10-11: remove from spatial hash.
 	var mgr2 := get_tree().get_first_node_in_group("rts_manager") as RTSManager
 	if mgr2 != null and mgr2.spatial_hash != null:
@@ -1465,6 +1700,40 @@ func _physics_process(delta: float) -> void:
 					and global_position.distance_to(b.global_position) <= 6.0 \
 					and b.has_method("repair"):
 				b.repair(2.0 * delta)
+	# Issue #298 (F6): cargo rides the carrier; carried units
+	# do nothing (hidden, untargetable) until unloaded.
+	if _carried:
+		if _carrier != null and is_instance_valid(_carrier):
+			global_position = _carrier.global_position
+		velocity = Vector3.ZERO
+		return
+	if is_carrier() and not _cargo.is_empty():
+		for passenger in _cargo:
+			if passenger != null and is_instance_valid(passenger):
+				passenger.global_position = global_position
+	# Issue #298: Medic auto-heal — staggered scan for the
+	# most wounded friendly in range when no channel is set.
+	if unit_type == "medic" and _heal_target == null:
+		_heal_tick -= delta
+		if _heal_tick <= 0.0:
+			_heal_tick = 0.5
+			var best: Node3D = null
+			var best_frac := 0.999
+			for n in get_tree().get_nodes_in_group("rts_units"):
+				if n == self or int(n.get("faction")) != faction:
+					continue
+				if not bool(n.get("alive")) or bool(n.get("_carried")):
+					continue
+				if global_position.distance_to(n.global_position) > 9.0:
+					continue
+				var frac := float(n.get("hp")) \
+					/ maxf(float(n.get("max_hp")), 1.0)
+				if frac < best_frac:
+					best_frac = frac
+					best = n
+			if best != null:
+				_heal_target = best
+				_wake()
 	# Jesse 2026-10-11: dormancy — idle units do a cheap staggered
 	# enemy check instead of full processing.
 	if _dormant:
@@ -1549,7 +1818,9 @@ func _physics_process(delta: float) -> void:
 		if bdist <= 3.0:
 			# In range: build.
 			if _build_target.has_method("add_build_work") and bool(_build_target.get("under_construction")):
-				_build_target.add_build_work(delta)
+				# Issue #298: Engineer builds at double rate.
+				_build_target.add_build_work(
+					delta * (2.0 if unit_type == "engineer" else 1.0))
 			else:
 				_build_target = null  # done or destroyed
 			velocity = Vector3.ZERO
@@ -1575,6 +1846,43 @@ func _physics_process(delta: float) -> void:
 					var amt := RTSTuning.get_int("naval", "fish_amount", 5)
 					mgr.add_resource(faction, "food", amt)
 					mgr.sim_bump(faction, "fish_food", amt)
+
+	# Issue #298 (F6): Medic heal channel.
+	if _heal_target != null and is_instance_valid(_heal_target):
+		if not bool(_heal_target.get("alive")) \
+				or float(_heal_target.get("hp")) \
+					>= float(_heal_target.get("max_hp")):
+			_heal_target = null
+		else:
+			var hdist := global_position.distance_to(
+				_heal_target.global_position)
+			if hdist <= HEAL_RANGE:
+				velocity = Vector3.ZERO
+				_heal_target.call("heal", HEAL_RATE * delta)
+			else:
+				_move_toward(_heal_target.global_position, delta)
+			_apply_movement(delta)
+			return
+	elif _heal_target != null:
+		_heal_target = null
+
+	# Issue #298 (F6): boarding a carrier.
+	if _board_target != null and is_instance_valid(_board_target):
+		if not bool(_board_target.get("alive")):
+			_board_target = null
+		else:
+			var bdist2 := global_position.distance_to(
+				_board_target.global_position)
+			if bdist2 <= 2.5:
+				if not _embark(_board_target):
+					_board_target = null  # full
+				velocity = Vector3.ZERO
+			else:
+				_move_toward(_board_target.global_position, delta)
+			_apply_movement(delta)
+			return
+	elif _board_target != null:
+		_board_target = null
 
 	# Auto-attack nearest enemy (combat units only).
 	# Jesse 2026-10-12: staggered — scanning every physics frame for every
@@ -1625,7 +1933,9 @@ func _physics_process(delta: float) -> void:
 			if rdist <= 3.0:
 				velocity = Vector3.ZERO
 				if _repair_target.has_method("repair"):
-					_repair_target.call("repair", REPAIR_RATE * delta)
+					# Issue #298: Engineer fast repair (3x).
+					_repair_target.call("repair", REPAIR_RATE * delta
+						* (3.0 if unit_type == "engineer" else 1.0))
 			else:
 				_move_toward(_repair_target.global_position, delta)
 			_apply_movement(delta)
@@ -1675,6 +1985,53 @@ func _physics_process(delta: float) -> void:
 
 var _attack_cd := 0.0
 
+
+## Issue #298 (F6): counter identity in the implicit
+## vocabulary — damage multiplier vs the target's class.
+func _counter_mult(target: Node3D) -> float:
+	if target == null or not target.is_in_group("rts_units"):
+		return 1.0
+	var ttype := str(target.get("unit_type"))
+	var tclass := unit_class(ttype)
+	match unit_type:
+		"pikeman":
+			return 2.5 if tclass == "cavalry" else 1.0
+		"swordsman":
+			return 1.2 if tclass == "infantry" else 1.0
+		"lancer":
+			return 1.8 if tclass in ["ranged", "support"] else 1.0
+		"javelin_thrower":
+			return 1.3 if tclass == "infantry" else 1.0
+		"ballista":
+			return 2.0 if tclass in ["cavalry", "siege"] else 1.0
+		"war_hound":
+			return 1.5 if ttype == "villager" \
+				or tclass == "ranged" else 1.0
+		"fire_ship":
+			return 2.0 if tclass == "naval" else 1.0
+		"berserker":
+			# Frenzy: wounded berserkers hit harder.
+			return 1.5 if hp < max_hp * 0.5 else 1.0
+	return 1.0
+
+
+## Issue #298 (F6): Standard bearer radius aura (+15% damage
+## for friendly units within 6 m, building-local pattern).
+func _standard_aura_mult() -> float:
+	if not is_inside_tree():
+		return 1.0
+	for n in get_tree().get_nodes_in_group("rts_units"):
+		if n == self or int(n.get("faction")) != faction:
+			continue
+		if str(n.get("unit_type")) != "standard_bearer":
+			continue
+		if not bool(n.get("alive")) or bool(n.get("_carried")):
+			continue
+		if global_position.distance_to(n.global_position) <= 6.0:
+			return 1.15
+	return 1.0
+
+
 func _attack_tick(delta: float, target: Node3D) -> void:
 	_attack_cd -= delta
 	if _attack_cd > 0.0:
@@ -1691,6 +2048,15 @@ func _attack_tick(delta: float, target: Node3D) -> void:
 				dmg *= RTSTuning.get_float("siege", "ram_vs_building", 4.0)
 			else:
 				dmg *= RTSTuning.get_float("siege", "ram_vs_unit", 0.25)
+		# Issue #298 (F6): counter identity + Standard aura.
+		dmg *= _counter_mult(target)
+		dmg *= _standard_aura_mult()
+		if unit_type == "trebuchet":
+			dmg *= 4.0 if is_bldg else 0.25
+		elif unit_type == "ballista" and is_bldg:
+			dmg *= 1.5
+		elif unit_type == "fire_ship" and is_bldg:
+			dmg *= 2.0
 		# Issue #297 (F5): unique-unit mechanics + tech surfaces.
 		_stealth_break_t = 3.0
 		stealthed = false
@@ -1699,7 +2065,8 @@ func _attack_tick(delta: float, target: Node3D) -> void:
 			dmg *= 1.5
 		if unit_type == "golem_engineer" and is_bldg:
 			dmg *= 2.0
-		if is_bldg and unit_type in ["catapult", "ram", "golem_engineer"]:
+		if is_bldg and unit_type in ["catapult", "ram", "golem_engineer",
+				"trebuchet", "ballista"]:
 			if civ != null:
 				dmg *= civ.siege_dmg_mult
 			var mgr := _manager()
@@ -1720,8 +2087,12 @@ func _attack_tick(delta: float, target: Node3D) -> void:
 					and mgr2.has_tech(faction, "poisoned_tips"):
 				target.set("_poison_t", 4.0)
 				target.set("_poison_dps", 2.0)
-		# Issue #297: Spellblade periodic magic burst (small AoE).
-		if unit_type == "spellblade" and _burst_cd <= 0.0:
+		# Issue #298 (F6): Fire ship burn (DoT channel).
+		if unit_type == "fire_ship" and target.is_in_group("rts_units"):
+			target.set("_poison_t", 4.0)
+			target.set("_poison_dps", 3.0)
+		# Issue #297/#298: Spellblade + Battle mage magic burst.
+		if unit_type in ["spellblade", "battle_mage"] and _burst_cd <= 0.0:
 			_burst_cd = 5.0
 			for n in get_tree().get_nodes_in_group("rts_units"):
 				if n == target or int(n.get("faction")) == faction:
@@ -1845,7 +2216,8 @@ func _complete_conversion() -> void:
 
 
 func _is_ship() -> bool:
-	return unit_type == "fishing_ship" or unit_type == "war_galley"
+	return unit_type in ["fishing_ship", "war_galley",
+		"transport_ship", "fire_ship"]
 
 
 func _is_on_water(pos: Vector3) -> bool:
@@ -1889,6 +2261,15 @@ func _move_toward(pos: Vector3, delta: float, skip_avoid_building: Node3D = null
 		var spd := move_speed
 		if _is_ship() and _is_on_water(global_position):
 			spd *= RTSTuning.get_float("naval", "water_speed_mult", 1.5)
+			# Issue #298 (F6, ruled §9.7): pond-bound on
+			# Standard — a ship on water stops at the shore
+			# instead of sailing onto land. Ships spawned on
+			# land (legacy/dungeon) keep legacy movement;
+			# Warlord's Domain river water plays fully.
+			var next_pos := global_position + dir * spd * delta
+			if not _is_on_water(next_pos):
+				velocity = Vector3.ZERO
+				return
 		velocity = dir * spd
 		# Face movement direction.
 		var target_yaw := atan2(-dir.x, -dir.z)
@@ -1914,8 +2295,8 @@ func _compute_separation() -> Vector3:
 			continue
 		# Jesse 2026-10-12: typed access (see _find_nearest_enemy).
 		var onode := other as RTSUnit
-		if onode == null:
-			continue
+		if onode == null or onode._carried:
+			continue  # Issue #298: cargo doesn't push its carrier.
 		var diff: Vector3 = global_position - onode.global_position
 		diff.y = 0.0
 		var d: float = diff.length()
@@ -1991,7 +2372,7 @@ func _find_nearest_enemy(max_dist: float) -> Node3D:
 			continue
 		if u.faction == faction:
 			continue
-		if not u.alive:
+		if not u.alive or u._carried:
 			continue
 		var d := global_position.distance_to(n.global_position)
 		# Issue #297: stealthed units are only acquired up close.
