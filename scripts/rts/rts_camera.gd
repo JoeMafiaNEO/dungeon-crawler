@@ -15,6 +15,9 @@ var _zoom := 40.0
 var _placing_type := ""
 var _ghost: MeshInstance3D = null
 var _ghost_valid := false
+# Issue #295 (RTS F2): adaptive radial menu + its context.
+var _radial: RTSRadialMenu = null
+var _radial_ctx: Dictionary = {}
 
 
 func _ready() -> void:
@@ -43,6 +46,15 @@ func setup(manager: RTSManager, p_faction: int) -> void:
 	var hud := get_tree().get_first_node_in_group("hud")
 	if hud:
 		hud.add_child(_drag_box)
+	# Issue #295: radial wheel, full-rect overlay.
+	_radial = RTSRadialMenu.new()
+	_radial.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_radial.mouse_filter = Control.MOUSE_FILTER_STOP
+	_radial.visible = false
+	_radial.slice_picked.connect(_on_radial_slice)
+	_radial.dismissed.connect(_close_radial)
+	if hud:
+		hud.add_child(_radial)
 
 
 func _process(delta: float) -> void:
@@ -95,6 +107,29 @@ func _input(event: InputEvent) -> void:
 			cancel_placement()
 			get_viewport().set_input_as_handled()
 			return
+		# Issue #295: Esc dismisses the radial; F opens it at
+		# the cursor; slice hotkeys issue directly.
+		if active and event.keycode == KEY_ESCAPE \
+				and _radial != null and _radial.is_open():
+			_close_radial()
+			get_viewport().set_input_as_handled()
+			return
+		if active and _placing_type == "" \
+				and not _selected.is_empty():
+			if event.keycode == KEY_F:
+				_open_radial(get_viewport().get_mouse_position())
+				get_viewport().set_input_as_handled()
+				return
+			var hot := {KEY_A: "attack_move", KEY_H: "hold",
+				KEY_M: "move", KEY_G: "gather", KEY_C: "convert",
+				KEY_R: "repair", KEY_T: "attack", KEY_Y: "rally"}
+			if hot.has(event.keycode):
+				_radial_ctx = _cursor_context(
+					get_viewport().get_mouse_position())
+				_issue_slice(str(hot[event.keycode]),
+					Input.is_key_pressed(KEY_SHIFT))
+				get_viewport().set_input_as_handled()
+				return
 	if not active:
 		return
 	# Issue #180: a mouse-button event over ANY UI control belongs
@@ -136,6 +171,11 @@ func _input(event: InputEvent) -> void:
 	# Right click: order.
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
 		_issue_order(event.position)
+	# Issue #295: middle-click opens the radial at the cursor.
+	if event is InputEventMouseButton \
+			and event.button_index == MOUSE_BUTTON_MIDDLE \
+			and event.pressed and not _selected.is_empty():
+		_open_radial(event.position)
 	# Mouse wheel: zoom (Jesse 2026-10-11: 6m close-up to 40m wide).
 	if event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
@@ -604,3 +644,186 @@ func cancel_placement() -> void:
 	if _ghost != null and is_instance_valid(_ghost):
 		_ghost.queue_free()
 	_ghost = null
+
+
+## Issue #295 (RTS F2, spec §2.2): cursor context from the
+## same picks right-click uses (pin (ii) agreement).
+func _cursor_context(screen_pos: Vector2) -> Dictionary:
+	var ground := _screen_to_ground(screen_pos)
+	var enemy := _pick_enemy_at(ground)
+	var node := _pick_resource_at(ground)
+	var market := _pick_market_at(ground)
+	var construction := _pick_construction_at(ground)
+	var building: Node3D = null
+	var bd := 3.5
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) != faction_id:
+			continue
+		if bool(b.get("under_construction")):
+			continue
+		var d := ground.distance_to(b.global_position)
+		if d < bd:
+			bd = d
+			building = b
+	var cursor := "ground"
+	if enemy != null:
+		cursor = "enemy"
+	elif node != null:
+		cursor = "node"
+	elif construction != null:
+		cursor = "construction"
+	elif market != null:
+		cursor = "market"
+	elif building != null:
+		cursor = "building"
+	return {"ground": ground, "enemy": enemy, "node": node,
+		"market": market, "construction": construction,
+		"building": building, "cursor": cursor}
+
+
+func _open_radial(screen_pos: Vector2) -> void:
+	if _radial == null or _selected.is_empty():
+		return
+	_radial_ctx = _cursor_context(screen_pos)
+	var kinds: Array = []
+	var queue_count := 0
+	for n in _selected:
+		if not is_instance_valid(n):
+			continue
+		if n.is_in_group("rts_buildings"):
+			kinds.append("building:" + str(n.get("building_type")))
+		else:
+			kinds.append(str(n.get("unit_type")))
+			var q = n.get("_order_queue")
+			if q is Array:
+				queue_count = maxi(queue_count, (q as Array).size())
+	var slices := RTSRadialMenu.derive_slices(kinds,
+		str(_radial_ctx.get("cursor", "ground")))
+	if slices.is_empty():
+		return
+	_radial.open_at(screen_pos, slices, queue_count)
+
+
+func _close_radial() -> void:
+	if _radial != null:
+		_radial.close()
+
+
+func _on_radial_slice(id: String, queued: bool) -> void:
+	_close_radial()
+	_issue_slice(id, queued)
+
+
+## Issue one radial slice / hotkey order through the same
+## RPCs as right-click (house direct-call pattern).
+func _issue_slice(id: String, queued: bool) -> void:
+	var ground: Vector3 = _radial_ctx.get("ground", Vector3.ZERO)
+	for n in _selected:
+		if not is_instance_valid(n):
+			continue
+		if n.is_in_group("rts_buildings"):
+			if id.begins_with("train:"):
+				var utype := id.substr(6)
+				if multiplayer.is_server():
+					n.rpc_queue_unit(utype)
+				else:
+					n.rpc_id(_server_id(), "rpc_queue_unit", utype)
+			elif id == "rally":
+				if multiplayer.is_server():
+					n.rpc_set_rally(ground)
+				else:
+					n.rpc_id(_server_id(), "rpc_set_rally", ground)
+			continue
+		var utype := str(n.get("unit_type"))
+		match id:
+			"move":
+				var offset := Vector3(randf_range(-1, 1), 0,
+					randf_range(-1, 1))
+				if queued:
+					_send_unit(n, "rpc_queue_order",
+						["move", ground + offset, NodePath("")])
+				else:
+					_send_unit(n, "rpc_order_move", [ground + offset])
+			"attack_move":
+				if queued:
+					_send_unit(n, "rpc_queue_order",
+						["attack_move", ground, NodePath("")])
+				else:
+					_send_unit(n, "rpc_order_attack_move", [ground])
+			"hold":
+				if queued:
+					_send_unit(n, "rpc_queue_order",
+						["hold", Vector3.ZERO, NodePath("")])
+				else:
+					_send_unit(n, "rpc_order_hold", [])
+			"attack":
+				var enemy = _radial_ctx.get("enemy")
+				if enemy != null and is_instance_valid(enemy):
+					if queued:
+						_send_unit(n, "rpc_queue_order",
+							["attack", Vector3.ZERO, enemy.get_path()])
+					else:
+						_send_unit(n, "rpc_order_attack",
+							[enemy.get_path()])
+			"convert":
+				var enemy2 = _radial_ctx.get("enemy")
+				if utype == "monk" and enemy2 != null \
+						and is_instance_valid(enemy2) \
+						and enemy2.is_in_group("rts_units"):
+					if queued:
+						_send_unit(n, "rpc_queue_order",
+							["convert", Vector3.ZERO,
+							enemy2.get_path()])
+					else:
+						_send_unit(n, "order_convert",
+							[enemy2.get_path()])
+			"gather":
+				var node = _radial_ctx.get("node")
+				if utype == "villager" and node != null \
+						and is_instance_valid(node):
+					if queued:
+						_send_unit(n, "rpc_queue_order",
+							["gather", Vector3.ZERO, node.get_path()])
+					else:
+						_send_unit(n, "rpc_order_gather",
+							[node.get_path()])
+			"build":
+				var con = _radial_ctx.get("construction")
+				if utype == "villager" and con != null \
+						and is_instance_valid(con):
+					if queued:
+						_send_unit(n, "rpc_queue_order",
+							["build", Vector3.ZERO, con.get_path()])
+					else:
+						_send_unit(n, "rpc_order_build",
+							[con.get_path()])
+			"repair":
+				var bld = _radial_ctx.get("building")
+				if utype == "villager" and bld != null \
+						and is_instance_valid(bld):
+					if queued:
+						_send_unit(n, "rpc_queue_order",
+							["repair", Vector3.ZERO, bld.get_path()])
+					else:
+						_send_unit(n, "rpc_order_repair",
+							[bld.get_path()])
+			"trade":
+				var mkt = _radial_ctx.get("market")
+				if utype == "trade_cart" and mkt != null \
+						and is_instance_valid(mkt):
+					_send_unit(n, "rpc_order_trade", [mkt.get_path()])
+
+
+func _send_unit(n: Node, method: String, args: Array) -> void:
+	if multiplayer.is_server():
+		n.callv(method, args)
+		return
+	match args.size():
+		0:
+			n.rpc_id(_server_id(), method)
+		1:
+			n.rpc_id(_server_id(), method, args[0])
+		2:
+			n.rpc_id(_server_id(), method, args[0], args[1])
+		_:
+			n.rpc_id(_server_id(), method, args[0], args[1], args[2])

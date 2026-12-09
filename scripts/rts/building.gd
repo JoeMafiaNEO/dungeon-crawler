@@ -258,6 +258,19 @@ func rpc_research(tech_id: String) -> void:
 		mgr.start_research(faction, tech_id, self)
 
 
+## Issue #295 (RTS F2): rally setter from the radial menu.
+@rpc("any_peer", "call_local")
+func rpc_set_rally(pos: Vector3) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0:
+		var owner := int(rts_manager.faction_peers.get(faction, -2)) if rts_manager else -2
+		if owner != sender and owner != -1:
+			return
+	rally_point = pos
+
+
 var _tower_cd := 0.0
 const TOWER_RANGE := 12.0
 const TOWER_DAMAGE := 8.0

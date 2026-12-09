@@ -321,6 +321,7 @@ func _run() -> void:
 	_test_hygiene_280()
 	_test_rts_order_semantics_294()
 	_test_rts_civ_identity_297()
+	_test_radial_menu_295()
 	_print_results()
 	quit()
 
@@ -7329,6 +7330,167 @@ func _test_rts_civ_identity_297() -> void:
 	for n in displaced:
 		(n as Node).add_to_group("rts_manager")
 	print("[Playtest] RTS civ identity (issue #297) done.")
+
+
+## Issue #295 (RTS F2): adaptive radial menu + attack-move /
+## hold / repair orders.
+func _test_radial_menu_295() -> void:
+	print("[Playtest] Radial menu (issue #295)...")
+	if not ResourceLoader.exists("res://scripts/rts/radial_menu.gd"):
+		_assert(false, "295: radial menu exists (i)")
+		print("[Playtest] Radial menu (issue #295) done.")
+		return
+	var Radial: GDScript = load("res://scripts/rts/radial_menu.gd")
+	var ids := func(slices: Array) -> Array:
+		var out: Array = []
+		for s in slices:
+			out.append(str((s as Dictionary).get("id", "")))
+		return out
+	# (i) derivation per selection kind.
+	var vil: Array = ids.call(Radial.call("derive_slices",
+		["villager"], "ground"))
+	_assert(vil.has("gather") and vil.has("build")
+		and vil.has("repair") and vil.has("hold"),
+		"295: villager slices gather/build/repair/hold (i)")
+	var mil: Array = ids.call(Radial.call("derive_slices",
+		["spearman", "archer"], "ground"))
+	_assert(mil.has("attack_move") and mil.has("attack")
+		and mil.has("hold") and not mil.has("gather"),
+		"295: military slices attack-move/attack/hold (i)")
+	var monk: Array = ids.call(Radial.call("derive_slices",
+		["monk"], "enemy"))
+	_assert(monk.has("convert") and not monk.has("attack"),
+		"295: monk slices convert (i)")
+	var mixed: Array = ids.call(Radial.call("derive_slices",
+		["villager", "spearman"], "ground"))
+	_assert(mixed.has("move") and mixed.has("hold")
+		and not mixed.has("gather") and not mixed.has("attack"),
+		"295: mixed selection common subset (i)")
+	var bld: Array = ids.call(Radial.call("derive_slices",
+		["building:barracks"], "ground"))
+	_assert(bld.has("train:spearman") and bld.has("rally"),
+		"295: single-building slices train/rally (i)")
+	# (ii) cursor-target slices match right-click precedence.
+	var e_ctx: Array = ids.call(Radial.call("derive_slices",
+		["spearman"], "enemy"))
+	_assert(e_ctx[0] == "attack",
+		"295: enemy cursor offers attack first (ii)")
+	var n_ctx: Array = ids.call(Radial.call("derive_slices",
+		["villager"], "node"))
+	_assert(n_ctx[0] == "gather",
+		"295: node cursor offers gather first (ii)")
+	var b_ctx: Array = ids.call(Radial.call("derive_slices",
+		["villager"], "building"))
+	_assert(b_ctx[0] == "repair",
+		"295: building cursor offers repair first (ii)")
+	var g_ctx: Array = ids.call(Radial.call("derive_slices",
+		["spearman"], "ground"))
+	_assert(g_ctx[0] == "move" and g_ctx.has("attack_move"),
+		"295: ground cursor offers move/attack-move (ii)")
+	# Fixture for drives.
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS295Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var next_id := [9500]
+	var mk := func(faction: int, utype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.setup(faction, utype, null)
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var step := func(u: Node, times: int) -> void:
+		for i in times:
+			if is_instance_valid(u):
+				u.call("_physics_process", 0.1)
+	# Attack-move: engage en route, resume after.
+	var am = mk.call(0, "spearman", Vector3(0, 0, 0))
+	var foe = mk.call(1, "spearman", Vector3(4, 0, 0))
+	am.call("rpc_order_attack_move", Vector3(12, 0, 0))
+	step.call(am, 6)
+	_assert(am.get("_attack_target") == foe,
+		"295: attack-move engages en route")
+	foe.free()
+	step.call(am, 4)
+	_assert(am.get("_move_target") == Vector3(12, 0, 0),
+		"295: attack-move resumes to destination")
+	# Hold: stops, holds, return-fire only.
+	am.call("rpc_order_hold")
+	_assert(bool(am.get("_held"))
+		and am.get("_move_target") == Vector3.INF,
+		"295: hold stops and holds")
+	am.free()
+	# Repair: villager channels building to full.
+	var vil2 = mk.call(0, "villager", Vector3(20, 0, 0))
+	var hall = load("res://scripts/rts/building.gd").new()
+	hall.name = "RTSBuilding_295"
+	holder.add_child(hall)
+	hall.setup(0, "town_hall", null)
+	hall.global_position = Vector3(22, 0, 0)
+	hall.set("hp", float(hall.get("max_hp")) - 20.0)
+	vil2.call("rpc_order_repair", hall.get_path())
+	step.call(vil2, 30)
+	_assert(float(hall.get("hp")) >= float(hall.get("max_hp")),
+		"295: repair channels to full hp")
+	_assert(vil2.get("_repair_target") == null,
+		"295: repair completes and clears")
+	# (iii)+(iv) camera drives: right-click unchanged,
+	# shift-slice appends.
+	var cam = load("res://scripts/rts/rts_camera.gd").new()
+	holder.add_child(cam)
+	cam.set("faction_id", 0)
+	cam.global_position = Vector3(30, 40, 0)
+	cam.rotation = Vector3(-PI / 2.0, 0, 0)
+	var sel = mk.call(0, "spearman", Vector3(30, 0, 5))
+	var foe2 = mk.call(1, "spearman", Vector3(30, 0, 0))
+	cam.set("_selected", [sel])
+	cam.call("_issue_order", Vector2(640, 640))
+	_assert(sel.get("_attack_target") == foe2,
+		"295: right-click order unchanged (iii)")
+	cam.set("_radial_ctx", {"ground": Vector3(35, 0, 5),
+		"enemy": null, "node": null, "market": null,
+		"construction": null, "building": null,
+		"cursor": "ground"})
+	cam.call("_issue_slice", "move", true)
+	_assert((sel.get("_order_queue") as Array).size() == 1,
+		"295: shift-slice appends to queue (iv)")
+	# (v) wheel fits: corner open clamps inside viewport.
+	var radial = Radial.new()
+	root.add_child(radial)
+	radial.set_anchors_preset(Control.PRESET_FULL_RECT)
+	radial.call("open_at", Vector2(5, 5),
+		Radial.call("derive_slices", ["spearman"], "ground"), 0)
+	var center: Vector2 = radial.get("_center")
+	_assert(center.x >= 110.0 and center.y >= 110.0,
+		"295: wheel fits on screen (v)")
+	radial.free()
+	cam.free()
+	sel.free()
+	foe2.free()
+	vil2.free()
+	hall.free()
+	current_scene = prev_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] Radial menu (issue #295) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing

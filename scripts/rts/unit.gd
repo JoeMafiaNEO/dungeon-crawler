@@ -42,6 +42,12 @@ var _gather_tick := 0.0
 ## return-fire only. Any new order clears both.
 var _target_ordered := false
 var _held := false
+## Issue #295 (RTS F2, spec §2.2): attack-move destination —
+## engage en route, resume to the destination after the
+## fight. INF = no attack-move. _repair_target is the
+## villager repair channel slot (completion = full hp).
+var _attack_move_dest: Vector3 = Vector3.INF
+var _repair_target: Node3D = null
 ## Issue #294 (spec §2.3): the order queue — server-side
 ## state, entries {kind, pos, target, ordered, token}. A
 ## plain order replaces it; a queued order appends. Cap is
@@ -572,6 +578,94 @@ func rpc_order_move(pos: Vector3) -> void:
 	order_move(pos)
 
 
+## Issue #295 (spec §2.2): attack-move — move, engage what
+## auto-acquire finds en route, resume to the destination
+## when the fight ends. Combat types only.
+func order_attack_move(pos: Vector3) -> void:
+	if unit_type in NO_AUTO_ATTACK:
+		order_move(pos)
+		return
+	_replace_queue()
+	_wake()
+	_held = false
+	_attack_move_dest = pos
+	_move_target = pos
+	_attack_target = null
+	_gather_node = null
+	_build_target = null
+	_repair_target = null
+	_clear_trade()
+	_cancel_convert()
+
+
+@rpc("any_peer", "call_local")
+func rpc_order_attack_move(pos: Vector3) -> void:
+	if not multiplayer.is_server():
+		return
+	if not _owns_me():
+		return
+	order_attack_move(pos)
+
+
+## Issue #295 (spec §2.2): hold position — stop, clear the
+## queue, return-fire only (the F1 _held state, ordered).
+func order_hold() -> void:
+	_order_queue.clear()
+	_refresh_queue_markers()
+	_wake()
+	_move_target = Vector3.INF
+	_attack_move_dest = Vector3.INF
+	_attack_target = null
+	_gather_node = null
+	_build_target = null
+	_repair_target = null
+	_clear_trade()
+	_cancel_convert()
+	_target_ordered = false
+	_held = true
+
+
+@rpc("any_peer", "call_local")
+func rpc_order_hold() -> void:
+	if not multiplayer.is_server():
+		return
+	if not _owns_me():
+		return
+	order_hold()
+
+
+## Issue #295 (spec §2.2): villager repair — channel
+## building.repair until full hp (queue completion).
+const REPAIR_RATE := 25.0  # hp/sec, placeholder tuning
+
+
+func order_repair(target: Node3D) -> void:
+	if unit_type != "villager" or target == null:
+		return
+	_replace_queue()
+	_wake()
+	_repair_target = target
+	_attack_target = null
+	_gather_node = null
+	_build_target = null
+	_move_target = Vector3.INF
+	_attack_move_dest = Vector3.INF
+	_clear_trade()
+	_cancel_convert()
+
+
+@rpc("any_peer", "call_local")
+func rpc_order_repair(target_path: NodePath) -> void:
+	if not multiplayer.is_server():
+		return
+	if not _owns_me():
+		return
+	var target := get_node_or_null(target_path) as Node3D
+	if target != null and target.is_in_group("rts_buildings") \
+			and int(target.get("faction")) == faction:
+		order_repair(target)
+
+
 func order_gather(node: RTSResourceNode) -> void:
 	if unit_type != "villager":
 		return
@@ -797,6 +891,11 @@ func _replace_queue() -> void:
 	_order_queue.clear()
 	_held = false
 	_target_ordered = false
+	# Issue #295: a plain order also ends any attack-move
+	# resume and repair channel (order_attack_move /
+	# order_repair set theirs after this call).
+	_attack_move_dest = Vector3.INF
+	_repair_target = null
 	_refresh_queue_markers()
 
 
@@ -865,7 +964,9 @@ func rpc_remove_last_queued() -> void:
 func _slots_idle() -> bool:
 	return _move_target == Vector3.INF and _attack_target == null \
 		and _gather_node == null and _build_target == null \
-		and _trade_target == null and _convert_target == null
+		and _trade_target == null and _convert_target == null \
+		and _repair_target == null \
+		and _attack_move_dest == Vector3.INF
 
 
 ## True while the queue head is a squad move still waiting
@@ -914,6 +1015,29 @@ func _execute_queued(entry: Dictionary) -> bool:
 		"move":
 			order_move(entry.get("pos", Vector3.ZERO))
 			ok = true
+		"attack_move":
+			order_attack_move(entry.get("pos", Vector3.ZERO))
+			ok = true
+		"hold":
+			# Queued hold: hold state without clearing the
+			# rest of the queue behind it.
+			_move_target = Vector3.INF
+			_attack_move_dest = Vector3.INF
+			_attack_target = null
+			_gather_node = null
+			_build_target = null
+			_repair_target = null
+			_held = true
+			ok = true
+		"repair":
+			if unit_type == "villager" and target != null \
+					and is_instance_valid(target) \
+					and target.is_in_group("rts_buildings") \
+					and int(target.get("faction")) == faction \
+					and float(target.get("hp")) \
+						< float(target.get("max_hp")):
+				order_repair(target)
+				ok = true
 		"attack":
 			if target != null and is_instance_valid(target) \
 					and target.get("alive") != false \
@@ -1368,10 +1492,24 @@ func _physics_process(delta: float) -> void:
 			_held = true
 		_target_ordered = false
 
+	# Issue #295: attack-move resume — fight over (no target,
+	# nothing chained), head back to the destination. Arrival
+	# clears the destination in the move branch.
+	if _attack_move_dest != Vector3.INF \
+			and not is_instance_valid(_attack_target) \
+			and _move_target == Vector3.INF:
+		if global_position.distance_to(_attack_move_dest) < 0.3:
+			_attack_move_dest = Vector3.INF
+		else:
+			_move_target = _attack_move_dest
+
 	# Issue #294 (spec §2.3): advance the queue the moment
 	# the current order completes — before auto-acquire can
 	# grab a target between queued orders.
-	if _slots_idle() and not _order_queue.is_empty():
+	# A queued hold parks the queue behind it until a plain
+	# order replaces everything (_held + queue only arises
+	# that way; F1 holds only with an empty queue).
+	if _slots_idle() and not _order_queue.is_empty() and not _held:
 		_advance_queue()
 
 	# Jesse 2026-10-12: refresh the cached separation vector on a stagger.
@@ -1476,6 +1614,25 @@ func _physics_process(delta: float) -> void:
 			_held = true
 		_target_ordered = false
 
+	# Issue #295: villager repair channel.
+	if _repair_target != null and is_instance_valid(_repair_target):
+		if float(_repair_target.get("hp")) \
+				>= float(_repair_target.get("max_hp")):
+			_repair_target = null  # complete (queue advances)
+		else:
+			var rdist := global_position.distance_to(
+				_repair_target.global_position)
+			if rdist <= 3.0:
+				velocity = Vector3.ZERO
+				if _repair_target.has_method("repair"):
+					_repair_target.call("repair", REPAIR_RATE * delta)
+			else:
+				_move_toward(_repair_target.global_position, delta)
+			_apply_movement(delta)
+			return
+	elif _repair_target != null:
+		_repair_target = null
+
 	# Gather behavior (villagers).
 	if _gather_node != null and is_instance_valid(_gather_node):
 		var dist := global_position.distance_to(_gather_node.global_position)
@@ -1497,6 +1654,7 @@ func _physics_process(delta: float) -> void:
 		var dist := global_position.distance_to(_move_target)
 		if dist < 0.3:
 			_move_target = Vector3.INF
+			_attack_move_dest = Vector3.INF
 			velocity = Vector3.ZERO
 		else:
 			_move_toward(_move_target, delta)
