@@ -74,6 +74,10 @@ func _think() -> void:
 	# 3. Build production.
 	_ensure_buildings(civ_id)
 
+	# 3b. Issue #297 (F5, §7.4): research civ techs in the unique
+	# building through the same gate players use.
+	_try_research(civ_id)
+
 	# 4. Train army up to target for our age.
 	var army := _count_army()
 	var army_target := _army_target(age)
@@ -91,28 +95,66 @@ func _think() -> void:
 		_attack(civ_id)
 
 
-func _pick_unit(civ_id: String, age: int) -> String:
-	# Civ-flavored unit composition.
+## Issue #297 (F5, §7.4): civ-flavored compositions field the
+## civ unique in its replaced slot.
+func _unit_picks(civ_id: String, age: int) -> Array:
 	match civ_id:
 		"iron_vanguard":
-			# Heavy infantry focus.
-			var picks := ["spearman", "spearman", "knight"]
+			# Heavy infantry focus (Legionaries hold the line).
+			var picks := ["legionary", "legionary", "knight"]
 			if age >= 1:
 				picks.append("ram")
-			return picks[randi() % picks.size()]
+			return picks
 		"shadow_covenant":
-			# Ranged harassment.
-			var picks := ["archer", "archer", "spearman"]
+			# Ranged harassment (Rangers raid).
+			var picks := ["ranger", "ranger", "spearman"]
 			if age >= 1:
 				picks.append("monk")
-			return picks[randi() % picks.size()]
+			return picks
 		"arcane_dominion":
-			# Balanced with siege.
-			var picks := ["spearman", "archer", "knight"]
+			# Balanced with siege (Spellblades from Fortress).
+			var picks := ["spearman", "archer"]
+			if age >= 1:
+				picks.append("spellblade")
+				picks.append("catapult")
+			return picks
+		"architect":
+			# Golem-Engineers in front, siege behind.
+			var picks := ["golem_engineer", "golem_engineer", "archer"]
 			if age >= 1:
 				picks.append("catapult")
-			return picks[randi() % picks.size()]
-	return "spearman"
+				picks.append("ram")
+			return picks
+	return ["spearman"]
+
+
+func _pick_unit(civ_id: String, age: int) -> String:
+	var picks := _unit_picks(civ_id, age)
+	return str(picks[randi() % picks.size()])
+
+
+## Issue #297: research the next unresearched civ tech when the
+## unique building stands complete. Same manager gate as players.
+func _try_research(civ_id: String) -> void:
+	if manager == null or not manager.has_method("start_research"):
+		return
+	var home_type := CivData.unique_building_for(civ_id)
+	if home_type == "":
+		return
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if b.get("faction") != faction_id:
+			continue
+		if str(b.get("building_type")) != home_type:
+			continue
+		if bool(b.get("under_construction")) or bool(b.get("destroyed")):
+			continue
+		if str(b.get("research_tech_id")) != "":
+			return
+		for tech_id in CivData.tech_ids_for(civ_id):
+			if manager.tech_state(faction_id, tech_id) == "":
+				manager.start_research(faction_id, tech_id, b)
+				return
+		return
 
 
 func _assign_gatherers() -> void:
@@ -164,67 +206,62 @@ func _try_train(unit_type: String) -> void:
 		match unit_type:
 			"villager":
 				can_train = btype == "town_hall"
-			"spearman":
+			"spearman", "legionary", "golem_engineer":
 				can_train = btype == "barracks"
 			"archer":
 				can_train = btype == "archery_range"
-			"knight":
+			"ranger":
+				can_train = btype in ["archery_range", "hideout"]
+			"knight", "spellblade":
 				can_train = btype == "town_hall" and manager.get_age(faction_id) >= 1
 			"catapult", "ram":
 				can_train = btype == "siege_workshop"
 			"monk":
-				can_train = btype == "monastery"
+				can_train = btype in ["monastery", "spire"]
 		if can_train and b.has_method("queue_unit"):
 			b.queue_unit(unit_type)
 			break
 
 
+## Issue #297 (F5, §7.4): the AI build order per civ, unique
+## building included. Covenant skips barracks, rushes archers;
+## Dominion wants monastery early; Architect rushes the Guild Hall.
+func _building_plan(civ_id: String) -> Array:
+	var unique := CivData.unique_building_for(civ_id)
+	match civ_id:
+		"shadow_covenant":
+			return ["archery_range", "barracks", "tower", unique,
+				"monastery", "siege_workshop"]
+		"arcane_dominion":
+			return ["barracks", "archery_range", "tower", "monastery",
+				unique, "siege_workshop"]
+		"architect":
+			return ["barracks", unique, "archery_range", "tower",
+				"siege_workshop", "monastery"]
+		_:
+			return ["barracks", "archery_range", "tower", unique,
+				"siege_workshop", "monastery"]
+
+
 func _ensure_buildings(civ_id: String) -> void:
-	var has_barracks := false
-	var has_range := false
-	var has_siege := false
-	var has_monastery := false
 	var is_building := false
 	for b in get_tree().get_nodes_in_group("rts_buildings"):
 		if b.get("faction") != faction_id:
 			continue
 		if bool(b.get("under_construction")):
 			is_building = true
-		if b.get("building_type") == "barracks":
-			has_barracks = true
-		if b.get("building_type") == "archery_range":
-			has_range = true
-		if b.get("building_type") == "siege_workshop":
-			has_siege = true
-		if b.get("building_type") == "monastery":
-			has_monastery = true
 	if is_building:
 		return  # one at a time
 	var age := manager.get_age(faction_id)
-	# Covenant skips barracks, rushes archers. Dominion wants monastery early.
-	if civ_id == "shadow_covenant":
-		if not has_range:
-			_order_build("archery_range")
-		elif not has_barracks:
-			_order_build("barracks")
-		elif not _has_building("tower"):
-			_order_build("tower")
-		elif age >= 1 and not has_monastery:
-			_order_build("monastery")
-		elif age >= 1 and not has_siege:
-			_order_build("siege_workshop")
-	else:
-		# Standard: barracks -> archery range -> tower -> (Fortress) siege -> monastery.
-		if not has_barracks:
-			_order_build("barracks")
-		elif not has_range:
-			_order_build("archery_range")
-		elif not _has_building("tower"):
-			_order_build("tower")
-		elif age >= 1 and not has_siege:
-			_order_build("siege_workshop")
-		elif age >= 1 and not has_monastery:
-			_order_build("monastery")
+	for btype in _building_plan(civ_id):
+		if _has_building(btype):
+			continue
+		# Fortress-gated types wait for the age (mirrors the
+		# construction gate); everything else builds in plan order.
+		if btype in ["siege_workshop", "monastery"] and age < 1:
+			continue
+		_order_build(btype)
+		return
 
 
 func _has_building(btype: String) -> bool:

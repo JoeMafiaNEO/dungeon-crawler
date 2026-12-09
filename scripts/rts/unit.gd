@@ -76,6 +76,18 @@ var _convert_timer := 0.0
 var _convert_ring: MeshInstance3D = null
 # Fishing ship passive gather.
 var _fish_tick := 0.0
+## Issue #297 (F5): unique-unit state. stealthed (Ranger stationary
+## / Hideout aura) hides the unit from enemy auto-acquire beyond
+## 3 m; attacking breaks it briefly. Poison is the Poisoned Tips
+## DoT. _burst_cd paces the Spellblade magic burst.
+var stealthed := false
+var _still_t := 0.0
+var _stealth_break_t := 0.0
+var _stealth_tick := 0.0
+var _near_hideout := false
+var _burst_cd := 0.0
+var _poison_t := 0.0
+var _poison_dps := 0.0
 # Selection ring (RTS command view).
 var _select_ring: MeshInstance3D = null
 var _select_t := 0.0
@@ -274,7 +286,17 @@ func _convert_time() -> float:
 
 
 func _convert_range() -> float:
-	return RTSTuning.get_float("monks", "convert_range", CONVERT_RANGE)
+	var r := RTSTuning.get_float("monks", "convert_range", CONVERT_RANGE)
+	# Issue #297: a friendly Spire lets monks convert from range.
+	if is_inside_tree():
+		for b in get_tree().get_nodes_in_group("rts_buildings"):
+			if int(b.get("faction")) == faction \
+					and str(b.get("building_type")) == "spire" \
+					and not bool(b.get("destroyed")) \
+					and not bool(b.get("under_construction")):
+				r += 3.0
+				break
+	return r
 
 # Base stats per type.
 const BASE_STATS := {
@@ -288,6 +310,11 @@ const BASE_STATS := {
 	"monk": {"hp": 400.0, "dmg": 0.0, "range": 0.0, "speed": 2.8},
 	"fishing_ship": {"hp": 800.0, "dmg": 0.0, "range": 0.0, "speed": 3.5},
 	"war_galley": {"hp": 1200.0, "dmg": 150.0, "range": 10.0, "speed": 3.0},
+	# Issue #297 (F5): civ-unique units (cfg carries the live scale).
+	"legionary": {"hp": 950.0, "dmg": 90.0, "range": 1.5, "speed": 2.6},
+	"ranger": {"hp": 550.0, "dmg": 120.0, "range": 11.0, "speed": 3.2},
+	"spellblade": {"hp": 1500.0, "dmg": 150.0, "range": 1.8, "speed": 3.8},
+	"golem_engineer": {"hp": 2200.0, "dmg": 120.0, "range": 1.8, "speed": 2.2},
 }
 
 # Unit types that never auto-attack (economic units).
@@ -323,15 +350,16 @@ func setup(p_faction: int, p_type: String, p_civ: CivData) -> void:
 	damage = float(stats["dmg"])
 	attack_range = float(stats["range"])
 	move_speed = float(stats["speed"])
-	# Apply civ bonuses.
+	# Apply civ bonuses. Issue #297: uniques inherit their base
+	# slot's civ multipliers (Legionary=spearman slot, etc.).
 	if civ:
-		if p_type == "spearman":
+		if p_type in ["spearman", "legionary"]:
 			max_hp *= civ.spearman_hp_mult
 			damage *= civ.spearman_dmg_mult
-		elif p_type == "archer":
+		elif p_type in ["archer", "ranger"]:
 			damage *= civ.archer_dmg_mult
 			attack_range *= civ.archer_range_mult
-		elif p_type == "knight":
+		elif p_type in ["knight", "spellblade"]:
 			damage *= civ.knight_dmg_mult
 			max_hp *= civ.knight_hp_mult
 		move_speed *= civ.move_speed_mult
@@ -361,12 +389,30 @@ func _build_visual() -> void:
 	var tex_path := ""
 	if civ:
 		tex_path = "res://assets/sprites/rts/%s_%s.png" % [civ.civ_id, unit_type]
-	# Fallback to generic sprite.
+	# Fallback to generic sprite. Issue #297: unique units fall
+	# back to their base slot's sprite until Art ships uniques
+	# (Art Director's lane — generic fallback, spec §5).
 	if tex_path == "" or not ResourceLoader.exists(tex_path):
 		tex_path = "res://assets/sprites/rts/%s.png" % unit_type
+	if not ResourceLoader.exists(tex_path):
+		var base_type: String = {
+			"legionary": "spearman", "ranger": "archer",
+			"spellblade": "knight", "golem_engineer": "spearman",
+		}.get(unit_type, unit_type)
+		if civ:
+			tex_path = "res://assets/sprites/rts/%s_%s.png" % [civ.civ_id, base_type]
+		if not ResourceLoader.exists(tex_path):
+			tex_path = "res://assets/sprites/rts/%s.png" % base_type
 	if ResourceLoader.exists(tex_path):
 		sprite.texture = load(tex_path) as Texture2D
-	sprite.pixel_size = 0.0035  # ~0.9m tall for a 256px sprite.
+	# Normalize by texture height (~0.9 m tall; Issue #297 uniques
+	# read bigger: Legionary 1.1x, Golem-Engineer 1.7x).
+	var type_scale: float = {"legionary": 1.1, "golem_engineer": 1.7,
+		"spellblade": 1.15}.get(unit_type, 1.0)
+	if sprite.texture != null and sprite.texture.get_height() > 0:
+		sprite.pixel_size = 0.9 * type_scale / sprite.texture.get_height()
+	else:
+		sprite.pixel_size = 0.0035 * type_scale
 	_update_sprite_orientation()
 	sprite.position.y = 0.45
 	add_child(sprite)
@@ -1009,7 +1055,7 @@ func take_damage(amount: float, attacker: Node3D = null) -> void:
 	# Issue #266: kill attribution — the attacker node is available on
 	# the server path (RTS-unit attacks call this directly).
 	_note_attacker(attacker)
-	_apply_damage(amount)
+	_apply_damage(amount, attacker)
 	_return_fire(attacker)
 
 
@@ -1125,11 +1171,36 @@ func _srv_validate_hit(amount: float, sender: int) -> float:
 	return applied
 
 
-func _apply_damage(amount: float) -> void:
+## Issue #297 (F5): Legionary shield-wall (frontal reduction) and
+## Bastion garrison (friendly units near a Bastion take less).
+func _damage_reduction_mult(attacker: Node3D) -> float:
+	var mult := 1.0
+	if unit_type == "legionary" and attacker != null \
+			and is_instance_valid(attacker):
+		var to_atk := attacker.global_position - global_position
+		to_atk.y = 0.0
+		if to_atk.length() > 0.01:
+			var forward := -global_transform.basis.z
+			forward.y = 0.0
+			if forward.normalized().dot(to_atk.normalized()) > 0.5:
+				mult *= 0.6
+	if is_inside_tree():
+		for b in get_tree().get_nodes_in_group("rts_buildings"):
+			if int(b.get("faction")) == faction \
+					and str(b.get("building_type")) == "bastion" \
+					and not bool(b.get("destroyed")) \
+					and not bool(b.get("under_construction")) \
+					and global_position.distance_to(b.global_position) <= 6.0:
+				mult *= 0.7
+				break
+	return mult
+
+
+func _apply_damage(amount: float, attacker: Node3D = null) -> void:
 	if not alive:
 		return
 	_wake()
-	hp -= amount
+	hp -= amount * _damage_reduction_mult(attacker)
 	if hp <= 0.0:
 		hp = 0.0
 		alive = false
@@ -1233,6 +1304,43 @@ func _physics_process(delta: float) -> void:
 		return
 	if not alive:
 		return
+	# Issue #297 (F5): poison DoT, stealth state, golem repair
+	# aura — before dormancy, so a sleeping Ranger still stealths
+	# and poison still ticks.
+	if _poison_t > 0.0:
+		_poison_t -= delta
+		_apply_damage(_poison_dps * delta)
+		if not alive:
+			return
+	_stealth_break_t = maxf(0.0, _stealth_break_t - delta)
+	_burst_cd = maxf(0.0, _burst_cd - delta)
+	if unit_type == "ranger" and velocity.length() < 0.1 \
+			and _attack_target == null:
+		_still_t += delta
+	else:
+		_still_t = 0.0
+	_stealth_tick -= delta
+	if _stealth_tick <= 0.0:
+		_stealth_tick = 0.3
+		_near_hideout = false
+		for b in get_tree().get_nodes_in_group("rts_buildings"):
+			if int(b.get("faction")) == faction \
+					and str(b.get("building_type")) == "hideout" \
+					and not bool(b.get("destroyed")) \
+					and not bool(b.get("under_construction")) \
+					and global_position.distance_to(b.global_position) <= 6.0:
+				_near_hideout = true
+				break
+	stealthed = _stealth_break_t <= 0.0 and (_near_hideout \
+		or (unit_type == "ranger" and _still_t >= 2.0))
+	if unit_type == "golem_engineer":
+		for b in get_tree().get_nodes_in_group("rts_buildings"):
+			if int(b.get("faction")) == faction \
+					and not bool(b.get("destroyed")) \
+					and not bool(b.get("under_construction")) \
+					and global_position.distance_to(b.global_position) <= 6.0 \
+					and b.has_method("repair"):
+				b.repair(2.0 * delta)
 	# Jesse 2026-10-11: dormancy — idle units do a cheap staggered
 	# enemy check instead of full processing.
 	if _dormant:
@@ -1425,12 +1533,46 @@ func _attack_tick(delta: float, target: Node3D) -> void:
 				dmg *= RTSTuning.get_float("siege", "ram_vs_building", 4.0)
 			else:
 				dmg *= RTSTuning.get_float("siege", "ram_vs_unit", 0.25)
+		# Issue #297 (F5): unique-unit mechanics + tech surfaces.
+		_stealth_break_t = 3.0
+		stealthed = false
+		if unit_type == "ranger" and target.is_in_group("rts_units") \
+				and str(target.get("unit_type")) == "villager":
+			dmg *= 1.5
+		if unit_type == "golem_engineer" and is_bldg:
+			dmg *= 2.0
+		if is_bldg and unit_type in ["catapult", "ram", "golem_engineer"]:
+			if civ != null:
+				dmg *= civ.siege_dmg_mult
+			var mgr := _manager()
+			if mgr != null and mgr.has_method("has_tech") \
+					and mgr.has_tech(faction, "siegeworks"):
+				dmg *= 1.3
 		# Jesse 2026-10-11: RTS units can be ordered to attack players.
 		# Player.take_damage expects (float, String); units/buildings take (float, Node3D).
 		if target.is_in_group("players"):
 			target.take_damage(dmg, "RTS " + unit_type)
 		else:
 			target.take_damage(dmg, self)
+		# Issue #297: Poisoned Tips DoT (archer/ranger hits).
+		if unit_type in ["archer", "ranger"] \
+				and target.is_in_group("rts_units"):
+			var mgr2 := _manager()
+			if mgr2 != null and mgr2.has_method("has_tech") \
+					and mgr2.has_tech(faction, "poisoned_tips"):
+				target.set("_poison_t", 4.0)
+				target.set("_poison_dps", 2.0)
+		# Issue #297: Spellblade periodic magic burst (small AoE).
+		if unit_type == "spellblade" and _burst_cd <= 0.0:
+			_burst_cd = 5.0
+			for n in get_tree().get_nodes_in_group("rts_units"):
+				if n == target or int(n.get("faction")) == faction:
+					continue
+				if not bool(n.get("alive")):
+					continue
+				if target.global_position.distance_to(
+						n.global_position) <= 2.5:
+					n.take_damage(damage * 0.5, self)
 
 
 func _do_gather() -> void:
@@ -1694,6 +1836,9 @@ func _find_nearest_enemy(max_dist: float) -> Node3D:
 		if not u.alive:
 			continue
 		var d := global_position.distance_to(n.global_position)
+		# Issue #297: stealthed units are only acquired up close.
+		if u.stealthed and d > 3.0:
+			continue
 		if d < best_d:
 			best_d = d
 			best = n

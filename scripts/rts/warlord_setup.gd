@@ -30,8 +30,11 @@ static func spawn_pos(manager: RTSManager, faction_id: int, map_scale: float) ->
 ## Register one faction, then return its spawn position (preserves the
 ## dungeon's register-then-place order).
 static func register_and_place(manager: RTSManager, faction_id: int,
-		peer_id: int, class_id: String, map_scale: float) -> Vector3:
-	manager.register_faction(faction_id, peer_id, class_id)
+		peer_id: int, class_id: String, map_scale: float,
+		civ_id: String = "") -> Vector3:
+	# Issue #297: civ_id is the standalone pick; the dungeon loop
+	# passes nothing and stays class-mapped.
+	manager.register_faction(faction_id, peer_id, class_id, civ_id)
 	return spawn_pos(manager, faction_id, map_scale)
 
 

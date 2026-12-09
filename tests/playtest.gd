@@ -320,6 +320,7 @@ func _run() -> void:
 	_test_ability_rts_283()
 	_test_hygiene_280()
 	_test_rts_order_semantics_294()
+	_test_rts_civ_identity_297()
 	_print_results()
 	quit()
 
@@ -6993,6 +6994,341 @@ func _test_rts_order_semantics_294() -> void:
 		if is_instance_valid(n):
 			(n as Node).add_to_group("rts_manager")
 	print("[Playtest] RTS order semantics (issue #294) done.")
+
+## Issue #297 (RTS F5): civilization deeper identity — Architect
+## civ, civ-gated unique units (replacing base slots), minimal
+## research (2 techs per civ in the unique building), unique
+## buildings, standalone civ selection, AI parity.
+func _test_rts_civ_identity_297() -> void:
+	print("[Playtest] RTS civ identity (issue #297)...")
+	var CivScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var civ_methods: Array = []
+	for m in CivScript.get_script_method_list():
+		civ_methods.append(str(m.get("name", "")))
+	var mgr_probe = MgrScript.new()
+	var has_surface: bool = civ_methods.has("unique_unit_for") \
+		and mgr_probe.has_method("start_research")
+	mgr_probe.free()
+	_assert(has_surface,
+		"297(i) RED-BEFORE: civ gate + research surface exists")
+	if not has_surface:
+		print("[Playtest] RTS civ identity (issue #297) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS297Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	var civ_ids: Array = ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	var classes: Array = ["warrior", "rogue", "mage", "architect"]
+	var uniques: Array = ["legionary", "ranger", "spellblade",
+		"golem_engineer"]
+	var uniq_bldgs: Array = ["bastion", "hideout", "spire", "guild_hall"]
+	var prod_bldg: Array = ["barracks", "archery_range", "town_hall",
+		"barracks"]
+	var replaced: Array = ["spearman", "archer", "knight", "spearman"]
+	for i in 4:
+		mgr.call("register_faction", i, -1, classes[i], civ_ids[i])
+		var f: Dictionary = mgr.factions[i]
+		f["resources"] = {"wood": 100000, "food": 100000,
+			"gold": 100000, "stone": 100000}
+	var next_id := [9700]
+	var mk_bldg := func(faction: int, btype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var b = BldScript.new()
+		b.call("setup", faction, btype, mgr.call("get_civ", faction))
+		b.name = "RTSBuilding_%d" % next_id[0]
+		b.set("building_id", next_id[0])
+		holder.add_child(b)
+		b.set("rts_manager", mgr)
+		b.global_position = pos
+		b.set_process(false)
+		return b
+	var mk_unit := func(faction: int, utype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.call("setup", faction, utype, mgr.call("get_civ", faction))
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	# (iv) Architect playable with real bonuses (no fall-through).
+	var arch = CivScript.call("for_civ_id", "architect")
+	_assert(str(arch.get("civ_id")) == "architect"
+		and float(arch.get("building_cost_mult")) < 1.0
+		and float(arch.get("build_speed_mult")) > 1.0,
+		"297(iv): Architect civ has real economy bonuses")
+	var arch_fall = CivScript.call("for_class", "architect")
+	_assert(str(arch_fall.get("civ_id")) == "architect",
+		"297(iv): architect class maps to the Architect civ")
+	# (vi) Warlord's Domain class-mapped derivation unchanged.
+	var w = CivScript.call("for_class", "warrior")
+	var r = CivScript.call("for_class", "rogue")
+	var mg = CivScript.call("for_class", "mage")
+	_assert(str(w.get("civ_id")) == "iron_vanguard"
+		and absf(float(w.get("spearman_hp_mult")) - 1.3) < 0.001
+		and str(r.get("civ_id")) == "shadow_covenant"
+		and absf(float(r.get("archer_dmg_mult")) - 1.25) < 0.001
+		and str(mg.get("civ_id")) == "arcane_dominion"
+		and absf(float(mg.get("age_cost_mult")) - 0.7) < 0.001,
+		"297(vi): class-mapped civ derivation byte-identical")
+	var dungeon_src := FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(not dungeon_src.contains("warlord_civ_pick"),
+		"297(vi): dungeon loop never reads a civ pick")
+	# (v) Standalone pick free: class warrior, pick covenant.
+	mgr.call("register_faction", 9, -1, "warrior", "shadow_covenant")
+	_assert(str(mgr.call("get_civ", 9).get("civ_id")) == "shadow_covenant",
+		"297(v): standalone civ pick ignores class (ported-build free)")
+	var match_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_match.gd")
+	_assert(match_src.contains("civ_pick")
+		and not match_src.contains("fresh_build"),
+		"297(v): pick travels the handshake, no fresh-build gate on civ")
+	# (i) Civ gate: each civ trains its unique, no other civ can;
+	# the unique replaces its base slot for the owning civ.
+	# Spellblade keeps the knight Fortress gate.
+	var spell_b = mk_bldg.call(2, "town_hall", Vector3(60, 0, 60))
+	_assert(not bool(spell_b.call("queue_unit", "spellblade")),
+		"297(i): spellblade keeps the Fortress age gate")
+	for i in 4:
+		var f2: Dictionary = mgr.factions[i]
+		f2["age"] = 2
+	for i in 4:
+		var b = mk_bldg.call(i, prod_bldg[i], Vector3(i * 30, 0, 0))
+		_assert(bool(b.call("queue_unit", uniques[i])),
+			"297(i): %s trains its unique %s" % [civ_ids[i], uniques[i]])
+		b.set("production_queue", [])
+		b.set("_train_t", 0.0)
+		_assert(not bool(b.call("queue_unit", replaced[i])),
+			"297(i): %s unique replaces base slot %s"
+			% [civ_ids[i], replaced[i]])
+		var other := (i + 1) % 4
+		var ob = mk_bldg.call(other, prod_bldg[i],
+			Vector3(i * 30, 0, 30))
+		_assert(not bool(ob.call("queue_unit", uniques[i])),
+			"297(i): %s cannot train %s" % [civ_ids[other], uniques[i]])
+	# (iii) Unique buildings civ-gated.
+	for i in 4:
+		_assert(bool(mgr.call("can_construct", i, uniq_bldgs[i])),
+			"297(iii): %s builds its %s" % [civ_ids[i], uniq_bldgs[i]])
+		var other2 := (i + 1) % 4
+		_assert(not bool(mgr.call("can_construct", other2, uniq_bldgs[i])),
+			"297(iii): %s cannot build %s" % [civ_ids[other2], uniq_bldgs[i]])
+	# Architect building discount through the cost surface.
+	var arch_cost: Dictionary = mgr.call("building_cost_for", 3, "barracks")
+	var plain_cost: Dictionary = mgr.call("building_cost_for", 0, "barracks")
+	_assert(int(arch_cost.get("wood", 0)) < int(plain_cost.get("wood", 0)),
+		"297(iv): Architect buildings cost less")
+	# Unique-building local effects + unique-unit mechanics.
+	var bastion = mk_bldg.call(0, "bastion", Vector3(-40, 0, 0))
+	var foe = mk_unit.call(1, "spearman", Vector3(-34, 0, 0))
+	var foe_hp := float(foe.get("hp"))
+	bastion.set("_tower_cd", 0.0)
+	bastion.call("_process", 0.1)
+	_assert(float(foe.get("hp")) < foe_hp - 8.0,
+		"297(iii): bastion shoots harder than a tower")
+	var leg = mk_unit.call(0, "legionary", Vector3(-38, 0, 4))
+	var leg_hp := float(leg.get("hp"))
+	leg.call("take_damage", 10.0, foe)
+	_assert(leg_hp - float(leg.get("hp")) < 10.0,
+		"297(i): legionary garrison/frontal reduction applies")
+	var hideout = mk_bldg.call(1, "hideout", Vector3(-40, 0, 20))
+	_assert(bool(hideout.call("queue_unit", "ranger")),
+		"297(iii): hideout trains rangers")
+	var hid = mk_unit.call(1, "spearman", Vector3(-37, 0, 20))
+	for k in 5:
+		hid.call("_physics_process", 0.1)
+	_assert(bool(hid.get("stealthed")),
+		"297(iii): hideout hides nearby units")
+	var spire = mk_bldg.call(2, "spire", Vector3(-40, 0, 40))
+	var monastery = mk_bldg.call(2, "monastery", Vector3(-30, 0, 40))
+	_assert(float(spire.call("_train_time_for", "monk"))
+		< float(monastery.call("_train_time_for", "monk")),
+		"297(iii): spire trains monks faster")
+	var monk = mk_unit.call(2, "monk", Vector3(-38, 0, 40))
+	_assert(float(monk.call("_convert_range")) > 6.0,
+		"297(iii): spire extends monk convert range")
+	var guild = mk_bldg.call(3, "guild_hall", Vector3(-40, 0, 60))
+	var hurt = mk_bldg.call(3, "barracks", Vector3(-34, 0, 60))
+	hurt.set("hp", float(hurt.get("max_hp")) - 100.0)
+	guild.call("_process", 1.0)
+	_assert(float(hurt.get("hp")) > float(hurt.get("max_hp")) - 100.0,
+		"297(iii): guild hall repair aura heals nearby buildings")
+	var ranger = mk_unit.call(1, "ranger", Vector3(0, 0, -60))
+	for k in 30:
+		ranger.call("_physics_process", 0.1)
+	_assert(bool(ranger.get("stealthed")),
+		"297(i): ranger stealths when stationary")
+	var vil = mk_unit.call(0, "villager", Vector3(9, 0, -60))
+	var vil_hp := float(vil.get("hp"))
+	ranger.set("_attack_cd", 0.0)
+	ranger.call("_attack_tick", 0.1, vil)
+	_assert(vil_hp - float(vil.get("hp")) > float(ranger.get("damage")),
+		"297(i): ranger bonus damage vs villagers")
+	var blade = mk_unit.call(2, "spellblade", Vector3(20, 0, -60))
+	var tgt = mk_unit.call(0, "spearman", Vector3(21.5, 0, -60))
+	var bystander = mk_unit.call(0, "spearman", Vector3(22.5, 0, -60))
+	var by_hp := float(bystander.get("hp"))
+	blade.set("_attack_cd", 0.0)
+	blade.set("_burst_cd", 0.0)
+	blade.call("_attack_tick", 0.1, tgt)
+	_assert(float(bystander.get("hp")) < by_hp,
+		"297(i): spellblade magic burst splashes nearby enemies")
+	var golem = mk_unit.call(3, "golem_engineer", Vector3(40, 0, -60))
+	var wall = mk_bldg.call(0, "house", Vector3(42, 0, -60))
+	var wall_hp := float(wall.get("hp"))
+	golem.set("_attack_cd", 0.0)
+	golem.call("_attack_tick", 0.1, wall)
+	_assert(wall_hp - float(wall.get("hp")) > float(golem.get("damage")),
+		"297(i): golem-engineer bonus damage vs buildings")
+	# (ii) Research: each tech purchases once, costs, researches,
+	# applies. Effects spot-checked per tech.
+	var uniq_homes: Array = []
+	for i in 4:
+		uniq_homes.append(mk_bldg.call(i, uniq_bldgs[i],
+			Vector3(i * 30, 0, -30)))
+	var barracks0 = mk_bldg.call(0, "barracks", Vector3(0, 0, -45))
+	var barracks0_hp := float(barracks0.get("max_hp"))
+	var ranger2 = mk_unit.call(1, "ranger", Vector3(30, 0, -45))
+	var ranger2_spd := float(ranger2.get("move_speed"))
+	var gather_before := float(mgr.call("get_gather_mult", 2))
+	var blade2 = mk_unit.call(2, "spellblade", Vector3(60, 0, -45))
+	var blade2_dmg := float(blade2.get("damage"))
+	for i in 4:
+		var techs: Array = CivScript.call("tech_ids_for", civ_ids[i])
+		_assert(techs.size() == 2,
+			"297(ii): %s has exactly 2 unique techs" % civ_ids[i])
+		for tech in techs:
+			var res_before: Dictionary = mgr.call("get_resources", i)
+			var sum_before := 0
+			for k in res_before:
+				sum_before += int(res_before[k])
+			_assert(bool(mgr.call("start_research", i, tech,
+				uniq_homes[i])),
+				"297(ii): %s starts researching %s" % [civ_ids[i], tech])
+			var res_after: Dictionary = mgr.call("get_resources", i)
+			var sum_after := 0
+			for k in res_after:
+				sum_after += int(res_after[k])
+			_assert(sum_after < sum_before,
+				"297(ii): %s costs resources" % tech)
+			_assert(not bool(mgr.call("start_research", i, tech,
+				uniq_homes[i])),
+				"297(ii): %s cannot double-research" % tech)
+			uniq_homes[i].call("_process", 999.0)
+			_assert(bool(mgr.call("has_tech", i, tech)),
+				"297(ii): %s completes and applies" % tech)
+			_assert(not bool(mgr.call("start_research", i, tech,
+				uniq_homes[i])),
+				"297(ii): %s purchases once only" % tech)
+	_assert(float(barracks0.call("_train_time_for", "legionary")) < 9.6,
+		"297(ii): Drill Yards speeds Vanguard training")
+	_assert(float(barracks0.get("max_hp")) > barracks0_hp,
+		"297(ii): Fortified Halls strengthens existing buildings")
+	_assert(float(ranger2.get("move_speed")) > ranger2_spd,
+		"297(ii): Night Roads speeds Covenant units")
+	var poison_vil = mk_unit.call(0, "villager", Vector3(39, 0, -45))
+	ranger2.set("_attack_cd", 0.0)
+	ranger2.call("_attack_tick", 0.1, poison_vil)
+	_assert(float(poison_vil.get("_poison_t")) > 0.0,
+		"297(ii): Poisoned Tips applies a DoT")
+	_assert(float(mgr.call("get_gather_mult", 2)) > gather_before,
+		"297(ii): Ley Lines boosts Dominion gathering")
+	_assert(float(blade2.get("damage")) > blade2_dmg,
+		"297(ii): Aether Forges strengthens Spellblades")
+	var site = mk_bldg.call(3, "house", Vector3(90, 0, -45))
+	site.call("start_construction")
+	site.call("add_build_work", 1.0)
+	_assert(float(site.get("build_progress")) > 0.1,
+		"297(ii): Master Masons speeds Architect construction")
+	var wall2 = mk_bldg.call(0, "house", Vector3(42, 0, -70))
+	var golem2 = mk_unit.call(3, "golem_engineer", Vector3(40, 0, -70))
+	var wall2_hp := float(wall2.get("hp"))
+	golem2.set("_attack_cd", 0.0)
+	golem2.call("_attack_tick", 0.1, wall2)
+	_assert(wall2_hp - float(wall2.get("hp"))
+		> float(golem2.get("damage")) * 2.0,
+		"297(ii): Siegeworks amplifies golem building damage")
+	# Civ selection screen: 4 cards, detailed breakdown, fits.
+	var SelScript: GDScript = load("res://scripts/rts/civ_select.gd")
+	_assert(SelScript != null, "297: civ selection screen script exists")
+	if SelScript != null:
+		var sel = SelScript.new()
+		holder.add_child(sel)
+		var cards: Dictionary = sel.get("_cards")
+		_assert(cards.size() == 4,
+			"297: selection screen offers all 4 civs")
+		sel.call("select_civ", "iron_vanguard")
+		var detail := str(sel.get("_detail").get("text"))
+		_assert(detail.contains("Legionary") and detail.contains("Bastion")
+			and detail.contains("Drill Yards"),
+			"297: breakdown shows unique unit/building/techs")
+		var min_sz: Vector2 = sel.call("panel_min_size")
+		_assert(min_sz.x <= 1280.0 and min_sz.y <= 720.0,
+			"297: selection panel fits one screen, no scroll")
+		var picked := [""]
+		sel.connect("civ_picked", func(c: String) -> void:
+			picked[0] = c)
+		sel.call("select_civ", "architect")
+		sel.call("_on_confirm")
+		_assert(str(picked[0]) == "architect",
+			"297: confirming emits the civ pick")
+		sel.free()
+	# (vii) AI parity: picks include uniques, plan includes the
+	# unique building, training + research go through the gates.
+	var AIScript: GDScript = load("res://scripts/rts/ai_warlord.gd")
+	var ai = AIScript.new()
+	holder.add_child(ai)
+	for i in 4:
+		var picks: Array = ai.call("_unit_picks", civ_ids[i], 2)
+		_assert(picks.has(uniques[i]),
+			"297(vii): AI %s composition fields its unique" % civ_ids[i])
+		var plan: Array = ai.call("_building_plan", civ_ids[i])
+		_assert(plan.has(uniq_bldgs[i]),
+			"297(vii): AI %s plan builds its unique building" % civ_ids[i])
+	ai.set("faction_id", 3)
+	ai.set("manager", mgr)
+	var ai_barracks = mk_bldg.call(3, "barracks", Vector3(90, 0, 30))
+	# The AI queues into its first matching barracks; count queued
+	# golems across the faction's barracks before/after.
+	var queued_before := 0
+	for b in get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) == 3 \
+				and str(b.get("building_type")) == "barracks":
+			queued_before += (b.get("production_queue") as Array) \
+				.count("golem_engineer")
+	ai.call("_try_train", "golem_engineer")
+	var queued_after := 0
+	for b in get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) == 3 \
+				and str(b.get("building_type")) == "barracks":
+			queued_after += (b.get("production_queue") as Array) \
+				.count("golem_engineer")
+	_assert(queued_after == queued_before + 1,
+		"297(vii): AI trains its unique through the civ gate")
+	ai.free()
+	holder.free()
+	current_scene = prev_scene
+	for n in displaced:
+		(n as Node).add_to_group("rts_manager")
+	print("[Playtest] RTS civ identity (issue #297) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing

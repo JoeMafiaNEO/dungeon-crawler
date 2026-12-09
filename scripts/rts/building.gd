@@ -21,6 +21,11 @@ const TRAIN_TIMES := {
 	"monk": 12.0,
 	"fishing_ship": 14.0,
 	"war_galley": 18.0,
+	# Issue #297 (F5): civ-unique units.
+	"legionary": 12.0,
+	"ranger": 13.0,
+	"spellblade": 16.0,
+	"golem_engineer": 16.0,
 }
 const MAX_QUEUE := 5
 
@@ -35,16 +40,24 @@ const BASE_HP := {
 	"monastery": 7000.0,
 	"dock": 5000.0,
 	"tower": 8000.0,
+	# Issue #297 (F5): civ-unique buildings.
+	"bastion": 12000.0,
+	"hideout": 4000.0,
+	"spire": 7000.0,
+	"guild_hall": 8000.0,
 }
 # Which unit types each building may train.
 const PRODUCTION := {
-	"town_hall": ["villager", "knight"],
-	"barracks": ["spearman"],
-	"archery_range": ["archer"],
+	"town_hall": ["villager", "knight", "spellblade"],
+	"barracks": ["spearman", "legionary", "golem_engineer"],
+	"archery_range": ["archer", "ranger"],
 	"market": ["trade_cart"],
 	"siege_workshop": ["catapult", "ram"],
 	"monastery": ["monk"],
 	"dock": ["fishing_ship", "war_galley"],
+	# Issue #297 (F5): unique buildings that also produce.
+	"hideout": ["ranger"],
+	"spire": ["monk"],
 }
 
 var faction := 0
@@ -72,6 +85,11 @@ var _select_ring: MeshInstance3D = null
 var _select_t := 0.0
 
 var _train_t := 0.0
+## Issue #297 (F5): research in progress at this unique building
+## ("" = idle). The manager owns the faction tech state; this is
+## the building-local timer (one research at a time per building).
+var research_tech_id := ""
+var _research_t := 0.0
 var _body_root: Node3D
 # Floating HP bar (shared mob/player form, #179): a "HealthBar"
 # Node3D holding one billboarded Sprite3D with a code-drawn texture.
@@ -96,6 +114,13 @@ func setup(p_faction: int, p_type: String, p_civ: CivData) -> void:
 
 func _ready() -> void:
 	add_to_group("rts_buildings")
+	# Issue #297: Fortified Halls applies to fresh buildings too
+	# (existing ones are scaled at research completion).
+	var mgr0 := get_tree().get_first_node_in_group("rts_manager")
+	if mgr0 != null and mgr0.has_method("has_tech") \
+			and bool(mgr0.call("has_tech", faction, "fortified_halls")):
+		max_hp *= 1.25
+		hp = max_hp
 	if civ == null:
 		civ = CivData.new()
 	if rally_point == Vector3.ZERO:
@@ -143,7 +168,31 @@ func _train_time_for(unit_type: String) -> float:
 	var mult := 1.0
 	if civ != null:
 		mult = civ.train_time_mult
+	# Issue #297: Drill Yards tech; Spire trains monks faster.
+	var mgr := _manager()
+	if mgr != null and mgr.has_method("has_tech") \
+			and mgr.has_tech(faction, "drill_yards"):
+		mult *= 0.8
+	if building_type == "spire" and unit_type == "monk":
+		mult *= 0.6
 	return base * mult
+
+
+## Issue #297 (F5): the production list this building's faction may
+## actually queue — uniques only for their civ, and the replaced
+## base slot removed for the owning civ (ruled §9.6). The HUD and
+## queue_unit share this gate.
+func production_types() -> Array:
+	var out: Array = []
+	var civ_id := civ.civ_id if civ != null else ""
+	for unit_type in PRODUCTION.get(building_type, []):
+		var owner := CivData.unique_owner(unit_type)
+		if owner != "" and owner != civ_id:
+			continue
+		if unit_type == CivData.replaced_slot_for(civ_id):
+			continue
+		out.append(unit_type)
+	return out
 
 
 func queue_unit(unit_type: String) -> bool:
@@ -151,10 +200,11 @@ func queue_unit(unit_type: String) -> bool:
 	#Payment is taken upfront (standard RTS).
 	if destroyed:
 		return false
-	var allowed: Array = PRODUCTION.get(building_type, [])
-	if not unit_type in allowed:
+	# Issue #297 (F5): civ gate — uniques only for their civ, and
+	# the replaced base slot is closed to the owning civ.
+	if not unit_type in production_types():
 		return false
-	if unit_type == "knight":
+	if unit_type in ["knight", "spellblade"]:
 		# Check live age — the cached knights_unlocked goes stale on age-up.
 		var age := 0
 		if rts_manager != null and rts_manager.has_method("get_age"):
@@ -192,6 +242,22 @@ func rpc_queue_unit(unit_type: String) -> void:
 	queue_unit(unit_type)
 
 
+## Issue #297 (F5): client research request at this unique
+## building. Server validates ownership + the manager's gates.
+@rpc("any_peer", "call_local")
+func rpc_research(tech_id: String) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0:
+		var owner := int(rts_manager.faction_peers.get(faction, -2)) if rts_manager else -2
+		if owner != sender and owner != -1:
+			return
+	var mgr := _manager()
+	if mgr != null and mgr.has_method("start_research"):
+		mgr.start_research(faction, tech_id, self)
+
+
 var _tower_cd := 0.0
 const TOWER_RANGE := 12.0
 const TOWER_DAMAGE := 8.0
@@ -199,11 +265,26 @@ const TOWER_COOLDOWN := 1.5
 
 
 func _tower_range() -> float:
-	return RTSTuning.get_float("buildings", "tower_range", TOWER_RANGE)
+	var r := RTSTuning.get_float("buildings", "tower_range", TOWER_RANGE)
+	# Issue #297: the Bastion out-ranges a tower.
+	if building_type == "bastion":
+		r *= 1.2
+	return r
 
 
 func _tower_damage() -> float:
-	return RTSTuning.get_float("buildings", "tower_damage", TOWER_DAMAGE)
+	var dmg := RTSTuning.get_float("buildings", "tower_damage", TOWER_DAMAGE)
+	# Issue #297: Bastion stronger attack; Architect tower bonus;
+	# Siegeworks tech.
+	if building_type == "bastion":
+		dmg *= 1.75
+	if civ != null:
+		dmg *= civ.tower_dmg_mult
+	var mgr := _manager()
+	if mgr != null and mgr.has_method("has_tech") \
+			and mgr.has_tech(faction, "siegeworks"):
+		dmg *= 1.3
+	return dmg
 
 
 func _tower_cooldown() -> float:
@@ -214,8 +295,28 @@ func _process(delta: float) -> void:
 	# Server-only: production timer.
 	if not multiplayer.is_server():
 		return
-	# Tower defense: shoot nearby enemies.
-	if building_type == "tower" and not under_construction and not destroyed:
+	# Issue #297 (F5): research timer at the unique building.
+	if research_tech_id != "" and not under_construction and not destroyed:
+		_research_t -= delta
+		if _research_t <= 0.0:
+			var done_tech := research_tech_id
+			research_tech_id = ""
+			var mgr := _manager()
+			if mgr != null and mgr.has_method("complete_tech"):
+				mgr.complete_tech(faction, done_tech)
+	# Issue #297: Guild Hall repair aura (building-local radius).
+	if building_type == "guild_hall" and not under_construction \
+			and not destroyed:
+		for b in get_tree().get_nodes_in_group("rts_buildings"):
+			if b == self or int(b.get("faction")) != faction:
+				continue
+			if bool(b.get("destroyed")) or bool(b.get("under_construction")):
+				continue
+			if global_position.distance_to(b.global_position) <= 12.0 \
+					and b.has_method("repair"):
+				b.repair(3.0 * delta)
+	# Tower defense: shoot nearby enemies (Bastion included, #297).
+	if building_type in ["tower", "bastion"] and not under_construction and not destroyed:
 		_tower_cd -= delta
 		if _tower_cd <= 0.0:
 			_tower_cd = _tower_cooldown()
@@ -278,6 +379,8 @@ func _spawn_unit(unit_type: String) -> void:
 func _manager() -> RTSManager:
 	if rts_manager != null and is_instance_valid(rts_manager):
 		return rts_manager as RTSManager
+	if not is_inside_tree():
+		return null
 	return get_tree().get_first_node_in_group("rts_manager") as RTSManager
 
 
@@ -462,6 +565,10 @@ func display_name() -> String:
 			return "Monastery"
 		"dock":
 			return "Dock"
+		"tower":
+			return "Tower"
+		"bastion", "hideout", "spire", "guild_hall":
+			return CivData.type_display_name(building_type)
 	return building_type
 
 
@@ -711,6 +818,88 @@ func _build_visuals() -> void:
 			_box(_body_root, Vector3(2.3, 0.1, 0.1), Vector3(0, 1.42, 1.0), accent)
 			shape.size = Vector3(2.2, 1.6, 2.0)
 			col.position = Vector3(0, 0.8, 0)
+		"bastion":
+			# Issue #297: fortified tower variant — wider shaft,
+			# double crenellations, iron gate.
+			var bshaft := MeshInstance3D.new()
+			var bsm := CylinderMesh.new()
+			bsm.top_radius = 1.2
+			bsm.bottom_radius = 1.6
+			bsm.height = 3.4
+			bsm.radial_segments = 8
+			bshaft.mesh = bsm
+			bshaft.material_override = _mat(stone.darkened(0.15))
+			bshaft.position = Vector3(0, 1.7, 0)
+			_body_root.add_child(bshaft)
+			_box(_body_root, Vector3(3.0, 0.35, 3.0), Vector3(0, 3.55, 0), stone.darkened(0.2))
+			for cx in [-1.3, -0.45, 0.45, 1.3]:
+				for cz in [-1.3, 1.3]:
+					_box(_body_root, Vector3(0.4, 0.5, 0.4), Vector3(cx, 3.95, cz), stone.darkened(0.25))
+			_box(_body_root, Vector3(0.9, 1.4, 0.1), Vector3(0, 0.7, 1.45), Color(0.2, 0.2, 0.25))
+			_box(_body_root, Vector3(0.9, 1.1, 0.06), Vector3(0, 2.5, 1.35), accent)
+			shape.size = Vector3(3.0, 4.0, 3.0)
+			col.position = Vector3(0, 2.0, 0)
+		"hideout":
+			# Issue #297: low camouflaged hut under a leaf canopy.
+			_box(_body_root, Vector3(2.4, 1.1, 2.2), Vector3(0, 0.55, 0), wood.darkened(0.25))
+			var canopy := MeshInstance3D.new()
+			var cm2 := SphereMesh.new()
+			cm2.radius = 1.9
+			cm2.height = 1.6
+			canopy.mesh = cm2
+			canopy.material_override = _mat(Color(0.2, 0.42, 0.18))
+			canopy.position = Vector3(0, 1.7, 0)
+			_body_root.add_child(canopy)
+			_box(_body_root, Vector3(0.7, 0.9, 0.08), Vector3(0, 0.45, 1.12), Color(0.1, 0.08, 0.06))
+			_box(_body_root, Vector3(2.5, 0.1, 0.12), Vector3(0, 1.12, 1.1), accent)
+			shape.size = Vector3(2.6, 1.8, 2.4)
+			col.position = Vector3(0, 0.9, 0)
+		"spire":
+			# Issue #297: tall arcane spire with a floating crystal.
+			var sshaft := MeshInstance3D.new()
+			var ssm := CylinderMesh.new()
+			ssm.top_radius = 0.55
+			ssm.bottom_radius = 1.1
+			ssm.height = 4.2
+			ssm.radial_segments = 6
+			sshaft.mesh = ssm
+			sshaft.material_override = _mat(stone.lightened(0.1))
+			sshaft.position = Vector3(0, 2.1, 0)
+			_body_root.add_child(sshaft)
+			var crystal := MeshInstance3D.new()
+			var crm := CylinderMesh.new()
+			crm.radial_segments = 4
+			crm.top_radius = 0.02
+			crm.bottom_radius = 0.45
+			crm.height = 1.1
+			crystal.mesh = crm
+			crystal.material_override = _mat(Color(0.45, 0.65, 1.0))
+			crystal.position = Vector3(0, 4.9, 0)
+			crystal.rotation.y = PI / 4.0
+			_body_root.add_child(crystal)
+			_box(_body_root, Vector3(0.8, 1.3, 0.1), Vector3(0, 0.65, 1.0), Color(0.15, 0.12, 0.25))
+			_box(_body_root, Vector3(0.7, 0.9, 0.06), Vector3(0, 2.6, 0.82), accent)
+			shape.size = Vector3(2.2, 4.4, 2.2)
+			col.position = Vector3(0, 2.2, 0)
+		"guild_hall":
+			# Issue #297: broad hall with a gear-and-hammer sign.
+			_box(_body_root, Vector3(4.2, 2.0, 3.0), Vector3(0, 1.0, 0), wood.lightened(0.1))
+			_box(_body_root, Vector3(4.6, 0.25, 3.4), Vector3(0, 2.1, 0), Color(0.55, 0.38, 0.14))
+			_box(_body_root, Vector3(4.3, 0.14, 0.16), Vector3(0, 1.95, 1.55), accent)
+			var gear := MeshInstance3D.new()
+			var gm := CylinderMesh.new()
+			gm.top_radius = 0.55
+			gm.bottom_radius = 0.55
+			gm.height = 0.12
+			gm.radial_segments = 8
+			gear.mesh = gm
+			gear.material_override = _mat(Color(0.85, 0.65, 0.25))
+			gear.rotation.x = PI / 2.0
+			gear.position = Vector3(0, 2.75, 1.2)
+			_body_root.add_child(gear)
+			_box(_body_root, Vector3(1.0, 1.5, 0.1), Vector3(0, 0.75, 1.52), Color(0.2, 0.13, 0.08))
+			shape.size = Vector3(4.2, 2.6, 3.0)
+			col.position = Vector3(0, 1.3, 0)
 	add_child(col)
 	# Faction flag on top of every building.
 	_build_flag(accent)
@@ -927,7 +1116,22 @@ func add_build_work(amount: float) -> void:
 	if not under_construction or destroyed:
 		return
 	var build_time := RTSTuning.get_float("buildings", "build_time", BUILD_TIME)
-	build_progress = minf(1.0, build_progress + amount / build_time)
+	# Issue #297: Architect build speed, Master Masons tech, and
+	# the Guild Hall construction aura (radius-local).
+	var speed := civ.build_speed_mult if civ != null else 1.0
+	var mgr := _manager()
+	if mgr != null and mgr.has_method("has_tech") \
+			and mgr.has_tech(faction, "master_masons"):
+		speed *= 1.5
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if b != self and int(b.get("faction")) == faction \
+				and str(b.get("building_type")) == "guild_hall" \
+				and not bool(b.get("destroyed")) \
+				and not bool(b.get("under_construction")) \
+				and global_position.distance_to(b.global_position) <= 12.0:
+			speed *= 1.5
+			break
+	build_progress = minf(1.0, build_progress + amount * speed / build_time)
 	hp = max_hp * lerpf(0.1, 1.0, build_progress)
 	if build_progress >= 1.0:
 		under_construction = false

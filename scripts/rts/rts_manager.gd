@@ -52,6 +52,11 @@ const UNIT_COSTS := {
 	"monk": {"wood": 0, "food": 0, "gold": 100, "stone": 0},
 	"fishing_ship": {"wood": 100, "food": 0, "gold": 0, "stone": 0},
 	"war_galley": {"wood": 150, "food": 0, "gold": 50, "stone": 0},
+	# Issue #297 (F5): civ-unique units (civ-gated in queue_unit).
+	"legionary": {"wood": 0, "food": 70, "gold": 30, "stone": 0},
+	"ranger": {"wood": 60, "food": 50, "gold": 0, "stone": 0},
+	"spellblade": {"wood": 0, "food": 110, "gold": 100, "stone": 0},
+	"golem_engineer": {"wood": 0, "food": 60, "gold": 40, "stone": 60},
 }
 const BUILDING_COSTS := {
 	"town_hall": {"wood": 400, "food": 0, "gold": 0, "stone": 200},
@@ -63,6 +68,12 @@ const BUILDING_COSTS := {
 	"monastery": {"wood": 200, "food": 0, "gold": 100, "stone": 100},
 	"dock": {"wood": 200, "food": 0, "gold": 0, "stone": 0},
 	"tower": {"wood": 0, "food": 0, "gold": 0, "stone": 100},
+	# Issue #297 (F5): civ-unique buildings (civ-gated construction;
+	# each hosts its civ's techs).
+	"bastion": {"wood": 0, "food": 0, "gold": 50, "stone": 200},
+	"hideout": {"wood": 100, "food": 0, "gold": 0, "stone": 0},
+	"spire": {"wood": 100, "food": 0, "gold": 150, "stone": 100},
+	"guild_hall": {"wood": 200, "food": 0, "gold": 50, "stone": 100},
 }
 
 # faction_id -> {resources: {wood, food, gold}, age: int, civ: CivData, alive: bool}
@@ -675,18 +686,25 @@ func client_sync_army(faction_id: int, data: Dictionary) -> void:
 				u.call("_update_hp_bar")
 
 
-func register_faction(faction_id: int, peer_id: int, class_id: String) -> void:
-	var civ := CivData.for_class(class_id)
+## Issue #297 (F5): civ_id is the standalone civ pick (pick-derived
+## registration, standalone only). Empty = class-mapped derivation,
+## byte-identical to before — Warlord's Domain never passes a pick.
+func register_faction(faction_id: int, peer_id: int, class_id: String,
+		civ_id: String = "") -> void:
+	var civ := CivData.for_civ_id(civ_id) if civ_id != "" \
+		else CivData.for_class(class_id)
 	factions[faction_id] = {
 		"resources": {
 			"wood": RTSTuning.get_int("starting_resources", "wood", 200) + civ.start_wood,
 			"food": RTSTuning.get_int("starting_resources", "food", 200) + civ.start_food,
 			"gold": RTSTuning.get_int("starting_resources", "gold", 100) + civ.start_gold,
-			"stone": RTSTuning.get_int("starting_resources", "stone", 100),
+			"stone": RTSTuning.get_int("starting_resources", "stone", 100) + civ.start_stone,
 		},
 		"age": 0,
 		"civ": civ,
 		"alive": true,
+		# Issue #297: research state, tech_id -> "researching"/"done".
+		"techs": {},
 	}
 	sim_stats[faction_id] = {
 		"units_trained": {}, "conversions": 0,
@@ -738,6 +756,142 @@ func get_age(faction_id: int) -> int:
 
 func get_civ(faction_id: int) -> CivData:
 	return factions.get(faction_id, {}).get("civ") as CivData
+
+
+## Issue #297 (F5): research state for one faction tech
+## ("" = unresearched, "researching", "done").
+func tech_state(faction_id: int, tech_id: String) -> String:
+	var techs: Dictionary = factions.get(faction_id, {}).get("techs", {})
+	return str(techs.get(tech_id, ""))
+
+
+func has_tech(faction_id: int, tech_id: String) -> bool:
+	return tech_state(faction_id, tech_id) == "done"
+
+
+## Issue #297: start researching a civ tech in the faction's unique
+## building. One-time purchase: civ gate, building gate, cost paid
+## upfront; the building ticks the research timer and calls
+## complete_tech. Returns false on any refusal (no charge).
+func start_research(faction_id: int, tech_id: String,
+		building: Node) -> bool:
+	if not multiplayer.is_server():
+		return false
+	var def := CivData.tech_def(tech_id)
+	if def.is_empty():
+		return false
+	var civ := get_civ(faction_id)
+	if civ == null or str(def.get("civ", "")) != civ.civ_id:
+		return false
+	if tech_state(faction_id, tech_id) != "":
+		return false
+	if building == null or not is_instance_valid(building):
+		return false
+	if int(building.get("faction")) != faction_id:
+		return false
+	if str(building.get("building_type")) \
+			!= CivData.unique_building_for(civ.civ_id):
+		return false
+	if bool(building.get("under_construction")) \
+			or bool(building.get("destroyed")):
+		return false
+	if str(building.get("research_tech_id")) != "":
+		return false
+	if not spend(faction_id, def.get("cost", {})):
+		return false
+	var techs: Dictionary = factions[faction_id].get("techs", {})
+	techs[tech_id] = "researching"
+	factions[faction_id]["techs"] = techs
+	building.set("research_tech_id", tech_id)
+	building.set("_research_t", float(def.get("time", 30.0)))
+	rpc("client_sync_tech", faction_id, tech_id, "researching")
+	return true
+
+
+## Issue #297: research finished (called by the building's timer).
+## Permanent effect; existing units/buildings are updated in place,
+## fresh spawns pick the modifier up in apply_tech_to_unit / the
+## live has_tech reads at the effect surfaces.
+func complete_tech(faction_id: int, tech_id: String) -> void:
+	if not multiplayer.is_server():
+		return
+	if tech_state(faction_id, tech_id) != "researching":
+		return
+	var techs: Dictionary = factions[faction_id].get("techs", {})
+	techs[tech_id] = "done"
+	factions[faction_id]["techs"] = techs
+	match tech_id:
+		"fortified_halls":
+			for b in get_tree().get_nodes_in_group("rts_buildings"):
+				if int(b.get("faction")) == faction_id \
+						and not bool(b.get("destroyed")):
+					var old_max := float(b.get("max_hp"))
+					b.set("max_hp", old_max * 1.25)
+					b.set("hp", float(b.get("hp")) + old_max * 0.25)
+		"night_roads", "aether_forges":
+			for u in get_tree().get_nodes_in_group("rts_units"):
+				if int(u.get("faction")) == faction_id \
+						and bool(u.get("alive")):
+					apply_tech_to_unit(u, tech_id)
+	rpc("client_sync_tech", faction_id, tech_id, "done")
+
+
+## Issue #297: per-unit researched-tech modifiers. With only_tech
+## set, applies just that tech (completion sweep); otherwise every
+## completed tech (fresh spawn). Night Roads / Aether Forges are
+## the unit-stat techs; the rest read has_tech live at their surface.
+func apply_tech_to_unit(u: Node, only_tech: String = "") -> void:
+	var fid := int(u.get("faction"))
+	if only_tech in ["", "night_roads"] and has_tech(fid, "night_roads"):
+		u.set("move_speed", float(u.get("move_speed")) * 1.15)
+	if only_tech in ["", "aether_forges"] \
+			and has_tech(fid, "aether_forges") \
+			and str(u.get("unit_type")) in ["knight", "spellblade"]:
+		u.set("damage", float(u.get("damage")) * 1.2)
+
+
+## Issue #297: client replica of research state (HUD tech buttons).
+@rpc("any_peer", "call_local")
+func client_sync_tech(faction_id: int, tech_id: String,
+		state: String) -> void:
+	if multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	var nm := _network_manager()
+	var server_peer := int(nm.get("server_peer_id")) if nm != null else 1
+	if sender != 0 and sender != server_peer:
+		push_warning("[D7] refused tech sync from non-server peer %d" % sender)
+		return
+	if not factions.has(faction_id):
+		return
+	var techs: Dictionary = factions[faction_id].get("techs", {})
+	techs[tech_id] = state
+	factions[faction_id]["techs"] = techs
+	resources_changed.emit(faction_id)
+
+
+## Issue #297: construction gate — unique buildings are civ-gated;
+## every other type is buildable by all (age/cost checks stay at
+## the construction sites). Both hosts call this.
+func can_construct(faction_id: int, btype: String) -> bool:
+	var owner := CivData.unique_owner(btype)
+	if owner == "":
+		return RTSManager.BUILDING_COSTS.has(btype) \
+			or not RTSTuning.get_cost("building_costs", btype, {}).is_empty()
+	var civ := get_civ(faction_id)
+	return civ != null and civ.civ_id == owner
+
+
+## Issue #297: the one building-cost surface — cfg/base cost with
+## the Architect discount applied. Both hosts and the HUD read it.
+func building_cost_for(faction_id: int, btype: String) -> Dictionary:
+	var cost: Dictionary = RTSTuning.get_cost(
+		"building_costs", btype, BUILDING_COSTS.get(btype, {})).duplicate()
+	var civ := get_civ(faction_id)
+	if civ != null and civ.building_cost_mult != 1.0:
+		for k in cost:
+			cost[k] = int(round(float(cost[k]) * civ.building_cost_mult))
+	return cost
 
 
 func can_afford(faction_id: int, cost: Dictionary) -> bool:
@@ -815,7 +969,11 @@ func get_gather_mult(faction_id: int) -> float:
 	var civ := get_civ(faction_id)
 	var civ_mult := civ.gather_rate_mult if civ else 1.0
 	var bonus := RTSTuning.get_array("ages", "gather_bonus", GATHER_BONUS)
-	return float(bonus[get_age(faction_id)]) * civ_mult
+	var mult := float(bonus[get_age(faction_id)]) * civ_mult
+	# Issue #297: Ley Lines tech.
+	if has_tech(faction_id, "ley_lines"):
+		mult *= 1.25
+	return mult
 
 
 func get_population(faction_id: int) -> int:
@@ -862,6 +1020,8 @@ func _spawn_unit_local(unit_type: String, faction_id: int, pos: Vector3, civ_id:
 	var civ := CivData.for_civ_id(civ_id)
 	var u := RTSUnit.new()
 	u.setup(faction_id, unit_type, civ)
+	# Issue #297: researched-tech modifiers for fresh units.
+	apply_tech_to_unit(u)
 	u.unit_id = unit_id
 	u.name = "RTSUnit_%d" % unit_id
 	u.position = pos

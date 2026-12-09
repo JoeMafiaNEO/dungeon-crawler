@@ -2858,7 +2858,11 @@ func rpc_start_construction(faction_id: int, btype: String, pos: Vector3, builde
 		var owner := int(_rts_manager.faction_peers.get(faction_id, -2))
 		if owner != sender and owner != -1:
 			return
-	var cost: Dictionary = RTSTuning.get_cost("building_costs", btype, RTSManager.BUILDING_COSTS.get(btype, {}))
+	# Issue #297: unique buildings civ-gated (class-mapped civ in
+	# the dungeon loop); discounted cost surface.
+	if not _rts_manager.can_construct(faction_id, btype):
+		return
+	var cost: Dictionary = _rts_manager.building_cost_for(faction_id, btype)
 	if cost.is_empty():
 		return
 	var age_req := 1 if btype in ["siege_workshop", "monastery"] else 0

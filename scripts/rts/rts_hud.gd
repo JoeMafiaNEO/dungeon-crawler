@@ -42,6 +42,8 @@ var _train_panel: PanelContainer = null
 var _train_title: Label = null
 var _train_buttons: Dictionary = {}
 var _train_building: Node3D = null
+# Issue #297 (F5): tech buttons in the unique building's panel.
+var _tech_buttons: Dictionary = {}
 
 
 func _ready() -> void:
@@ -146,7 +148,9 @@ func _build_panels() -> void:
 	grid.add_theme_constant_override("h_separation", 8)
 	grid.add_theme_constant_override("v_separation", 4)
 	vb.add_child(grid)
-	for btype in ["town_hall", "house", "barracks", "archery_range", "market", "siege_workshop", "monastery", "dock", "tower"]:
+	# Issue #297: the four unique buildings ride the menu too;
+	# _refresh_build_buttons shows only the faction civ's own.
+	for btype in ["town_hall", "house", "barracks", "archery_range", "market", "siege_workshop", "monastery", "dock", "tower", "bastion", "hideout", "spire", "guild_hall"]:
 		var btn := Button.new()
 		btn.text = _building_button_text(btype)
 		btn.pressed.connect(_on_build_button.bind(btype))
@@ -177,12 +181,15 @@ func _build_panels() -> void:
 
 
 func _building_button_text(btype: String) -> String:
+	# Issue #297: discounted cost surface (Architect).
 	var cost: Dictionary = RTSManager.BUILDING_COSTS.get(btype, {})
+	if _manager != null and _manager.has_method("building_cost_for"):
+		cost = _manager.building_cost_for(_faction_id, btype)
 	var parts: Array = []
 	for k in ["wood", "food", "gold", "stone"]:
 		if int(cost.get(k, 0)) > 0:
 			parts.append("%d %s" % [int(cost[k]), k.capitalize()])
-	var disp := btype.replace("_", " ").capitalize()
+	var disp := CivData.type_display_name(btype)
 	var age_req := _building_age_req(btype)
 	if age_req > 0:
 		disp += " (%s+)" % RTSManager.AGES[age_req]
@@ -243,8 +250,10 @@ func _refresh_build_buttons() -> void:
 	var age := _manager.get_age(_faction_id)
 	for btype in _build_buttons:
 		var btn: Button = _build_buttons[btype]
+		# Issue #297: unique buildings show only for their civ.
+		btn.visible = _manager.can_construct(_faction_id, btype)
 		var req := _building_age_req(btype)
-		var cost: Dictionary = RTSManager.BUILDING_COSTS.get(btype, {})
+		var cost: Dictionary = _manager.building_cost_for(_faction_id, btype)
 		btn.disabled = age < req or not _manager.can_afford(_faction_id, cost)
 		btn.text = _building_button_text(btype)
 
@@ -267,28 +276,43 @@ func _on_build_button(btype: String) -> void:
 ## Show trainable units for a selected production building.
 func show_train_menu(building: Node3D) -> void:
 	var btype := str(building.get("building_type"))
-	var allowed: Array = RTSBuilding.PRODUCTION.get(btype, [])
-	if allowed.is_empty():
+	# Issue #297: civ-filtered production (unique replaces slot).
+	var allowed: Array = building.call("production_types") \
+		if building.has_method("production_types") \
+		else RTSBuilding.PRODUCTION.get(btype, [])
+	var civ := _manager.get_civ(_faction_id) if _manager != null else null
+	var is_unique_home := civ != null \
+		and btype == CivData.unique_building_for(civ.civ_id)
+	if allowed.is_empty() and not is_unique_home:
 		hide_train_menu()
 		return
 	_train_building = building
 	_build_panel.visible = false
 	_train_panel.visible = true
 	call_deferred("_pin_train_panel")
-	_train_title.text = "%s — train units" % btype.replace("_", " ").capitalize()
+	_train_title.text = "%s — train units" % CivData.type_display_name(btype)
 	var grid := _train_panel.get_node("VBoxContainer/TrainGrid")
 	for c in grid.get_children():
 		c.queue_free()
 	_train_buttons.clear()
 	for utype in allowed:
-		# Knights need Fortress+.
-		if utype == "knight" and _manager.get_age(_faction_id) < 1:
+		# Knights (and Spellblades, #297) need Fortress+.
+		if utype in ["knight", "spellblade"] and _manager.get_age(_faction_id) < 1:
 			continue
 		var btn := Button.new()
 		btn.text = _unit_button_text(utype)
 		btn.pressed.connect(_on_train_button.bind(utype))
 		grid.add_child(btn)
 		_train_buttons[utype] = btn
+	# Issue #297: techs live in the unique building's panel.
+	_tech_buttons.clear()
+	if is_unique_home:
+		for tech_id in CivData.tech_ids_for(civ.civ_id):
+			var tbtn := Button.new()
+			tbtn.text = _tech_button_text(tech_id)
+			tbtn.pressed.connect(_on_tech_button.bind(tech_id))
+			grid.add_child(tbtn)
+			_tech_buttons[tech_id] = tbtn
 	_refresh_train_buttons()
 
 
@@ -303,7 +327,7 @@ func _unit_button_text(utype: String) -> String:
 	for k in ["wood", "food", "gold", "stone"]:
 		if int(cost.get(k, 0)) > 0:
 			parts.append("%d %s" % [int(cost[k]), k.capitalize()])
-	return "%s\n%s" % [utype.replace("_", " ").capitalize(), ", ".join(parts)]
+	return "%s\n%s" % [CivData.type_display_name(utype), ", ".join(parts)]
 
 
 func _refresh_train_buttons() -> void:
@@ -314,6 +338,44 @@ func _refresh_train_buttons() -> void:
 		var btn: Button = _train_buttons[utype]
 		btn.disabled = not _manager.can_train(_faction_id, utype)
 		btn.text = _unit_button_text(utype)
+	for tech_id in _tech_buttons:
+		var tbtn: Button = _tech_buttons[tech_id]
+		var state := _manager.tech_state(_faction_id, tech_id)
+		var def := CivData.tech_def(tech_id)
+		tbtn.disabled = state != "" \
+			or not _manager.can_afford(_faction_id, def.get("cost", {}))
+		tbtn.text = _tech_button_text(tech_id)
+
+
+## Issue #297: tech button label — name, cost, state.
+func _tech_button_text(tech_id: String) -> String:
+	var def := CivData.tech_def(tech_id)
+	var state := ""
+	if _manager != null:
+		state = _manager.tech_state(_faction_id, tech_id)
+	if state == "done":
+		return "%s\nResearched" % str(def.get("name", tech_id))
+	if state == "researching":
+		return "%s\nResearching..." % str(def.get("name", tech_id))
+	var cost: Dictionary = def.get("cost", {})
+	var parts: Array = []
+	for k in ["wood", "food", "gold", "stone"]:
+		if int(cost.get(k, 0)) > 0:
+			parts.append("%d %s" % [int(cost[k]), k.capitalize()])
+	return "Research %s\n%s" % [str(def.get("name", tech_id)),
+		", ".join(parts)]
+
+
+func _on_tech_button(tech_id: String) -> void:
+	if _train_building == null or not is_instance_valid(_train_building):
+		hide_train_menu()
+		return
+	if multiplayer.is_server():
+		_train_building.rpc_research(tech_id)
+	else:
+		_train_building.rpc_id(NetworkManager.server_peer_id,
+			"rpc_research", tech_id)
+	_refresh_train_buttons()
 
 
 func _on_train_button(utype: String) -> void:

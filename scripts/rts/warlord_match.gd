@@ -27,6 +27,10 @@ const WARLORD_SETUP_TIMEOUT_MSEC := 15000
 const MATCH_SCENE_MENU := "res://scenes/ui/main_menu.tscn"
 const MATCH_SCENE_EDITOR := "res://scenes/rts/warlord_editor.tscn"
 const AI_CLASSES: Array[String] = ["warrior", "rogue", "mage"]
+## Issue #297 (F5): AI factions pick a civ randomly from the 4
+## (ruled §9.6); humans pick on the civ selection screen.
+const AI_CIVS: Array[String] = ["iron_vanguard", "shadow_covenant",
+	"arcane_dominion", "architect"]
 
 var _map: Dictionary = {}
 var _terrain: ZonesTerrain = null
@@ -50,6 +54,11 @@ var _setup_pending := false
 var _setup_wait_started_msec := 0
 var _setup_complete := false
 var _peer_classes: Dictionary = {}
+## Issue #297: civ picks travel the same handshake seam
+## (peer -> civ_id); the host's own pick is _local_civ_pick.
+var _peer_civs: Dictionary = {}
+var _local_civ_pick := ""
+var _civ_select: CivSelect = null
 var _human_factions: Array[int] = []
 var _match_started := false
 var _results_shown := false
@@ -110,19 +119,33 @@ func _ready() -> void:
 	if multiplayer.is_server():
 		_setup_pending = true
 		_setup_wait_started_msec = Time.get_ticks_msec()
-	else:
-		# Tell the host our class; the host answers with
-		# client_setup_warlord_match once factions are registered.
+	# Issue #297 (F5): civ selection screen at match setup. The
+	# pick is always free in standalone (ruled) — class/build
+	# never gate it. Setup waits for picks or the 15 s timeout
+	# (timeout defaults to the class-mapped civ).
+	_civ_select = CivSelect.new()
+	_civ_select.name = "CivSelect"
+	add_child(_civ_select)
+	_civ_select.civ_picked.connect(_on_civ_picked)
+
+
+## Issue #297: local civ pick confirmed — host stores it for
+## faction setup; clients send it down the class handshake seam.
+func _on_civ_picked(civ_id: String) -> void:
+	_local_civ_pick = civ_id
+	if not multiplayer.is_server():
+		var nm: Node = get_tree().root.get_node_or_null("NetworkManager")
 		var cls := "warrior"
 		if nm != null:
 			cls = str(nm.get("selected_class_id"))
-		rpc_id(NetworkManager.server_peer_id, "register_match_class", cls)
+		rpc_id(NetworkManager.server_peer_id, "register_match_class",
+			cls, civ_id)
 
 
 func _process(delta: float) -> void:
 	if _setup_pending and multiplayer.is_server():
 		var peers := multiplayer.get_peers()
-		var all_in := true
+		var all_in := _local_civ_pick != ""
 		for p in peers:
 			if not _peer_classes.has(p):
 				all_in = false
@@ -151,6 +174,8 @@ func _all_factions_dead() -> bool:
 func _do_faction_setup() -> void:
 	_setup_pending = false
 	_setup_complete = true
+	if _civ_select != null:
+		_civ_select.visible = false
 	var peers := multiplayer.get_peers()
 	peers.sort()
 	var humans: Array[int] = [1]
@@ -166,22 +191,28 @@ func _do_faction_setup() -> void:
 		var fid := i
 		var peer := -1
 		var cls := "warrior"
+		var civ_pick := ""
 		if i < human_count:
 			peer = humans[i]
 			if i == 0:
 				if nm != null:
 					cls = str(nm.get("selected_class_id"))
+				civ_pick = _local_civ_pick
 			else:
 				cls = str(_peer_classes.get(peer, "warrior"))
+				civ_pick = str(_peer_civs.get(peer, ""))
 			_human_factions.append(fid)
 		else:
-			cls = AI_CLASSES[_rng.randi() % AI_CLASSES.size()]
+			# Issue #297: AI civ random from the 4 (ruled §9.6).
+			civ_pick = AI_CIVS[_rng.randi() % AI_CIVS.size()]
+			cls = _class_from_civ(civ_pick)
 		# Registration follows the dungeon's register-then-place order
 		# (WarlordSetup.spawn_pos is order-dependent). The returned
 		# ring position is DISCARDED here: match bases sit at the
 		# map's starts (spec §3.4), not on the dungeon's flat ring.
+		# Issue #297: registration is pick-derived in standalone.
 		WarlordSetup.register_and_place(_rts_manager, fid, peer, cls,
-			WarlordSetup.map_scale_for(total))
+			WarlordSetup.map_scale_for(total), civ_pick)
 		if peer == -1:
 			var ai := AIWarlord.new()
 			ai.faction_id = fid
@@ -279,7 +310,7 @@ func _setup_local_presentation(local_faction: int) -> void:
 
 @rpc("any_peer", "call_local")
 func spawn_rts_base(faction_id: int, pos: Vector3, civ_id: String, building_id: int, villager_ids: Array) -> void:
-	var civ := CivData.for_class(_class_from_civ(civ_id))
+	var civ := CivData.for_civ_id(civ_id)
 	var th := RTSBuilding.new()
 	th.setup(faction_id, "town_hall", civ)
 	th.building_id = building_id
@@ -336,7 +367,10 @@ func rpc_start_construction(faction_id: int, btype: String, pos: Vector3, builde
 		var owner := int(_rts_manager.faction_peers.get(faction_id, -2))
 		if owner != sender and owner != -1:
 			return
-	var cost: Dictionary = RTSTuning.get_cost("building_costs", btype, RTSManager.BUILDING_COSTS.get(btype, {}))
+	# Issue #297: unique buildings civ-gated; discounted cost surface.
+	if not _rts_manager.can_construct(faction_id, btype):
+		return
+	var cost: Dictionary = _rts_manager.building_cost_for(faction_id, btype)
 	if cost.is_empty():
 		return
 	var age_req := 1 if btype in ["siege_workshop", "monastery"] else 0
@@ -469,22 +503,30 @@ func _class_from_civ(civ_id: String) -> String:
 			return "rogue"
 		"arcane_dominion":
 			return "mage"
+		"architect":
+			return "architect"
 	return "warrior"
 
 
 # --- Class handshake + late join ---
 
 @rpc("any_peer")
-func register_match_class(class_id: String) -> void:
+func register_match_class(class_id: String, civ_pick: String = "") -> void:
 	if not multiplayer.is_server():
 		return
 	var sender := multiplayer.get_remote_sender_id()
 	_peer_classes[sender] = class_id
+	# Issue #297: validate the pick against the civ vocabulary;
+	# an invalid/absent pick defaults to class-mapped at setup.
+	if CivData.ALL_CIV_IDS.has(civ_pick):
+		_peer_civs[sender] = civ_pick
 	if _setup_complete and _match_started:
-		_assign_late_joiner(sender, class_id)
+		_assign_late_joiner(sender, class_id,
+			str(_peer_civs.get(sender, "")))
 
 
-func _assign_late_joiner(peer: int, class_id: String) -> void:
+func _assign_late_joiner(peer: int, class_id: String,
+		civ_pick: String = "") -> void:
 	# A departed human's faction stands driverless: a late joiner
 	# reclaims it. Otherwise a fresh faction while starts remain.
 	for fid in _human_factions:
@@ -497,7 +539,7 @@ func _assign_late_joiner(peer: int, class_id: String) -> void:
 	if _rts_manager.factions.size() < _faction_count:
 		var fid := _rts_manager.factions.size()
 		WarlordSetup.register_and_place(_rts_manager, fid, peer, class_id,
-			WarlordSetup.map_scale_for(_faction_count))
+			WarlordSetup.map_scale_for(_faction_count), civ_pick)
 		_human_factions.append(fid)
 		var starts: Array = _map.get("starts", [])
 		if fid < starts.size():
@@ -519,7 +561,9 @@ func client_setup_warlord_match(my_faction: int, my_civ_id: String) -> void:
 	if multiplayer.get_remote_sender_id() != NetworkManager.server_peer_id:
 		return
 	var class_id := _class_from_civ(my_civ_id)
-	_rts_manager.register_faction(my_faction, multiplayer.get_unique_id(), class_id)
+	_rts_manager.register_faction(my_faction, multiplayer.get_unique_id(), class_id, my_civ_id)
+	if _civ_select != null:
+		_civ_select.visible = false
 	_setup_complete = true
 	_setup_local_presentation(my_faction)
 
@@ -540,6 +584,11 @@ func sync_warlord_state(target_peer: int) -> void:
 			int(res.get("wood", 0)), int(res.get("food", 0)),
 			int(res.get("gold", 0)), int(res.get("stone", 0)),
 			int(f.get("age", 0)))
+		# Issue #297: replay research state to the late joiner.
+		var techs: Dictionary = f.get("techs", {})
+		for tech_id in techs:
+			_rts_manager.rpc_id(target_peer, "client_sync_tech",
+				fi, tech_id, str(techs[tech_id]))
 	for u in get_tree().get_nodes_in_group("rts_units"):
 		var uciv: CivData = u.get("civ")
 		_rts_manager.rpc_id(target_peer, "client_spawn_unit",
@@ -577,7 +626,7 @@ func client_sync_warlord_faction(faction_id: int, peer_id: int, civ_id: String, 
 	if _rts_manager == null:
 		return
 	if not _rts_manager.factions.has(faction_id):
-		_rts_manager.register_faction(faction_id, peer_id, _class_from_civ(civ_id))
+		_rts_manager.register_faction(faction_id, peer_id, _class_from_civ(civ_id), civ_id)
 	var f: Dictionary = _rts_manager.factions[faction_id]
 	f["resources"] = {"wood": wood, "food": food, "gold": gold, "stone": stone}
 	f["age"] = age
