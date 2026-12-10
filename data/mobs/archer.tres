@@ -45,6 +45,13 @@ script = ExtResource("1")
 item = ExtResource("10")
 weight = 1.0
 
+[sub_resource type="Resource" id="DropEntry_proc"]
+script = ExtResource("1")
+item = ExtResource("5")
+weight = 1.0
+proc = true
+profile = "rogue"
+
 [resource]
 script = ExtResource("2")
 id = "archer"
@@ -56,7 +63,7 @@ attack_range = 14.0
 attack_cooldown = 2.2
 xp_reward = 22
 drop_chance = 0.4
-drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6")]
+drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6"), SubResource("DropEntry_proc")]
 frames = [ExtResource("3")]
 shoot_frames = [ExtResource("11"), ExtResource("12"), ExtResource("13"), ExtResource("14"), ExtResource("15")]
 loot_luck = 1.0

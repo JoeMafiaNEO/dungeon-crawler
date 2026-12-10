@@ -60,6 +60,16 @@ var _phb_img_h: int = 22
 var damage := 10.0
 var attack_cooldown := 0.5
 var move_speed := 5.0
+## Issue #292 P8: mob-modifier status on the player —
+## Venomous/Ember DoT and Frostbound slow, delivered by
+## rpc_id to this player's authority peer and ticked there
+## through take_damage (breather gates apply).
+var _poison_t := 0.0
+var _poison_dps := 0.0
+var _poison_src := ""
+var _poison_tick := 0.0
+var _slow_t := 0.0
+var _slow_mult := 1.0
 var attack_range := 2.8
 var xp_mult := 1.0
 # Every carried item applies its bonuses and multipliers. Death wipes them all.
@@ -98,7 +108,29 @@ var special_cooldown_mult := 1.0
 
 ## Ability cooldown multiplier from the equipped special (apex_warden_sigil).
 func cooldown_mult() -> float:
-	return special_cooldown_mult
+	# Issue #284: cooldown-family affixes fold here (the
+	# equipped records replicate, so server gates read the
+	# same value). Infinite Engine = no cooldowns (P1 form;
+	# the threaded chain system is P2).
+	var agg := _proc_aggregate()
+	if float(agg.get("channel:no_cooldown", 0.0)) > 0.0:
+		return 0.0
+	return special_cooldown_mult * (1.0 - float(agg.get("channel:cooldown", 0.0)))
+
+
+## Issue #284: aggregate of this player's equipped proc
+## records (same-affix diminishing, different multiply).
+func _proc_aggregate() -> Dictionary:
+	if equipped_proc.is_empty():
+		return {}
+	return ProcItems.aggregate(equipped_proc.values())
+
+
+## Issue #284 (spec §4): the player luck stat — tree
+## Wayfaring line + gear affixes. Lottery-chance only.
+func luck_stat() -> float:
+	return _tree_stat("luck") \
+		+ float(_proc_aggregate().get("channel:luck", 0.0))
 
 
 ## Issue #184: attack-speed multiplier, computed on read
@@ -398,6 +430,14 @@ var _viewmodel: Node3D
 ## Drives held props (own viewmodel + the third-person prop peers see)
 ## and the server-side rod validation (FishingDirector cast gate).
 var equipped_ids: Dictionary = {}
+## Issue #284 (procedural items P1, spec §2.7): equipped
+## procedural records by slot — what replicates for a proc
+## item (peers render/apply its procs from the record).
+## Authority derives it from inventory markers; replicas
+## receive it via push_snapshot.
+var equipped_proc: Dictionary = {}
+## Issue #284: on-move proc distance accumulator.
+var _proc_move_acc := 0.0
 var _held_prop: Node3D = null
 var _vm_base := Vector3(0.32, -0.34, -0.55)
 var _vm_base_rot := Vector3(0.15, -0.25, 0.1)
@@ -658,6 +698,27 @@ func _recalc_stats() -> void:
 		hp_m *= pow(item.health_mult, count)
 		spd_m *= pow(item.speed_mult, count)
 		xp_mult *= pow(item.xp_mult, count)
+	# Issue #284: equipped procedural affixes fold their
+	# passive channels (same-affix diminishing via aggregate).
+	# The authority rebuilds equipped_proc from the markers
+	# FIRST — _sync_equipped_ids runs at the end of this
+	# function, so folding off the stale copy would lag one
+	# recalc behind every equip change.
+	if is_multiplayer_authority():
+		var procs_now: Dictionary = {}
+		for entry in inventory:
+			var s_now := _entry_equipped_slot(entry)
+			if s_now != "":
+				var rec_now: Dictionary = entry.get("proc", {})
+				if not rec_now.is_empty():
+					procs_now[s_now] = rec_now
+		equipped_proc = procs_now
+	var pagg := _proc_aggregate()
+	damage += float(pagg.get("channel:damage", 0.0))
+	max_hp += float(pagg.get("channel:health", 0.0))
+	move_speed += float(pagg.get("channel:speed", 0.0))
+	hp_m *= 1.0 + float(pagg.get("channel:health_mult", 0.0))
+	xp_mult *= 1.0 + float(pagg.get("channel:xp", 0.0))
 	max_hp *= hp_m
 	# Apex relic (issue #5): equipped Boar Hide scales max HP.
 	max_hp *= special_hp_mult
@@ -712,12 +773,25 @@ func equipped_item(slot_name_str: String) -> ItemData:
 ## restore path stays in sync without its own bookkeeping.
 func _sync_equipped_ids() -> void:
 	var ids: Dictionary = {}
+	var procs: Dictionary = {}
 	for entry in inventory:
 		var s := _entry_equipped_slot(entry)
 		if s != "":
 			var it := entry.get("item") as ItemData
 			if it != null:
 				ids[s] = str(it.id)
+			# Issue #284: the equipped record replicates too.
+			var rec: Dictionary = entry.get("proc", {})
+			if not rec.is_empty():
+				procs[s] = rec
+	# Issue #284: only the authority rebuilds equipped_proc
+	# from its inventory — a replica's copy arrives over
+	# push_snapshot and its inventory is empty.
+	if is_multiplayer_authority() and procs != equipped_proc:
+		equipped_proc = procs
+		# Issue #287: the authority's equipped aura follows
+		# its equipped records (derived locally, zero wire).
+		ProcEffects.apply_equipped_aura(self, equipped_proc.values())
 	if ids != equipped_ids:
 		equipped_ids = ids
 		# Issue #126 Phase 1: rod-out cannot outlive the equipped rod —
@@ -3225,7 +3299,7 @@ func _activate_fan() -> void:
 		* _tree_mult("fan") * _tree_veil_mult()
 	# Unseen trait: first attack after veil/blink crits for 2x.
 	if unseen_crit_ready:
-		dmg *= 2.0
+		dmg *= 2.0 * proc_crit_bonus()
 		unseen_crit_ready = false
 	AudioManager.sfx("fan")
 	Effects.burst(get_parent(), global_position + Vector3(0, 1.0, 0), Color(0.8, 0.85, 0.9), 30, 7.0)
@@ -4155,6 +4229,9 @@ func _mp_peer_connected() -> bool:
 
 
 func _physics_process(delta: float) -> void:
+	# Issue #285: the per-frame proc-chain pump (server only
+	# inside; a no-op for clients and for terminal-only builds).
+	_pump_proc_chain()
 	# Issue #113 Phase 3: the server ticks repair channels on its own
 	# copies of player nodes (validity includes alive/not-downed).
 	# Issue #113 Phase 4: the server Smash cooldown ticks here too.
@@ -4190,6 +4267,7 @@ func _physics_process(delta: float) -> void:
 			_emit_snapshot(delta)
 		return
 	if is_multiplayer_authority():
+		_tick_variant_status(delta)
 		_tick_revive_channel(delta)
 		_tick_repair_channel(delta)
 		_tick_plant_hold(delta)
@@ -4218,6 +4296,15 @@ func _physics_process(delta: float) -> void:
 		if rod_out and _bobber_out and (ix != 0.0 or iz != 0.0):
 			set_bobber_out(false) # (also clears the bite mirror)
 			_director_request("request_cancel")
+		# Issue #284: on-move affix procs (momentum) — every
+		# 10 m travelled refreshes a short speed buff.
+		if (ix != 0.0 or iz != 0.0) and alive:
+			_proc_move_acc += move_speed * delta
+			if _proc_move_acc >= 10.0:
+				_proc_move_acc = 0.0
+				var mom := float(_proc_aggregate().get("momentum", 0.0))
+				if mom > 0.0:
+					proc_buff("speed", 1.0 + mom, 3.0)
 		# Cast charge accumulates while LMB is held in rod-out.
 		if _cast_charge >= 0.0:
 			_cast_charge = minf(1.0, _cast_charge + delta / 1.5)
@@ -4298,6 +4385,10 @@ func _physics_process(delta: float) -> void:
 			# Second Wind folds where move_speed is
 			# consumed — below 25% HP, +X% move speed.
 			var spd := _buff_mult("speed")
+			# Issue #292 P8: Frostbound slow folds at the
+			# move-speed read.
+			if _slow_t > 0.0:
+				spd *= _slow_mult
 			if hp < max_hp * 0.25:
 				spd *= 1.0 + _tree_behavior_pct(
 					"second_wind") / 100.0
@@ -4447,7 +4538,8 @@ func _do_attack() -> void:
 	var melee_dmg := damage * _buff_mult("damage") \
 		* _tree_skill_mod("basic_attack", "dmg_mult", 1.0)
 	if unseen_crit_ready:
-		melee_dmg *= 2.0
+		# Issue #284: the deadeye affix deepens crits.
+		melee_dmg *= 2.0 * proc_crit_bonus()
 		unseen_crit_ready = false
 		Effects.burst(get_parent(), global_position + Vector3(0, 1.2, 0), Color(1.0, 0.9, 0.4), 15, 4.0)
 	for node in get_tree().get_nodes_in_group("mobs"):
@@ -6726,6 +6818,464 @@ func _report_claim(claim_from: String, taken: int, tag: int = 0) -> void:
 		pk.rpc_id(NetworkManager.server_peer_id, "report_claim", taken, tag)
 
 
+## Issue #284 (procedural items P1): grant a server-rolled
+## procedural record from a claimed world drop. The record
+## arrives from the server's pickup node — a client can
+## never fabricate one here (pin iv). Never stacks.
+@rpc("any_peer", "call_local")
+func receive_proc_item(record: Dictionary, claim_from: String = "", claim_count: int = 0, claim_tag: int = 0) -> void:
+	if not is_multiplayer_authority():
+		return
+	var item := ItemDB.get_item(str(record.get("base", "")))
+	if item == null or str(record.get("kind", "")) != "proc":
+		_report_claim(claim_from, claim_count, claim_tag)
+		return
+	if inventory.size() >= INVENTORY_MAX:
+		if hud != null:
+			hud.toast("Inventory full! Press {inventory} to manage it.")
+		_report_claim(claim_from, 0, claim_tag)
+		return
+	inventory.append({"item": item, "count": 1, "equipped_slot": "",
+		"upgrade_level": 0, "proc": record.duplicate(true)})
+	_recalc_stats()
+	health_changed.emit(hp, max_hp)
+	var disp := ProcItems.name_for(record, item.display_name)
+	var rare := int(record.get("rarity", 0)) >= ItemData.Rarity.RARE \
+		or bool(record.get("lottery", false))
+	AudioManager.sfx("pickup", null, 1.0 + float(int(record.get("rarity", 0))) * 0.12)
+	if hud != null:
+		hud.toast("Picked up: %s  (I: inventory)" % disp)
+		hud.refresh_inventory(self)
+		hud.refresh_loadout(self)
+		if rare:
+			hud.toast("%s %s!" % [ItemData.rarity_name(
+				int(record.get("rarity", 0))).to_upper(), disp.to_upper()])
+	_report_claim(claim_from, claim_count, claim_tag)
+
+
+## Issue #284: display name for an inventory entry (the
+## generated name for procedural entries, base name else).
+static func entry_display_name(entry: Dictionary) -> String:
+	var item := entry.get("item") as ItemData
+	if item == null:
+		return "?"
+	var rec: Dictionary = entry.get("proc", {})
+	if not rec.is_empty():
+		return ProcItems.name_for(rec, item.display_name)
+	return item.display_name
+
+
+## Issue #284: on-hit affix procs — server-side (called from
+## Mob.take_damage against this player's server copy; the
+## equipped records replicate, so the aggregate is true).
+## Self-effects route to the authority peer.
+func proc_on_hit(mob: Node, dmg: float, attacker: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var agg := _proc_aggregate()
+	if agg.is_empty() or mob == null:
+		return
+	var ember := float(agg.get("ember", 0.0))
+	if ember > 0.0 and mob.has_method("apply_burn"):
+		mob.call("apply_burn", 2.0, ember, attacker)
+	var frost := float(agg.get("frostbite", 0.0))
+	if frost > 0.0 and mob.has_method("apply_slow"):
+		mob.call("apply_slow", 1.5, 1.0 - clampf(frost, 0.0, 0.9))
+	var shatter := float(agg.get("shatter", 0.0))
+	if shatter > 0.0 and mob.has_method("apply_slow"):
+		mob.call("apply_slow", 1.0, 1.0 - clampf(shatter, 0.0, 0.9))
+	var steal := float(agg.get("lifesteal", 0.0))
+	if steal > 0.0 and dmg > 0.0:
+		_proc_self_heal(attacker, dmg * steal)
+	# Issue #285: cascade affixes (stormcaller / overcharge /
+	# worldbreaker / shatter) resolve as a threaded chain, not
+	# as direct damage — the cap is the backstop, not the
+	# 0.6 s lightning gate (which is the mage special's).
+	if _chain_has_cascade(agg):
+		request_proc_chain(_chain_snapshot("hit", mob, dmg))
+
+
+## Issue #284: on-kill affix procs (server-side).
+func proc_on_kill(mob: Node, attacker: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var agg := _proc_aggregate()
+	if agg.is_empty():
+		return
+	var harvest := float(agg.get("soul_harvest", 0.0))
+	if harvest > 0.0:
+		_proc_self_heal(attacker, harvest)
+	var feast := float(agg.get("bloodfeast", 0.0))
+	if feast > 0.0:
+		_proc_self_heal(attacker, 10.0)
+		_proc_self_buff(attacker, "damage", 1.0 + feast, 5.0)
+	var exec := float(agg.get("executioner", 0.0))
+	if exec > 0.0:
+		_proc_self_buff(attacker, "damage", 1.0 + exec, 4.0)
+	# Issue #285: detonation resolves as a threaded chain
+	# (its damage can kill again) — not as direct damage.
+	if float(agg.get("detonation", 0.0)) > 0.0 and mob != null:
+		request_proc_chain(_chain_snapshot("kill", mob, 0.0))
+	# Issue #286 P3: Conversion resolves directly (a team flip,
+	# not damage) — it does not join the damage chain. Direct
+	# resolution matches soul_harvest/bloodfeast/executioner above.
+	var conv := float(agg.get("conversion", 0.0))
+	if conv > 0.0 and mob != null:
+		if randf() < conv:
+			_proc_convert_nearby(mob, attacker)
+
+
+## Issue #286 P3: Conversion (on-kill) — turn the nearest other
+## living hostile mob within CONVERT_SEARCH_RADIUS of the killed
+## mob to the killer's side. The killed mob itself is already
+## dead when proc_on_kill fires, so conversion never resurrects
+## it; the nearest survivor flips instead (nearest-other-mob
+## semantics). Server-side; the flip replicates via the mob's
+## snapshot mask. Chains are possible (a converted mob's kill
+## can roll Conversion again), bounded by the chance roll and
+## the 15 s conversion timer.
+func _proc_convert_nearby(mob: Node, attacker: int) -> void:
+	var best: Node = null
+	var best_d := Mob.CONVERT_SEARCH_RADIUS
+	for n in get_tree().get_nodes_in_group("mobs"):
+		if n == mob or n.get("alive") != true:
+			continue
+		if int(n.get("team")) != Mob.TEAM_HOSTILE:
+			continue
+		var d := (n as Node3D).global_position.distance_to(
+			(mob as Node3D).global_position)
+		if d < best_d:
+			best_d = d
+			best = n
+	if best != null and best.has_method("convert_to_side"):
+		best.call("convert_to_side", attacker)
+
+
+## Issue #285 (procedural items P2, spec §6): threaded
+## proc-chain state. The pattern is #264's, exactly (§1.6):
+## chain computation runs on a WorkerThreadPool task over a
+## detached snapshot; a per-frame pump publishes on the main
+## thread; effect application stays bounded on the main
+## thread. One chain computation in flight at a time per
+## originating peer; a newer chain is remembered and kicked
+## when the current one publishes (monotone).
+## Reap discipline (#253): query is_task_completed FIRST,
+## wait in the same breath, never touch the task ID again.
+const CHAIN_STALL_MSEC := 2000
+const CHAIN_LINKS_PER_FRAME := 8
+const _CHAIN_CASCADE := ["stormcaller", "overcharge",
+	"worldbreaker", "shatter", "detonation"]
+var _chain_task := -1
+var _chain_started_msec := 0
+var _chain_wanted := {}
+var _chain_worker: ProcChain = null
+var _chain_queue: Array = []
+## The last published chain's outcome (the suite asserts
+## on these; the last abandonment is visible, not silent).
+var _chain_last_abandoned := false
+var _chain_last_count := 0
+var _chain_last_capped := false
+## The last published chain's links (the suite asserts the
+## emergent combo fired end-to-end through these).
+var _chain_last_links: Array = []
+
+
+## True when the aggregate holds a cascade affix — the only
+## builds that ever spawn a chain task.
+func _chain_has_cascade(agg: Dictionary) -> bool:
+	for aid in _CHAIN_CASCADE:
+		if float(agg.get(aid, 0.0)) > 0.0:
+			return true
+	return false
+
+
+## Build the detached snapshot for one originating event:
+## the event, the affix aggregate, and the live mob list
+## (name / position / hp / slowed) at chain start.
+func _chain_snapshot(origin_kind: String, mob: Node,
+		dmg: float) -> Dictionary:
+	var mobs: Array = []
+	for n in get_tree().get_nodes_in_group("mobs"):
+		if n == null:
+			continue
+		# Node.get() takes one argument (Object.get) — the
+		# null-safe reads below are the Dictionary.get
+		# two-argument form's equivalent for live nodes.
+		var hp_v = n.get("hp")
+		var alive_v = n.get("alive")
+		var slow_v = n.get("_slow_t")
+		mobs.append({"name": str(n.name),
+			"pos": (n as Node3D).global_position,
+			"hp": float(hp_v) if hp_v != null else 0.0,
+			"alive": bool(alive_v) if alive_v != null else true,
+			"slowed": (float(slow_v) if slow_v != null else 0.0) > 0.0})
+	var origin := {"kind": origin_kind,
+		"mob": str(mob.name) if mob != null else "",
+		"pos": (mob as Node3D).global_position \
+			if mob != null else Vector3.ZERO,
+		"dmg": dmg, "by": ""}
+	return {"origin": origin, "affixes": _proc_aggregate(),
+		"mobs": mobs, "attacker": int(multiplayer.get_unique_id())}
+
+
+## Issue #285: request a chain resolution. Server-side only
+## — in MP the client-side chain is presentation only (the
+## applied effects replicate through the normal paths).
+func request_proc_chain(snapshot: Dictionary) -> void:
+	if not multiplayer.is_server():
+		return
+	if _chain_task != -1:
+		_chain_wanted = snapshot
+		return
+	_kick_chain(snapshot)
+
+
+func _kick_chain(snapshot: Dictionary) -> void:
+	var worker := ProcChain.new()
+	worker.snapshot = snapshot.duplicate(true)
+	_chain_worker = worker
+	_chain_started_msec = Time.get_ticks_msec()
+	_chain_task = WorkerThreadPool.add_task(
+		Callable(worker, "work"), false, "proc chain")
+
+
+## Issue #285: the per-frame chain pump (main thread only).
+## Reap order is the #253 discipline; a stalled chain is
+## abandoned (its remaining links simply do not fire) rather
+## than trapping the player — the #264 bundle_stalled shape.
+func _pump_proc_chain() -> void:
+	if not multiplayer.is_server():
+		return
+	if _chain_task == -1:
+		if not _chain_wanted.is_empty():
+			var snap: Dictionary = _chain_wanted
+			_chain_wanted = {}
+			_kick_chain(snap)
+		_apply_chain_queue()
+		return
+	if Time.get_ticks_msec() - _chain_started_msec > CHAIN_STALL_MSEC:
+		# Abandoned: drop the task id (never touched again)
+		# and let the newer remembered chain kick next pump.
+		_chain_task = -1
+		_chain_worker = null
+		_chain_last_abandoned = true
+		return
+	if not WorkerThreadPool.is_task_completed(_chain_task):
+		return
+	WorkerThreadPool.wait_for_task_completion(_chain_task)
+	_chain_task = -1
+	var res: Dictionary = {}
+	if _chain_worker != null:
+		res = _chain_worker.result
+	_chain_worker = null
+	if not res.is_empty():
+		_chain_last_count = int(res.get("count", 0))
+		_chain_last_capped = bool(res.get("stopped_at_cap", false))
+		_chain_last_links = (res.get("links", []) as Array).duplicate()
+		for link in res.get("links", []):
+			_chain_queue.append(link)
+	if not _chain_wanted.is_empty():
+		var snap2: Dictionary = _chain_wanted
+		_chain_wanted = {}
+		_kick_chain(snap2)
+	_apply_chain_queue()
+
+
+## Bounded application (#273 discipline): at most
+## CHAIN_LINKS_PER_FRAME links per pump.
+func _apply_chain_queue() -> void:
+	var n := 0
+	while n < CHAIN_LINKS_PER_FRAME and not _chain_queue.is_empty():
+		_apply_chain_link(_chain_queue.pop_front() as Dictionary)
+		n += 1
+
+
+func _chain_mob_named(mob_name: String) -> Node:
+	for node in get_tree().get_nodes_in_group("mobs"):
+		if node.name == mob_name:
+			return node
+	return null
+
+
+## Apply one published link on the main thread.
+func _apply_chain_link(link: Dictionary) -> void:
+	var kind := str(link.get("kind", ""))
+	if kind == "damage":
+		var target := _chain_mob_named(str(link.get("target", "")))
+		if target == null or target.get("alive") != true:
+			return
+		# Chain-applied damage is proc damage: it must not
+		# re-originate procs live (the resolver already
+		# computed the cascade — live re-firing would
+		# double-apply and defeat the cap).
+		target.set("_chain_link_damage", true)
+		target.call("take_damage", float(link.get("amount", 0.0)),
+			int(multiplayer.get_unique_id()),
+			link.get("pos", Vector3.ZERO))
+		target.set("_chain_link_damage", false)
+	elif kind == "heal":
+		_proc_self_heal(int(multiplayer.get_unique_id()),
+			float(link.get("amount", 0.0)))
+	elif kind == "buff":
+		_proc_self_buff(int(multiplayer.get_unique_id()),
+			str(link.get("stat", "damage")),
+			float(link.get("mult", 1.0)),
+			float(link.get("dur", 0.0)))
+	elif kind == "refund":
+		_chain_refund_special()
+
+
+## Issue #285 (the chain's Refund step): reset the
+## attacker's shortest-remaining special cooldown to 0.
+func _chain_refund_special() -> void:
+	if not is_multiplayer_authority():
+		return
+	var best_key := ""
+	var best_cd := INF
+	for key in ability_cds:
+		var cd := float(ability_cds[key])
+		if cd > 0.0 and cd < best_cd:
+			best_cd = cd
+			best_key = key
+	if best_key != "":
+		ability_cds[best_key] = 0.0
+
+
+func _proc_self_heal(attacker: int, amount: float) -> void:
+	if attacker == int(multiplayer.get_unique_id()):
+		proc_heal(amount)
+	else:
+		rpc_id(attacker, "proc_heal", amount)
+
+
+@rpc("any_peer", "call_local")
+func proc_heal(amount: float) -> void:
+	if not is_multiplayer_authority():
+		return
+	heal(amount)
+
+
+func _proc_self_buff(attacker: int, stat: String, mult: float, dur: float) -> void:
+	if attacker == int(multiplayer.get_unique_id()):
+		proc_buff(stat, mult, dur)
+	else:
+		rpc_id(attacker, "proc_buff", stat, mult, dur)
+
+
+@rpc("any_peer", "call_local")
+func proc_buff(stat: String, mult: float, dur: float) -> void:
+	if not is_multiplayer_authority():
+		return
+	if not _buffs.has(stat):
+		_buffs[stat] = {"mult": 1.0, "until": 0.0}
+	_buffs[stat]["mult"] = mult
+	_buffs[stat]["until"] = Time.get_ticks_msec() / 1000.0 + dur
+
+
+## Issue #284: when-hit affix procs — authority-side (called
+## from take_damage). Returns the possibly-modified amount;
+## mirror_image can negate outright (returns 0). Thorns
+## reflects server-side by mob name (deterministic names).
+func proc_when_hit(amount: float, attacker_name: String) -> float:
+	var agg := _proc_aggregate()
+	if agg.is_empty():
+		return amount
+	var skin := float(agg.get("bulwark_skin", 0.0))
+	if skin > 0.0:
+		amount *= 1.0 - clampf(skin, 0.0, 0.75)
+	var mirror := float(agg.get("mirror_image", 0.0))
+	if mirror > 0.0 and randf() < clampf(mirror, 0.0, 0.9):
+		return 0.0
+	var thorns := float(agg.get("thorns", 0.0))
+	if thorns > 0.0 and attacker_name != "" and amount > 0.0:
+		if multiplayer.is_server():
+			srv_thorns(attacker_name, amount * thorns,
+				int(multiplayer.get_unique_id()))
+		else:
+			rpc_id(NetworkManager.server_peer_id, "srv_thorns",
+				attacker_name, amount * thorns,
+				int(multiplayer.get_unique_id()))
+	return amount
+
+
+@rpc("any_peer", "call_local")
+func srv_thorns(mob_name: String, dmg: float, attacker: int) -> void:
+	if not multiplayer.is_server():
+		return
+	for n in get_tree().get_nodes_in_group("mobs"):
+		if n.name == mob_name and n.get("alive") == true:
+			n.call("take_damage", dmg, attacker, global_position)
+			return
+
+
+## Issue #284: crit bonus from the deadeye affix (the
+## unseen-crit site multiplies by this).
+func proc_crit_bonus() -> float:
+	return 1.0 + float(_proc_aggregate().get("deadeye", 0.0))
+
+
+## Issue #284: lottery items owned anywhere (inventory +
+## equipped — the reroll risk input, ruling 10).
+func owned_lottery_count() -> int:
+	var n := 0
+	for entry in inventory:
+		var rec: Dictionary = entry.get("proc", {})
+		if bool(rec.get("lottery", false)):
+			n += 1
+	return n
+
+
+## Issue #284: the last reroll outcome line (the loud
+## announcement the HUD showed; the suite asserts on it).
+var last_reroll_announce := ""
+
+
+## Issue #284 (spec §5): reroll a lottery item. Odds from
+## the owned count, gold cost by rarity — both computed
+## here and shown by the HUD confirm before this is called.
+## Destruction is loud: toast + announce + the entry goes.
+## Returns {ok, destroyed, reason}.
+func reroll_proc_item(index: int, swap: bool) -> Dictionary:
+	if not is_multiplayer_authority():
+		return {"ok": false, "reason": "not_authority"}
+	if index < 0 or index >= inventory.size():
+		return {"ok": false, "reason": "no_item"}
+	var entry: Dictionary = inventory[index]
+	var rec: Dictionary = entry.get("proc", {})
+	if rec.is_empty() or not bool(rec.get("lottery", false)):
+		return {"ok": false, "reason": "not_lottery"}
+	var cost := ProcItems.reroll_cost(int(rec.get("rarity", 0)), swap)
+	if supermarket_cash < cost:
+		return {"ok": false, "reason": "no_gold"}
+	supermarket_cash -= cost
+	var odds := ProcItems.reroll_odds(owned_lottery_count())
+	var disp := entry_display_name(entry)
+	if randf() < odds:
+		# Destroyed — announced, never silent (Jesse's red line).
+		inventory.remove_at(index)
+		_recalc_stats()
+		last_reroll_announce = "REROLL FAILED — %s was destroyed! (%d%% risk)" % [
+			disp, int(round(odds * 100.0))]
+		if hud != null:
+			hud.show_toast(last_reroll_announce)
+			hud.refresh_inventory(self)
+			hud.refresh_loadout(self)
+		AudioManager.sfx("ui_error")
+		return {"ok": true, "destroyed": true}
+	var affixes: Array = rec.get("affixes", [])
+	if affixes.is_empty():
+		return {"ok": false, "reason": "no_affixes"}
+	var ai := randi() % affixes.size()
+	entry["proc"] = ProcItems.reroll_record(rec, ai, swap, randi())
+	_recalc_stats()
+	last_reroll_announce = "Rerolled: %s" % entry_display_name(entry)
+	if hud != null:
+		hud.show_toast(last_reroll_announce)
+		hud.refresh_inventory(self)
+		hud.refresh_loadout(self)
+	return {"ok": true, "destroyed": false}
+
+
 ## Pickup sound pitched by rarity. Returns true for rare+ finds (caller shows
 ## a special toast after the normal pickup message).
 func _pickup_feedback(item: ItemData) -> bool:
@@ -7034,6 +7584,40 @@ func _check_buff_expiry() -> void:
 				hud.toast("%s boost wore off." % stat.capitalize())
 
 
+## Issue #292 P8: Venomous/Ember DoT on the player. Authority
+## peer only (delivered by rpc_id); ticks through take_damage
+## so pause/inventory breathers and reductions apply.
+@rpc("any_peer", "call_local")
+func apply_poison(duration: float, dps: float, src_name: String = "") -> void:
+	if not is_multiplayer_authority() or not alive:
+		return
+	_poison_t = maxf(_poison_t, duration)
+	_poison_dps = maxf(_poison_dps, dps)
+	_poison_src = src_name
+
+
+## Issue #292 P8: Frostbound slow on the player.
+@rpc("any_peer", "call_local")
+func apply_slow(duration: float, mult: float) -> void:
+	if not is_multiplayer_authority() or not alive:
+		return
+	_slow_t = maxf(_slow_t, duration)
+	_slow_mult = minf(_slow_mult, clampf(mult, 0.0, 1.0))
+
+
+func _tick_variant_status(delta: float) -> void:
+	if _slow_t > 0.0:
+		_slow_t -= delta
+		if _slow_t <= 0.0:
+			_slow_mult = 1.0
+	if _poison_t > 0.0 and alive:
+		_poison_t -= delta
+		_poison_tick += delta
+		while _poison_tick >= 0.5:
+			_poison_tick -= 0.5
+			take_damage(_poison_dps * 0.5, _poison_src)
+
+
 @rpc("any_peer", "call_local")
 func take_damage(amount: float, attacker_name: String = "") -> void:
 	if not is_multiplayer_authority():
@@ -7076,6 +7660,11 @@ func take_damage(amount: float, attacker_name: String = "") -> void:
 				break
 	# Barnacle Bulwark (issue #102): wave-counted damage reduction.
 	amount *= _buff_mult("defense")
+	# Issue #284: when-hit affix procs (bulwark skin,
+	# mirror image, thorns) — authority-side.
+	amount = proc_when_hit(amount, attacker_name)
+	if amount <= 0.0:
+		return
 	# Remember who hit us so the death screen can name the killer.
 	if not attacker_name.is_empty():
 		run_death_cause = attacker_name
@@ -7603,9 +8192,16 @@ func get_state() -> Dictionary:
 			# Issue #104 Phase 1: persist the equip marker as "slot".
 			# Issue #113 Phase 1: persist the stack's upgrade level
 			# (additive known key; old saves without it read as 0).
-			inv.append({"id": item.id, "count": int(entry["count"]),
+			var saved := {"id": item.id, "count": int(entry["count"]),
 				"slot": _entry_equipped_slot(entry),
-				"upgrade_level": int(entry.get("upgrade_level", 0))})
+				"upgrade_level": int(entry.get("upgrade_level", 0))}
+			# Issue #284: a procedural entry carries its record
+			# under an additive "proc" key — handmade entries
+			# stay byte-identical to today (pin ii).
+			var rec: Dictionary = entry.get("proc", {})
+			if not rec.is_empty():
+				saved["proc"] = rec.duplicate(true)
+			inv.append(saved)
 	var state := {
 		"level": level,
 		"xp": xp,
@@ -7740,10 +8336,17 @@ func apply_state(s: Dictionary) -> void:
 						and not claimed.has(want):
 					marker = want
 					claimed[want] = true
-			inventory.append({"item": item, "count": maxi(1, int(e.get("count", 1))),
+			var restored := {"item": item, "count": maxi(1, int(e.get("count", 1))),
 				"equipped_slot": marker,
 				# Issue #113 Phase 1: upgrade level (absent in old saves = 0).
-				"upgrade_level": clampi(int(e.get("upgrade_level", 0)), 0, UPGRADE_LEVEL_CAP)})
+				"upgrade_level": clampi(int(e.get("upgrade_level", 0)), 0, UPGRADE_LEVEL_CAP)}
+			# Issue #284: restore the procedural record (never
+			# stacks — count pinned to 1).
+			var rec: Dictionary = e.get("proc", {})
+			if rec is Dictionary and str(rec.get("kind", "")) == "proc":
+				restored["proc"] = rec.duplicate(true)
+				restored["count"] = 1
+			inventory.append(restored)
 		else:
 			# Issue #111 minor 1: the id no longer resolves (item removed
 			# or renamed between versions, DLC absent). The stack is
@@ -7859,7 +8462,7 @@ func _emit_snapshot(delta: float) -> void:
 		# Issue #133: never fire into a dead peer (the Oct 14 spam
 		# site — 10 Hz of not-connected errors after the host died).
 		if _mp_peer_connected():
-			rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"))
+			rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"), equipped_proc)
 
 
 ## Issue #164 (parts A + C): a puppet's presentation follows its
@@ -7883,7 +8486,7 @@ func _refresh_puppet_presentation() -> void:
 
 
 @rpc("any_peer", "call_local", "unreliable")
-func push_snapshot(pos: Vector3, hp_v: float, lvl: int, alive_v: bool, yaw_v: float, eq_ids: Dictionary = {}, rod_out_v: bool = false, max_hp_v: float = 0.0, downed_v: bool = false, pool_frac_v: float = 0.0, atk_spd_v: float = 0.0) -> void:
+func push_snapshot(pos: Vector3, hp_v: float, lvl: int, alive_v: bool, yaw_v: float, eq_ids: Dictionary = {}, rod_out_v: bool = false, max_hp_v: float = 0.0, downed_v: bool = false, pool_frac_v: float = 0.0, atk_spd_v: float = 0.0, eq_proc: Dictionary = {}) -> void:
 	if is_multiplayer_authority():
 		return
 	_remote_pos = pos
@@ -7922,6 +8525,12 @@ func push_snapshot(pos: Vector3, hp_v: float, lvl: int, alive_v: bool, yaw_v: fl
 	if eq_ids != equipped_ids:
 		equipped_ids = eq_ids.duplicate()
 		_refresh_held_props()
+	# Issue #284: equipped proc records ride the snapshot.
+	if eq_proc != equipped_proc:
+		equipped_proc = eq_proc.duplicate(true)
+		# Issue #287: a puppet's equipped aura follows the
+		# records its owner claims (derived locally, zero wire).
+		ProcEffects.apply_equipped_aura(self, equipped_proc.values())
 	if rod_out_v != rod_out:
 		rod_out = rod_out_v
 		_refresh_held_props()

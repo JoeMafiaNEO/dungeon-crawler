@@ -348,6 +348,37 @@ static func attempt_elapsed_seconds(now_msec: int) -> int:
 	return int((now_msec - attempt_start_msec) / 1000)
 
 
+## Issue #291: the boss-kill timer — server-only state in
+## the attempt timer's shape. Stamped when a theme boss
+## spawns (final wave or apex arena), read at its death
+## for the fastest_boss_kill board; cleared on street
+## entry, building exit, and continue (the attempt
+## lifecycle), so a stale stamp never posts.
+static var boss_spawn_msec := 0
+static var boss_is_apex := false
+
+
+## Start (or restart) the boss clock at a boss spawn.
+static func boss_timer_begin(now_msec: int, apex: bool) -> void:
+	boss_spawn_msec = now_msec
+	boss_is_apex = apex
+
+
+## Abandon the boss clock with no post.
+static func boss_timer_clear() -> void:
+	boss_spawn_msec = 0
+	boss_is_apex = false
+
+
+## Seconds since the boss spawned, read against an
+## injected clock (the seam the #291 pins drive); -1 when
+## no boss is timed.
+static func boss_elapsed_seconds(now_msec: int) -> int:
+	if boss_spawn_msec == 0:
+		return -1
+	return int((now_msec - boss_spawn_msec) / 1000)
+
+
 static func floor_active() -> bool:
 	return floor_key != ""
 
@@ -1064,6 +1095,12 @@ enum WaveState { INTERMISSION, ACTIVE, CLEARED }
 
 var theme: LevelTheme
 var level_number := 1
+## Issue #293: the current building's floor count, stamped
+## in _ready from the building record (0 = not in a
+## building). The variant ctx's true-top read compares
+## floor_index against it — mini-bosses seat on the actual
+## top floor, not a depth approximation.
+var building_floors := 0
 ## Issue #202 (the P3 interface): _build_environment publishes its
 ## products here — the WorldEnvironment node (also findable by its
 ## stable name "WorldEnvironment") and the Environment resource
@@ -1318,6 +1355,7 @@ func _ready() -> void:
 		# game's ordinary level machinery, un-forked: same
 		# layout, waves, objectives and loot.
 		var frec := Act2FloorGen.record_for(floor_key, home_anchor)
+		building_floors = int(frec.get("floors", 0))
 		theme = Act2FloorGen.theme_for(frec, floor_index,
 			danger_index(),
 			Act2FloorGen.is_home_key(floor_key, home_anchor))
@@ -1652,6 +1690,12 @@ func _register_class_as(sender: int, class_id: String, steam_id: int = 0) -> voi
 		# Warlord: reclaim their faction from AI control.
 		if is_warlord:
 			_reclaim_faction(sender, int(roster_entry.get("rts_faction", -1)))
+	if roster_entry.is_empty():
+		# Issue #290 (spec §10): a fresh-run joiner (no roster
+		# seat) brings their mode-independent character record
+		# through the validated submission. A roster seat's
+		# saved state already IS that player's build.
+		rpc_id(sender, "rpc_request_character_record")
 
 
 ## Issue #206 (spec section 4.4): converge Deep Tree owned
@@ -1847,7 +1891,12 @@ func request_state() -> void:
 	for m in $Mobs.get_children():
 		var mob := m as Mob
 		if mob != null and mob.alive:
-			rpc_id(sender, "spawn_mob", mob.mob_id, mob.data.id, mob.position, mob.hp_scale, mob.dmg_scale, mob.is_elite, mob.reward_scale)
+			# Issue #292 P8: the replay carries the full variant
+			# record AND is_champion (the pre-existing omission,
+			# fixed here) — a late joiner renders the same
+			# variant + champion tell as the host (pin ii). The
+			# snapshot still carries no variant identity.
+			rpc_id(sender, "spawn_mob", mob.mob_id, mob.data.id, mob.position, mob.hp_scale, mob.dmg_scale, mob.is_elite, mob.reward_scale, mob.is_champion, mob.variant)
 	for p in $Pickups.get_children():
 		var pickup := p as ItemPickup
 		if pickup != null and not pickup.claimed:
@@ -1988,6 +2037,32 @@ func _do_spawn(peer_id: int, class_id: String, pos: Vector3, steam_id: int = 0) 
 		if not saved_player_state.is_empty():
 			p.apply_state(saved_player_state)
 			saved_player_state = {}
+		elif multiplayer.is_server() and _active_roster().is_empty() \
+				and not (multiplayer.has_multiplayer_peer() \
+					and NetworkManager.host_fresh_builds_only):
+			# Issue #290 (spec §10): a fresh run of this class
+			# starts from the one character record — the build
+			# is mode-independent (solo, or an MP host whose
+			# lobby allows ported builds). Guests bring theirs
+			# through the validated submission instead. The
+			# ported flag (#291) is authoritative at a fresh
+			# spawn: an MP host porting an earned build flags
+			# the session; solo never does.
+			var record := SaveManager.load_character_record(class_id)
+			var ported := false
+			if not record.is_empty() and bool(CharacterRecord \
+					.validate_build(record, class_id).get("ok", false)):
+				p.apply_state(CharacterRecord.merge_build(
+					p.get_state(), record))
+				ported = multiplayer.has_multiplayer_peer() \
+					and not CharacterRecord.is_fresh(record)
+			_set_local_build_ported(ported)
+		else:
+			# Fresh spawn that cannot port here (a guest
+			# pre-submission, a fresh-builds-only host): the
+			# session starts unflagged; a guest's accepted
+			# submission sets it.
+			_set_local_build_ported(false)
 		# Issue #4 Phase 2: collections are permanent account meta — merge the
 		# profile copy on every spawn so cross-run unlocks survive new runs,
 		# level transitions and rejoins. Union, never a downgrade.
@@ -2252,6 +2327,7 @@ func _process(delta: float) -> void:
 		else:
 			_process_waves(delta)
 			_check_apex_boss_kill()
+			_check_boss_kill_time()
 	if _local_hud != null:
 		_local_hud.set_wave(wave_info)
 		if is_supermarket:
@@ -2307,7 +2383,7 @@ func _spawn_market_mob() -> void:
 	_mob_id += 1
 	var hp_scale := _hp_scale()
 	var dmg_scale := _danger_mult() * NetworkManager.host_difficulty
-	rpc("spawn_mob", _mob_id, data.id, pos, hp_scale, dmg_scale, elite and not data.is_boss, _danger_mult(), champion and not data.is_boss)
+	rpc("spawn_mob", _mob_id, data.id, pos, hp_scale, dmg_scale, elite and not data.is_boss, _danger_mult(), champion and not data.is_boss, _roll_variant(data, elite, champion))
 
 
 func _spawn_market_loot() -> void:
@@ -3352,7 +3428,7 @@ func _process_waves(delta: float) -> void:
 				var tier := int(pick.get("tier", 1 if bool(pick.get("elite", false)) else 0))
 				var elite := tier >= 1 and not data.is_boss
 				var champion := tier >= 2 and not data.is_boss
-				rpc("spawn_mob", _mob_id, data.id, _random_mob_pos(), hp_scale, dmg_scale, elite, _danger_mult(), champion)
+				rpc("spawn_mob", _mob_id, data.id, _random_mob_pos(), hp_scale, dmg_scale, elite, _danger_mult(), champion, _roll_variant(data, elite, champion))
 			# Issue #27: count ALIVE mobs, not raw $Mobs children — a lingering
 			# non-mob child (or dead mob awaiting free) must not stall the wave.
 			if mobs_to_spawn <= 0:
@@ -3461,6 +3537,40 @@ func _check_apex_boss_kill() -> void:
 		if theme.boss_id != "":
 			rpc("record_apex_kill", theme.boss_id)
 		rpc("complete_level_objective")
+
+
+## Issue #291: fastest boss kill — the server death poll
+## beside the apex check, covering every theme boss. On
+## the timed boss's death the elapsed seconds broadcast;
+## every peer posts under its own account (the
+## announce_building_cleared shape).
+func _check_boss_kill_time() -> void:
+	if not multiplayer.is_server() or boss_spawn_msec == 0:
+		return
+	if _boss != null and is_instance_valid(_boss) \
+			and bool(_boss.get("alive")):
+		return
+	var secs := boss_elapsed_seconds(Time.get_ticks_msec())
+	var apex := boss_is_apex
+	boss_timer_clear()
+	if secs < 0:
+		return
+	rpc("announce_boss_killed", secs, apex,
+		maxi(1, multiplayer.get_peers().size() + 1),
+		danger_index())
+
+
+## Issue #291: a boss died; every peer posts the
+## server-authored kill time under its own account, the
+## ported flag stamped from its own build.
+@rpc("any_peer", "call_local")
+func announce_boss_killed(seconds: int, apex: bool,
+		party: int, danger: int) -> void:
+	if multiplayer.get_remote_sender_id() not in [0, 1]:
+		return
+	var post := Leaderboard.boss_kill_post(seconds, apex,
+		party, danger, Leaderboard.local_build_ported)
+	Leaderboard.upload_score(post[0], post[1], post[2])
 
 
 ## Each peer records the apex kill in their own profile + toast (server RPC).
@@ -3583,7 +3693,10 @@ func _mobs_alive() -> int:
 	var count := 0
 	for m in $Mobs.get_children():
 		var mob := m as Mob
-		if mob != null and mob.alive:
+		# Issue #286 P3: a converted mob is not hostile while
+		# alive, so it does not count toward room-clear; on
+		# revert it counts again.
+		if mob != null and mob.alive and mob.team == Mob.TEAM_HOSTILE:
 			count += 1
 	return count
 
@@ -3716,18 +3829,60 @@ func _pick_mob_type() -> MobData:
 	return _mob_data(type_id)
 
 
+## Issue #292 P8 (Amendment 1 §A2.1): server-roll a variant
+## record at the same decision point that computes
+## hp_scale/dmg_scale. The seed is server-allocated; clients
+## never roll — the record rides spawn_mob as data and applies
+## in Mob.setup() on every peer. Bosses roll neutral.
+func _roll_variant(data: MobData, elite: bool, champion: bool) -> Dictionary:
+	if data == null:
+		return {}
+	var tier := MobVariant.TIER_REGULAR
+	if data.is_boss:
+		tier = MobVariant.TIER_BOSS
+	elif champion:
+		tier = MobVariant.TIER_CHAMPION
+	elif elite:
+		tier = MobVariant.TIER_ELITE
+	return MobVariant.roll(_server_rng.randi(), data.id, tier, _variant_ctx())
+
+
+## Issue #292 P8 + #293 follow-up (§A2.4): the roll
+## context — the theme family from the ONE variant read
+## (LevelTheme.variant_family: the P5 building identity on
+## Act 2 floors, the authored flavor on Act 1 floors,
+## "" = unthemed), the top-floor gate for named
+## mini-bosses, and level depth. The top read is true
+## building-top identity now that P5 landed: the final
+## wave of an Act 1 floor, or the building's actual top
+## floor (floor_index == building_floors - 1).
+func _variant_ctx() -> Dictionary:
+	var family := ""
+	if theme != null:
+		family = theme.variant_family()
+	var top_floor := wave >= TOTAL_WAVES
+	if floor_active() and building_floors > 0 \
+			and floor_index >= building_floors - 1:
+		top_floor = true
+	return {"theme": family, "top_floor": top_floor, "level": level_number}
+
+
 @rpc("any_peer", "call_local")
-func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0, dmg_scale: float = 1.0, elite: bool = false, reward_scale: float = 1.0, champion: bool = false) -> void:
+func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0, dmg_scale: float = 1.0, elite: bool = false, reward_scale: float = 1.0, champion: bool = false, variant: Dictionary = {}) -> void:
 	var data := _mob_data(type_id)
 	if data == null:
 		return
 	var m := MobScene.instantiate() as Mob
 	m.name = "Mob_%d" % mob_id
-	m.setup(mob_id, data, hp_scale, dmg_scale, elite, reward_scale, champion)
+	m.setup(mob_id, data, hp_scale, dmg_scale, elite, reward_scale, champion, variant)
 	m.position = pos
 	$Mobs.add_child(m)
 	if data.is_boss:
 		_boss = m
+		# Issue #291: the server stamps the boss clock at
+		# spawn (every theme boss, final wave or apex).
+		if multiplayer.is_server():
+			boss_timer_begin(Time.get_ticks_msec(), is_apex)
 		rpc("announce_text", "WARNING: %s" % [data.boss_title])
 		if _local_hud != null:
 			_local_hud.show_boss_card(data.boss_title)
@@ -3739,9 +3894,9 @@ func spawn_mob(mob_id: int, type_id: String, pos: Vector3, hp_scale: float = 1.0
 ## Fires an enemy arrow on all peers. Each peer simulates its own copy;
 ## only the server applies damage (see EnemyArrow).
 @rpc("any_peer", "call_local")
-func spawn_arrow(origin: Vector3, dir: Vector3, damage: float, speed: float, shooter_name: String = "Goblin Archer") -> void:
+func spawn_arrow(origin: Vector3, dir: Vector3, damage: float, speed: float, shooter_name: String = "Goblin Archer", shooter_team: int = 0, shooter_attacker: int = 0, shooter_mob_id: int = 0) -> void:
 	var arrow := EnemyArrow.new()
-	arrow.setup(dir.normalized() * speed, damage)
+	arrow.setup(dir.normalized() * speed, damage, shooter_team, shooter_attacker, shooter_mob_id)
 	arrow.attacker_name = shooter_name
 	add_child(arrow)
 	arrow.global_position = origin
@@ -3927,7 +4082,7 @@ func server_spawn_mob(type_id: String, pos: Vector3, force_elite: bool = false) 
 	_mob_id += 1
 	var data := _mob_data(type_id)
 	var elite := data != null and not data.is_boss and (force_elite or randf() < 0.10)
-	rpc("spawn_mob", _mob_id, type_id, pos, _danger_mult() * NetworkManager.host_difficulty, _danger_mult() * NetworkManager.host_difficulty, elite, _danger_mult())
+	rpc("spawn_mob", _mob_id, type_id, pos, _danger_mult() * NetworkManager.host_difficulty, _danger_mult() * NetworkManager.host_difficulty, elite, _danger_mult(), false, _roll_variant(data, elite, false))
 
 
 ## Random floor position in the arena (apex Horror phaseshift teleports).
@@ -4000,6 +4155,42 @@ func _alloc_spawn_pickup(item_id: String, pos: Vector3, value_mult: float, count
 	if not multiplayer.is_server():
 		return
 	rpc("spawn_pickup", item_id, pos, value_mult, count, _alloc_pickup_id())
+
+
+## Issue #284 (procedural items P1): the proc twin of
+## spawn_pickup_allocated — the server-rolled record rides
+## the same allocated-id door. Records are created only by
+## the server's drop roll; clients receive them as data.
+func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+	if _is_server_authority():
+		rpc("spawn_proc_pickup", record, pos, value_mult, _alloc_pickup_id())
+	else:
+		rpc_id(NetworkManager.server_peer_id, "_alloc_spawn_proc_pickup", record, pos, value_mult)
+
+
+@rpc("any_peer")
+func _alloc_spawn_proc_pickup(record: Dictionary, pos: Vector3, value_mult: float) -> void:
+	if not multiplayer.is_server():
+		return
+	rpc("spawn_proc_pickup", record, pos, value_mult, _alloc_pickup_id())
+
+
+@rpc("any_peer", "call_local")
+func spawn_proc_pickup(record: Dictionary, pos: Vector3, value_mult: float = 1.0, pickup_id: int = 0) -> void:
+	var item := ItemDB.get_item(str(record.get("base", "")))
+	if item == null:
+		return
+	if value_mult != 1.0 and item.sell_value > 0:
+		item = item.duplicate() as ItemData
+		item.sell_value = roundi(float(item.sell_value) * value_mult)
+	var pickup := PickupScene.instantiate() as ItemPickup
+	pickup.name = "Pickup_%d" % pickup_id
+	pickup.pickup_id = pickup_id
+	pickup.value_mult = value_mult
+	pickup.count = 1
+	pickup.setup_proc(record, item)
+	pickup.position = pos
+	$Pickups.add_child(pickup)
 
 
 ## Issue #159: the key twin of spawn_pickup_allocated (keys share the
@@ -4331,6 +4522,7 @@ func sync_floor_cleared(key: String, f: int) -> void:
 				"seconds": secs, "details": details}
 			attempt_clear()
 			rpc("announce_building_cleared", key, secs, details)
+	var counted_before := buildings_cleared
 	var rec := Act2FloorGen.record_for(key, home_anchor)
 	var floors := int(rec.get("floors", 0))
 	if floors > 0 and Act2FloorGen.lowest_uncleared(mask, floors) \
@@ -4348,6 +4540,10 @@ func sync_floor_cleared(key: String, f: int) -> void:
 		run["act2"] = act2_record()
 		run["world_time"] = world_time
 		SaveManager.save_run(run, mode, slot)
+	# Issue #291: the count moved and is persisted — every
+	# peer posts its own most-buildings figure.
+	if buildings_cleared > counted_before:
+		rpc("post_buildings_count")
 
 
 ## Issue #209 section 3: a building attempt completed.
@@ -4362,9 +4558,29 @@ func announce_building_cleared(key: String, seconds: int,
 	if multiplayer.get_remote_sender_id() not in [0, 1]:
 		return
 	var board := Leaderboard.board_name_for(key)
-	Leaderboard.upload_building(board, seconds, details)
+	# Issue #291: the per-building board and the aggregate
+	# fastest board post together, the ported flag stamped
+	# from this peer's own build.
+	for post in Leaderboard.building_clear_posts(board,
+			seconds, details, Leaderboard.local_build_ported):
+		Leaderboard.upload_score(post[0], post[1], post[2])
 	announce_text("Building cleared in "
 		+ Leaderboard.format_score(board, seconds), "clear")
+
+
+## Issue #291: the buildings-cleared count moved; every
+## peer posts its own figure (the menu's max across
+## revealed saves) under its own account.
+@rpc("any_peer", "call_local")
+func post_buildings_count() -> void:
+	if multiplayer.get_remote_sender_id() not in [0, 1]:
+		return
+	var count := SaveManager.max_buildings_cleared()
+	if count < 0:
+		return
+	var post := Leaderboard.buildings_count_post(count,
+		Leaderboard.local_build_ported)
+	Leaderboard.upload_score(post[0], post[1], post[2])
 
 
 ## Server-origin, idempotent (the #135 discipline): a forged or
@@ -5929,6 +6145,119 @@ func rpc_submit_save_state(state: Dictionary, slot_index: int) -> void:
 		if int(_save_roster[i].get("steam_id", 0)) == sid:
 			_save_roster.remove_at(i)
 	_save_roster.append(bound)
+
+
+## Issue #290 (procedural items P6, spec §10): build
+## portability. A fresh-run joiner (no roster seat) brings
+## their mode-independent character record through the
+## save-state protocol shape: the server requests it, the
+## client submits it, the server binds it to the sender's
+## identity and validates it by regeneration. A build the
+## server cannot regenerate does not enter; a
+## "fresh builds only" lobby refuses a ported build with a
+## named message (the player stays, playing fresh).
+const FRESH_BUILDS_MSG := "This lobby requires fresh builds only — a ported build can't join."
+const BUILD_VERIFY_MSG := "Your build could not be verified and can't join this game."
+## One sender = one record: peers whose submission was
+## already decided (applied or refused).
+var _character_decided: Dictionary = {}
+
+
+## Issue #291 seam: mark this session's local build as
+## ported for the leaderboard details payload. Defensive —
+## the var lands with P7; until then this is a no-op.
+func _set_local_build_ported(value: bool) -> void:
+	var lb := get_node_or_null("/root/Leaderboard")
+	if lb != null and "local_build_ported" in lb:
+		lb.set("local_build_ported", value)
+
+
+## Server -> joiner: bring your character record.
+@rpc("any_peer", "call_local")
+func rpc_request_character_record() -> void:
+	if multiplayer.is_server():
+		return
+	var record := SaveManager.load_character_record(
+		NetworkManager.selected_class_id)
+	if not CharacterRecord.is_fresh(record):
+		_set_local_build_ported(true)
+	rpc_id(NetworkManager.server_peer_id,
+		"rpc_submit_character_record", record)
+
+
+@rpc("any_peer")
+func rpc_submit_character_record(record: Dictionary) -> void:
+	if not multiplayer.is_server():
+		return
+	_submit_character_record_as(multiplayer.get_remote_sender_id(),
+		record)
+
+
+## The submission treatment, split from its RPC shell so
+## tests can drive it with an explicit sender (the #135
+## pattern). Returns "" on accept, else the refusal
+## message ("" also for an empty/fresh record: nothing to
+## port, the fresh spawn stands).
+func _submit_character_record_as(sender: int,
+		record: Dictionary) -> String:
+	if not multiplayer.is_server():
+		return "not_server"
+	if _character_decided.has(sender):
+		return "already_decided"
+	_character_decided[sender] = true
+	if record.is_empty() or CharacterRecord.is_fresh(record):
+		return ""
+	# Server-bound identity: the record carries no steam_id
+	# claim to trust; the sender IS the identity (the
+	# register-time mapping when Steam is up, the peer id on
+	# LAN). One sender = one record, enforced above.
+	var bound := bind_submitted_state({"record": record}, sender,
+		peer_steam_ids)
+	var _identity := int(bound.get("steam_id", sender))
+	var node := get_player_node(sender)
+	var class_id := str(peer_classes.get(sender, ""))
+	if node != null:
+		class_id = str(node.get("class_id"))
+	if NetworkManager.host_fresh_builds_only:
+		rpc_id(sender, "character_record_refused", FRESH_BUILDS_MSG)
+		return FRESH_BUILDS_MSG
+	var check := CharacterRecord.validate_build(record, class_id)
+	if not bool(check.get("ok", false)):
+		rpc_id(sender, "reject_join", BUILD_VERIFY_MSG)
+		return BUILD_VERIFY_MSG
+	# Handmade entries whose ItemDB id no longer resolves are
+	# dropped and recorded, never silently kept.
+	var dropped: Array = check.get("dropped", [])
+	if not dropped.is_empty():
+		print("[CharacterRecord] dropped unresolvable items for peer %d: %s"
+			% [sender, str(dropped)])
+		var drop_ids := {}
+		for d in dropped:
+			drop_ids[str((d as Dictionary).get("id", ""))] = true
+		var kept: Array = []
+		for e in record.get("inventory", []):
+			if e is Dictionary and drop_ids.has(str(e.get("id", ""))) \
+					and (e.get("proc", {}) as Dictionary).is_empty():
+				continue
+			kept.append(e)
+		record = record.duplicate(true)
+		record["inventory"] = kept
+	if node != null:
+		var merged := CharacterRecord.merge_build(
+			node.get_state(), record)
+		node.apply_state(merged)
+		rpc_id(sender, "apply_continued_state", merged)
+	return ""
+
+
+## Server -> joiner: your ported build was refused (named
+## message); you stay, playing the fresh spawn.
+@rpc("any_peer", "call_local")
+func character_record_refused(reason: String) -> void:
+	_set_local_build_ported(false)
+	var hud := get_tree().get_first_node_in_group("hud")
+	if hud != null and hud.has_method("toast"):
+		hud.toast(reason)
 
 
 ## A player died; the server checks if the whole party wiped.

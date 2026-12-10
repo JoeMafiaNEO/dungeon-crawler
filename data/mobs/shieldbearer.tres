@@ -45,6 +45,13 @@ script = ExtResource("1")
 item = ExtResource("11")
 weight = 1.0
 
+[sub_resource type="Resource" id="DropEntry_proc"]
+script = ExtResource("1")
+item = ExtResource("6")
+weight = 1.0
+proc = true
+profile = "warrior"
+
 [resource]
 script = ExtResource("2")
 id = "shieldbearer"
@@ -56,7 +63,7 @@ attack_range = 1.9
 attack_cooldown = 1.6
 xp_reward = 25
 drop_chance = 0.4
-drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6"), SubResource("DropEntry_7")]
+drops = [SubResource("DropEntry_1"), SubResource("DropEntry_2"), SubResource("DropEntry_3"), SubResource("DropEntry_4"), SubResource("DropEntry_5"), SubResource("DropEntry_6"), SubResource("DropEntry_7"), SubResource("DropEntry_proc")]
 frames = [ExtResource("3")]
 loot_luck = 1.5
 bonus_drops = 0

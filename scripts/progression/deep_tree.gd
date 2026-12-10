@@ -39,6 +39,10 @@ const S_LOOK := 8
 const S_GRAMMAR := 9
 const S_CAPSTONE_KIND := 10
 const S_COMPOSE := 11
+## Issue #284 (procedural items P1, spec §4): the Wayfaring
+## luck line's dedicated stream — independent of every
+## existing roll, so no other node's generation moves.
+const S_LUCK := 12
 
 # splitmix64 constants, signed-decimal form (see header).
 const MIX_A := -7046029254386353131 # 0x9E3779B97F4A7C15
@@ -252,9 +256,9 @@ const STAT_CHANNELS := ["damage", "health", "speed",
 	"atk_spd", "aura"]
 ## Quantized unit per stat step (placeholder magnitudes).
 const STAT_UNIT := {"damage": 1.0, "health": 8.0,
-	"speed": 0.10, "atk_spd": 0.5, "aura": 1.0}
+	"speed": 0.10, "atk_spd": 0.5, "aura": 1.0, "luck": 1.0}
 const STAT_BASE := {"damage": 2, "health": 2, "speed": 1,
-	"atk_spd": 2, "aura": 1}
+	"atk_spd": 2, "aura": 1, "luck": 2}
 
 ## Modifier parameters per target — ONLY parameters with
 ## real hooks. Basic mage spells ride the shared swing
@@ -839,6 +843,13 @@ static func node_for(seed: int, class_id: String,
 		if archetype == "stat":
 			var ch := str(STAT_CHANNELS[roll(seed, S_TARGET,
 				branch, ring, index, STAT_CHANNELS.size())])
+			# Issue #284 (spec §4): the Wayfaring luck line —
+			# a quarter of branch-0 stat nodes roll luck
+			# instead (dedicated stream; other branches and
+			# other archetypes are untouched).
+			if branch == 0 and roll(seed, S_LUCK, branch, ring,
+					index, 4) == 0:
+				ch = "luck"
 			var steps := _steps(seed, branch, ring, index, 0,
 				int(STAT_BASE[ch]), 3, s_num, s_den)
 			target = ""
@@ -1008,7 +1019,7 @@ static func wallet_of(seed: int, class_id: String,
 static func compute_aggregates(seed: int, class_id: String,
 		owned: Array) -> Dictionary:
 	var stat_steps := {"damage": 0, "health": 0, "speed": 0,
-		"atk_spd": 0, "aura": 0}
+		"atk_spd": 0, "aura": 0, "luck": 0}
 	var dmg_steps := {} # skill -> dmg_pct steps
 	var cd_steps := {}
 	var rad_steps := {}
@@ -1131,6 +1142,9 @@ static func compute_aggregates(seed: int, class_id: String,
 		"atk_spd": minf(0.60, float(stat_steps["atk_spd"])
 			* float(STAT_UNIT["atk_spd"]) / 100.0),
 		"aura": int(stat_steps["aura"]),
+		# Issue #284: luck points (lottery-chance only).
+		"luck": minf(40.0, float(stat_steps["luck"])
+			* float(STAT_UNIT["luck"])),
 	}
 	var skill_mods := {}
 	var touched := {}

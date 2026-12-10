@@ -137,6 +137,7 @@ func _run() -> void:
 	_test_facades_208()
 	_test_floors_205()
 	_test_building_boards_209()
+	_test_leaderboard_p7_291()
 	_test_ai_director()
 	_test_downed_marker()
 	_test_dash_flash_separate()
@@ -189,6 +190,9 @@ func _run() -> void:
 	_test_client_state_164_167()
 	_test_revive_race_163()
 	_test_mob_status_rings_173()
+	_test_mob_conversion_286()
+	_test_mob_variety_292()
+	_test_building_variant_293()
 	_test_seed_tiering_155()
 	_test_focus_hygiene_156()
 	_test_weapon_model_coverage_113()
@@ -325,6 +329,11 @@ func _run() -> void:
 	_test_rts_troop_expansion_298()
 	_test_building_group_296()
 	_test_production_queue_299()
+	_test_proc_items_284()
+	_test_proc_chains_285()
+	_test_proc_effects_287()
+	_test_build_portability_290()
+	_test_building_theme_289()
 	_print_results()
 	quit()
 
@@ -4813,12 +4822,16 @@ func _test_mason_vault_loot_187() -> void:
 	_assert(float(SentryData.get("drop_chance")) == 0.5,
 		"187(sentry): drop_chance is the skeleton family's 0.5 [placeholder]")
 	var sdrops: Array = SentryData.get("drops")
-	_assert(sdrops.size() == 2
+	# Issue #284: a third row — the architect-profile
+	# procedural entry (iron_sword base, w1).
+	_assert(sdrops.size() == 3
 			and str(sdrops[0].get("item").get("id")) == "masterwork_kit"
 			and float(sdrops[0].get("weight")) == 2.0
 			and str(sdrops[1].get("item").get("id")) == "upgrade_kit"
-			and float(sdrops[1].get("weight")) == 1.0,
-		"187(sentry): drop rows are masterwork_kit w2, upgrade_kit w1 (the citation's mappings)")
+			and float(sdrops[1].get("weight")) == 1.0
+			and str(sdrops[2].get("item").get("id")) == "iron_sword"
+			and sdrops[2].get("proc") == true,
+		"187(sentry): drop rows are masterwork_kit w2, upgrade_kit w1 (the citation's mappings) + the #284 proc row")
 	# --- Fixtures: first clear (clean profile), then the repeat.
 	var cfg_path := "user://profile_local.cfg"
 	var backup := PackedByteArray()
@@ -8190,6 +8203,1051 @@ func _test_production_queue_299() -> void:
 		if is_instance_valid(n):
 			(n as Node).add_to_group("rts_manager")
 	print("[Playtest] Production queue (issue #299) done.")
+## Issue #284 (procedural items P1): record round-trip,
+## deterministic generation, server-rolled drops, profile
+## weighting, boss theme pools, luck, reroll odds, stacking.
+func _test_proc_items_284() -> void:
+	print("[Playtest] Procedural item core (issue #284)...")
+	var P = load("res://scripts/items/proc_items.gd")
+	var player_src: String = FileAccess.get_file_as_string(
+		"res://scripts/player/player.gd")
+	var mob_src: String = FileAccess.get_file_as_string(
+		"res://scripts/mobs/mob.gd")
+	var hud_src: String = FileAccess.get_file_as_string(
+		"res://scripts/ui/hud.gd")
+	# (iv) source pins: records are created only in the
+	# server drop roll; the grant path never rolls.
+	var drop_body := _bughunt_body(mob_src, "_drop_and_reward")
+	_assert(drop_body.contains("roll_record"),
+		"284: records roll in the mob drop path")
+	_assert(drop_body.find("meta_locked") >= 0 \
+		and drop_body.find("meta_locked") < drop_body.find("roll_record"),
+		"284: meta_locked filter precedes the proc roll (x)")
+	_assert(drop_body.find("replay") >= 0 \
+		and drop_body.find("replay") < drop_body.find("roll_record"),
+		"284: replay filter precedes the proc roll (x)")
+	var recv_body := _bughunt_body(player_src, "receive_proc_item")
+	_assert(recv_body != "" and not recv_body.contains("roll_record"),
+		"284: the grant path never rolls a record (iv)")
+	_assert(hud_src.contains("Destruction risk"),
+		"284: reroll confirm states the destruction odds (viii)")
+	if P == null:
+		_assert(false, "284: ProcItems exists (iii)")
+		print("[Playtest] Procedural item core (issue #284) done.")
+
+		return
+		return
+	# (iii) deterministic generation + regeneration validity.
+	var ctx := {"cycle": 2, "buildings": 3, "depth": 4,
+		"mob_id": "archer", "profile": "rogue", "theme": "",
+		"luck": 5.0}
+	var r1: Dictionary = P.call("roll_record", 424242,
+		"worn_dagger", 2, ctx)
+	var r2: Dictionary = P.call("roll_record", 424242,
+		"worn_dagger", 2, ctx)
+	_assert(JSON.stringify(r1) == JSON.stringify(r2),
+		"284: same seed + context regenerates the same record (iii)")
+	var r3: Dictionary = P.call("roll_record", 777,
+		"worn_dagger", 2, ctx)
+	_assert(JSON.stringify(r1.get("affixes", [])) \
+		!= JSON.stringify(r3.get("affixes", [])),
+		"284: a different seed rolls different affixes (iii)")
+	_assert(bool(P.call("validate_record", r1)),
+		"284: a fresh record validates by regeneration")
+	_assert(int((r1.get("affixes", []) as Array).size()) == 2,
+		"284: RARE rolls 2 affixes")
+	# (vii) luck: monotone, diminishing, bounded.
+	var c0 := float(P.call("lottery_chance", 0.0))
+	var c5 := float(P.call("lottery_chance", 5.0))
+	var c20 := float(P.call("lottery_chance", 20.0))
+	var c100 := float(P.call("lottery_chance", 100.0))
+	_assert(c0 < c5 and c5 < c20 and c20 < c100,
+		"284: luck raises lottery chance monotonically (vii)")
+	_assert(c5 - c0 > c100 - c20,
+		"284: luck returns diminish (vii)")
+	_assert(c100 < 0.13, "284: lottery chance is bounded (vii)")
+	# (v) profile weighting: archer-type rolls rogue-heavy.
+	var rogue_n := 0
+	var off_n := 0
+	var tot_n := 0
+	for s in range(1, 201):
+		var rr: Dictionary = P.call("roll_record", s * 131,
+			"worn_dagger", 2, ctx)
+		for a in rr.get("affixes", []):
+			var def: Dictionary = P.call("affix_def",
+				str((a as Dictionary).get("id", "")))
+			tot_n += 1
+			var fl := str(def.get("flavor", ""))
+			if fl == "rogue":
+				rogue_n += 1
+			elif fl != "":
+				off_n += 1
+	_assert(tot_n > 0 and float(rogue_n) / float(tot_n) > 0.45,
+		"284: archer profile drops rogue-weighted gear (v)")
+	_assert(off_n > 0 and float(off_n) / float(tot_n) < 0.35,
+		"284: off-theme surprises occur but are rare (v)")
+	# (vi) boss lottery draws only from the theme pool.
+	var bctx := {"cycle": 1, "buildings": 0, "depth": 6,
+		"mob_id": "boss_boar", "profile": "boss_fire",
+		"theme": "fire", "luck": 40.0}
+	var lot_found := 0
+	var theme_ok := true
+	for s in range(1, 4001):
+		var br: Dictionary = P.call("roll_record", s * 977,
+			"runeblade", 3, bctx)
+		if bool(br.get("lottery", false)):
+			lot_found += 1
+			var affs: Array = br.get("affixes", [])
+			var last: Dictionary = affs[affs.size() - 1]
+			var ldef: Dictionary = P.call("affix_def",
+				str(last.get("id", "")))
+			if str(ldef.get("theme", "")) != "fire":
+				theme_ok = false
+			if lot_found >= 12:
+				break
+	_assert(lot_found >= 12 and theme_ok,
+		"284: boss lottery affixes come only from the theme pool (vi)")
+	# (ix) stacking: same affix diminishes, different add up.
+	var rec_a := {"kind": "proc", "affixes": [
+		{"id": "might", "value": 4.0}]}
+	var rec_b := {"kind": "proc", "affixes": [
+		{"id": "might", "value": 4.0},
+		{"id": "vitality", "value": 10.0}]}
+	var agg: Dictionary = P.call("aggregate", [rec_a, rec_b])
+	_assert(absf(float(agg.get("channel:damage", 0.0)) - 6.0) < 0.001,
+		"284: same-affix stacking diminishes (4 + 2 = 6) (ix)")
+	_assert(absf(float(agg.get("channel:health", 0.0)) - 10.0) < 0.001,
+		"284: a different affix applies in full (ix)")
+	# (viii) reroll odds math.
+	var o0 := float(P.call("reroll_odds", 0))
+	var o5 := float(P.call("reroll_odds", 5))
+	var o20 := float(P.call("reroll_odds", 20))
+	_assert(o0 < o5 and o5 < o20 and o0 <= 0.05,
+		"284: reroll odds rise with owned count, start low (viii)")
+	# (x) every shipped proc drop entry bases on gear.
+	var gear_ok := true
+	for mob_id in ["archer", "goblin", "bat", "cultist", "orc",
+			"skeleton", "shieldbearer", "stone_sentry", "slime",
+			"boss_boar", "boss_warden", "boss_horror"]:
+		var md = load("res://data/mobs/%s.tres" % mob_id)
+		if md == null:
+			gear_ok = false
+			continue
+		for d in md.get("drops"):
+			if d.get("proc") == true:
+				var it = d.get("item")
+				if it == null or bool(it.get("consumable")):
+					gear_ok = false
+	_assert(gear_ok, "284: proc drop entries base on gear only (x)")
+	# Behavioral legs on a composed player (283 fixture shape).
+	for g in ["mobs", "players", "dungeon"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).queue_free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "Proc284Holder"
+	root.add_child(holder)
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	_assert(pl != null, "284: fixture player composed")
+	if pl != null and pl.has_method("receive_proc_item"):
+		var rec: Dictionary = P.call("roll_record", 909090,
+			"worn_dagger", 2, ctx)
+		pl.call("receive_proc_item", rec, "", 0, 0)
+		var inv: Array = pl.get("inventory")
+		var pentry: Dictionary = {}
+		for e in inv:
+			if not (e as Dictionary).get("proc", {}).is_empty():
+				pentry = e
+		_assert(not pentry.is_empty() and int(pentry.get("count", 0)) == 1,
+			"284: a granted record lands unstacked")
+		_assert(JSON.stringify(pentry.get("proc", {})) \
+			== JSON.stringify(rec),
+			"284: the granted record is the server's record")
+		# (i)+(ii) save shapes + round-trip.
+		var st: Dictionary = pl.call("get_state")
+		var shape_ok := true
+		var proc_shape_ok := false
+		for e in st.get("inventory", []):
+			var keys: Array = (e as Dictionary).keys()
+			keys.sort()
+			if (e as Dictionary).has("proc"):
+				proc_shape_ok = keys == ["count", "id", "proc",
+					"slot", "upgrade_level"]
+			else:
+				if keys != ["count", "id", "slot", "upgrade_level"]:
+					shape_ok = false
+		_assert(shape_ok,
+			"284: handmade save shape is byte-identical (ii)")
+		_assert(proc_shape_ok,
+			"284: proc save shape adds only the proc key (i)")
+		var st2: Dictionary = pl.call("get_state")
+		pl.call("apply_state", st2)
+		var back: Dictionary = {}
+		for e in pl.get("inventory"):
+			if not (e as Dictionary).get("proc", {}).is_empty():
+				back = (e as Dictionary).get("proc", {})
+		_assert(JSON.stringify(back) == JSON.stringify(rec),
+			"284: save -> load round-trips the identical record (i)")
+		# Equip folds affix channels into stats.
+		var might_rec := {"kind": "proc", "base": "worn_dagger",
+			"rarity": 2, "seed": 5, "lottery": false, "ctx": {},
+			"affixes": [{"id": "might", "value": 6.0}]}
+		pl.call("receive_proc_item", might_rec, "", 0, 0)
+		var dmg_before := float(pl.get("damage"))
+		for e in pl.get("inventory"):
+			if JSON.stringify((e as Dictionary).get("proc", {})) \
+					== JSON.stringify(might_rec):
+				e["equipped_slot"] = "WEAPON"
+		pl.call("_recalc_stats")
+		_assert(float(pl.get("damage")) > dmg_before + 5.9,
+			"284: an equipped affix folds into stats")
+		# On-hit proc: ember burns the mob (server-side).
+		var ember_rec := {"kind": "proc", "base": "worn_dagger",
+			"rarity": 2, "seed": 6, "lottery": false, "ctx": {},
+			"affixes": [{"id": "ember", "value": 4.0}]}
+		pl.call("receive_proc_item", ember_rec, "", 0, 0)
+		for e in pl.get("inventory"):
+			if JSON.stringify((e as Dictionary).get("proc", {})) \
+					== JSON.stringify(ember_rec):
+				e["equipped_slot"] = "TRINKET"
+		pl.call("_recalc_stats")
+		var slime = load("res://scenes/mobs/mob.tscn").instantiate()
+		var sdata = load("res://data/mobs/slime.tres")
+		# setup BEFORE add_child: Mob._ready reads data.health.
+		slime.call("setup", 1, sdata, 2.5, 1.5, false, 1.0)
+		holder.add_child(slime)
+		pl.call("proc_on_hit", slime, 10.0, 1)
+		_assert(float(slime.get("_burn_t")) > 0.0,
+			"284: the ember affix burns on hit")
+		# Reroll: destruction is loud (rigged by owned count).
+		pl.set("supermarket_cash", 100000)
+		for i in 12:
+			var lot := {"kind": "proc", "base": "worn_dagger",
+				"rarity": 2, "seed": 100 + i, "lottery": true,
+				"ctx": {}, "affixes": [{"id": "ember", "value": 3.0}]}
+			pl.call("receive_proc_item", lot, "", 0, 0)
+		var destroyed := false
+		for tries in 40:
+			var idx := -1
+			var inv2: Array = pl.get("inventory")
+			for i in inv2.size():
+				if bool((inv2[i] as Dictionary).get("proc", {})
+						.get("lottery", false)):
+					idx = i
+					break
+			if idx < 0:
+				break
+			var res: Dictionary = pl.call("reroll_proc_item", idx, false)
+			if bool(res.get("destroyed", false)):
+				destroyed = true
+				break
+		_assert(destroyed, "284: rerolls can destroy the item (viii)")
+		_assert(str(pl.get("last_reroll_announce")).contains("destroyed"),
+			"284: destruction is announced, never silent (viii)")
+		slime.free()
+	else:
+		_assert(false, "284: receive_proc_item exists")
+	current_scene = prev_scene
+	holder.free()
+	dgn.free()
+	print("[Playtest] Procedural item core (issue #284) done.")
+
+func _test_proc_effects_287() -> void:
+	print("[Playtest] Procedural effects vocabulary (issue #287)...")
+	var PE = load("res://scripts/items/proc_effects.gd")
+	if PE == null:
+		_assert(false, "287: ProcEffects exists (i)")
+		print("[Playtest] Procedural effects vocabulary (issue #287) done.")
+		return
+	# (i) derivation: pure function of the record, identical
+	# on two peers, zero cosmetic payload on the wire.
+	var rec: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 2, "affixes": [{"id": "ember", "value": 3.2},
+		{"id": "frostbite", "value": 0.15}], "seed": 918273,
+		"lottery": false, "ctx": {}}
+	var b1: Dictionary = PE.call("derive_bundle", rec)
+	var b2: Dictionary = PE.call("derive_bundle", rec)
+	_assert(JSON.stringify(b1) == JSON.stringify(b2),
+		"287: same record derives identical effects twice (i)")
+	var b_dup: Dictionary = PE.call("derive_bundle", rec.duplicate(true))
+	_assert(JSON.stringify(b1) == JSON.stringify(b_dup),
+		"287: a peer's duplicate record derives the same bundle (i)")
+	var rec_b: Dictionary = rec.duplicate(true)
+	rec_b["seed"] = 4471
+	var b3: Dictionary = PE.call("derive_bundle", rec_b)
+	_assert(float(b1.get("hue_shift", 0.0)) != float(b3.get("hue_shift", 0.0)),
+		"287: a different seed shifts the hue (i)")
+	_assert(not b1.has("peer") and not b1.has("wire") and not b1.has("rpc"),
+		"287: the bundle carries no peer/wire payload (i)")
+	var player_src: String = FileAccess.get_file_as_string(
+		"res://scripts/player/player.gd")
+	var snap_body := _bughunt_body(player_src, "push_snapshot")
+	_assert(snap_body.contains("equipped_proc"),
+		"287: equipped records already ride the snapshot (i)")
+	_assert(not snap_body.contains("proc_effect"),
+		"287: no cosmetic arg added to the snapshot (i)")
+	# Blend: three affixes read as three families.
+	var triple: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 3, "affixes": [{"id": "ember", "value": 3.2},
+		{"id": "frostbite", "value": 0.15},
+		{"id": "stormcaller", "value": 6.0}], "seed": 918273,
+		"lottery": false, "ctx": {}}
+	var bt: Dictionary = PE.call("derive_bundle", triple)
+	var fams: Array = bt.get("families", [])
+	_assert(fams == ["fire", "frost", "storm"],
+		"287: a three-affix item blends its families (i)")
+	_assert((bt.get("procs", []) as Array).size() == 3,
+		"287: one proc look per affix family (i)")
+	for fam in fams:
+		var shift := absf(float(bt.get("hue_shift", 0.0)))
+		_assert(shift <= 30.0,
+			"287: hue shift stays inside the bounded arc (i)")
+	# (ii) a peer lacking the record renders the stock effect.
+	var stock: Dictionary = PE.call("derive_bundle", {})
+	_assert(bool(stock.get("stock", false)),
+		"287: an empty record derives the stock bundle (ii)")
+	_assert((stock.get("families", []) as Array).is_empty(),
+		"287: the stock bundle carries no families (ii)")
+	_assert(PE.call("compose_overlay", null, {}) == null,
+		"287: no overlay without a record (ii)")
+	# (iii) no effect adds a light; particle caps hold.
+	var aura: Node3D = PE.call("build_aura", bt)
+	var lights := 0
+	var max_amount := 0
+	var stack: Array = [aura]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is Light3D:
+			lights += 1
+		if n is GPUParticles3D:
+			max_amount = maxi(max_amount, (n as GPUParticles3D).amount)
+		for c in n.get_children():
+			stack.append(c)
+	_assert(lights == 0,
+		"287: the equipped aura adds no light (iii)")
+	_assert(max_amount <= 24,
+		"287: aura particle amounts at or below the projectile cap (iii)")
+	aura.free()
+	PE.call("clear_cache")
+	for i in 40:
+		var rr: Dictionary = triple.duplicate(true)
+		rr["seed"] = 1000 + i
+		PE.call("bundle_for", rr)
+	_assert(int(PE.call("cache_size")) <= 32,
+		"287: the bundle cache stays LRU-capped at 32 (iii)")
+	PE.call("clear_cache")
+	# Rarity tells: glow scales with rarity, lottery reads gold.
+	var common: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 0, "affixes": [{"id": "might", "value": 3.0}],
+		"seed": 918273, "lottery": false, "ctx": {}}
+	_assert(float(PE.call("glow_scale", triple)) \
+			> float(PE.call("glow_scale", common)),
+		"287: glow intensity scales with rarity")
+	var lotto: Dictionary = {"kind": "proc", "base": "iron_sword",
+		"rarity": 4, "affixes": [{"id": "detonation", "value": 9.0}],
+		"seed": 918273, "lottery": true, "ctx": {}}
+	var lt: Color = PE.call("rarity_tint", lotto)
+	_assert(lt == Color(1.0, 0.84, 0.25),
+		"287: a lottery item tints gold")
+	# (iv) a lottery drop is distinguishable before pickup.
+	_assert(str(PE.LOTTERY_DROP_SFX) == "lottery_drop",
+		"287: the lottery drop sound hook is named (iv)")
+	var pickup_scene: PackedScene = load("res://scenes/items/item_pickup.tscn")
+	var base_item = load("res://data/items/iron_sword.tres")
+	var holder := Node3D.new()
+	get_root().add_child(holder)
+	current_scene = holder
+	var pk = pickup_scene.instantiate()
+	pk.call("setup_proc", lotto, base_item)
+	holder.add_child(pk)
+	var label: Label3D = pk.get_node("Label3D")
+	_assert(label.modulate == Color(1.0, 0.84, 0.25),
+		"287: a lottery drop labels gold before pickup (iv)")
+	var has_beam := false
+	var has_motes := false
+	for c in pk.get_children():
+		if c is MeshInstance3D:
+			var m := (c as MeshInstance3D).mesh
+			if m is CylinderMesh and (m as CylinderMesh).height > 7.0:
+				has_beam = true
+		if c.name == "LotteryMotes":
+			has_motes = true
+	_assert(has_beam, "287: a lottery drop carries a sky beam (iv)")
+	_assert(has_motes, "287: a lottery drop carries golden motes (iv)")
+	pk.free()
+	# (v) an item overlay composes over a tree-governed
+	# projectile without replacing its body.
+	var core_mat := StandardMaterial3D.new()
+	core_mat.albedo_color = Color(1.0, 0.45, 0.1)
+	var shell_mat := StandardMaterial3D.new()
+	shell_mat.albedo_color = Color(0.55, 0.25, 0.05)
+	var body: Node3D = DeepTreeLooks.grammar_root(
+		{"core": "octahedron", "shells": [], "scale": 1.0},
+		core_mat, shell_mat)
+	holder.add_child(body)
+	var core_before: Material = (body.get_node("Core") as MeshInstance3D).material_override
+	var overlay: Node3D = PE.call("compose_overlay", body, triple)
+	_assert(overlay != null,
+		"287: the overlay attaches to a tree-governed body (v)")
+	_assert((body.get_node("Core") as MeshInstance3D).material_override == core_before,
+		"287: the tree body is untouched by the overlay (v)")
+	_assert(body.get_node("Core") != null,
+		"287: the tree core survives composition (v)")
+	var ov_color: Color = overlay.get_meta("tint")
+	var first_proc: Dictionary = (bt.get("procs", []) as Array)[0]
+	_assert(ov_color == (first_proc.get("color") as Color),
+		"287: the overlay carries the item's first-family tint (v)")
+	body.free()
+	holder.free()
+	current_scene = null
+	print("[Playtest] Procedural effects vocabulary (issue #287) done.")
+
+
+
+## Issue #285 (procedural items P2): threaded proc chains —
+## 500-link cap, non-blocking computation, stall watchdog,
+## Stormcaller self-chain, emergent combo end-to-end.
+func _test_proc_chains_285() -> void:
+	print("[Playtest] Threaded proc chains (issue #285)...")
+	var C = load("res://scripts/items/proc_chain.gd")
+	var player_src: String = FileAccess.get_file_as_string(
+		"res://scripts/player/player.gd")
+	var chain_src: String = FileAccess.get_file_as_string(
+		"res://scripts/items/proc_chain.gd")
+	# Source pins: the #253 reap order in the pump, and the
+	# resolver is only ever called from the worker's work().
+	var pump_body := _bughunt_body(player_src, "_pump_proc_chain")
+	_assert(pump_body.contains("is_task_completed(_chain_task)"),
+		"285: the pump queries is_task_completed first")
+	_assert(pump_body.find("is_task_completed(_chain_task)") \
+		< pump_body.find("wait_for_task_completion(_chain_task)"),
+		"285: reap waits in the same breath as the query")
+	_assert(not player_src.contains("ProcChain.resolve("),
+		"285: the main thread never resolves a chain directly")
+	_assert(not chain_src.contains("LIGHTNING_COOLDOWN"),
+		"285: the 0.6 s lightning gate is not the backstop")
+	if C == null:
+		_assert(false, "285: ProcChain exists (i)")
+		print("[Playtest] Threaded proc chains (issue #285) done.")
+		return
+	# (i) a chain that would exceed 500 links stops at 500.
+	var two_mobs := [
+		{"name": "Mob_1", "pos": Vector3(0, 0, 0),
+			"hp": 100000.0, "alive": true, "slowed": false},
+		{"name": "Mob_2", "pos": Vector3(2, 0, 0),
+			"hp": 100000.0, "alive": true, "slowed": false}]
+	var storm_snap := {"origin": {"kind": "hit", "mob": "Mob_1",
+		"pos": Vector3(0, 0, 0), "dmg": 10.0, "by": ""},
+		"affixes": {"stormcaller": 10.0}, "mobs": two_mobs,
+		"attacker": 1}
+	var r: Dictionary = C.call("resolve", storm_snap)
+	_assert(int(r.get("count", 0)) == 500,
+		"285: a chain that would exceed 500 links stops at 500 (i)")
+	_assert(bool(r.get("stopped_at_cap", false)),
+		"285: the over-cap chain reports stopped_at_cap (i)")
+	_assert((r.get("links", []) as Array).size() == 500,
+		"285: effects already resolved stay resolved (i)")
+	# (iv) the Stormcaller self-chain terminates at the cap —
+	# and it genuinely ping-pongs between the two mobs.
+	var to_a := 0
+	var to_b := 0
+	for link in r.get("links", []):
+		if str((link as Dictionary).get("target", "")) == "Mob_1":
+			to_a += 1
+		elif str((link as Dictionary).get("target", "")) == "Mob_2":
+			to_b += 1
+	_assert(to_a > 100 and to_b > 100,
+		"285: the Stormcaller self-chain ping-pongs (iv)")
+	# A small chain resolves fully, below the cap.
+	var small_snap := {"origin": {"kind": "hit", "mob": "Mob_1",
+		"pos": Vector3(0, 0, 0), "dmg": 10.0, "by": ""},
+		"affixes": {"stormcaller": 10.0}, "mobs": [
+			{"name": "Mob_1", "pos": Vector3(0, 0, 0),
+				"hp": 100000.0, "alive": true, "slowed": false}],
+		"attacker": 1}
+	var rs: Dictionary = C.call("resolve", small_snap)
+	_assert(int(rs.get("count", 0)) == 0 \
+		and not bool(rs.get("stopped_at_cap", false)),
+		"285: a chain with no second target ends at 0, uncapped")
+	# Behavioral legs on a composed player (284 fixture shape).
+	for g in ["mobs", "players", "dungeon"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).queue_free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "Chain285Holder"
+	root.add_child(holder)
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	_assert(pl != null, "285: fixture player composed")
+	if pl != null and pl.has_method("request_proc_chain"):
+		# (ii) a maximal chain never blocks the main thread:
+		# every pump call during it returns in < 50 ms.
+		pl.call("request_proc_chain", storm_snap)
+		var max_pump_ms := 0
+		var published := false
+		for i in 400:
+			var t0 := Time.get_ticks_msec()
+			pl.call("_pump_proc_chain")
+			var dt := Time.get_ticks_msec() - t0
+			if dt > max_pump_ms:
+				max_pump_ms = dt
+			if int(pl.get("_chain_last_count")) == 500:
+				published = true
+				break
+			OS.delay_msec(10)
+		_assert(published,
+			"285: the maximal chain publishes (ii)")
+		_assert(max_pump_ms < 50,
+			"285: no pump call blocks the main thread (ii)")
+		# (iii) a stalled chain is abandoned, and the player
+		# is not trapped: the next chain still publishes.
+		pl.call("request_proc_chain", small_snap)
+		pl.set("_chain_started_msec",
+			Time.get_ticks_msec() - 5000)
+		pl.call("_pump_proc_chain")
+		_assert(bool(pl.get("_chain_last_abandoned")),
+			"285: a stalled chain is abandoned (iii)")
+		_assert(int(pl.get("_chain_task")) == -1,
+			"285: the abandoned task id is dropped (iii)")
+		pl.call("request_proc_chain", small_snap)
+		var recovered := false
+		for i in 200:
+			pl.call("_pump_proc_chain")
+			if int(pl.get("_chain_last_count")) == 0 \
+					and int(pl.get("_chain_task")) == -1:
+				recovered = true
+				break
+			OS.delay_msec(10)
+		_assert(recovered,
+			"285: a chain after the abandonment still publishes (iii)")
+		# (v) the emergent combo end-to-end in a driven room.
+		var combo_recs := [
+			{"kind": "proc", "base": "worn_dagger", "rarity": 2,
+				"seed": 11, "lottery": false, "ctx": {},
+				"affixes": [{"id": "frostbite", "value": 0.25}]},
+			{"kind": "proc", "base": "worn_dagger", "rarity": 2,
+				"seed": 12, "lottery": false, "ctx": {},
+				"affixes": [{"id": "shatter", "value": 0.45}]},
+			{"kind": "proc", "base": "worn_dagger", "rarity": 2,
+				"seed": 13, "lottery": false, "ctx": {},
+				"affixes": [{"id": "detonation", "value": 14.0}]}]
+		var slots := ["WEAPON", "ARMOR", "TRINKET"]
+		for ri in combo_recs.size():
+			pl.call("receive_proc_item", combo_recs[ri], "", 0, 0)
+			for e in pl.get("inventory"):
+				if JSON.stringify((e as Dictionary).get("proc", {})) \
+						== JSON.stringify(combo_recs[ri]):
+					e["equipped_slot"] = slots[ri]
+		pl.call("_recalc_stats")
+		pl.set("ability_cds", {"inferno": 60.0})
+		var sdata = load("res://data/mobs/slime.tres")
+		var room: Array = []
+		for mi in 3:
+			var slime = load("res://scenes/mobs/mob.tscn").instantiate()
+			slime.call("setup", 1, sdata, 2.5, 1.5, false, 1.0)
+			holder.add_child(slime)
+			slime.global_position = Vector3(
+				[-2.0, 0.0, 2.0][mi], 0, 0)
+			slime.set("hp", 5.0)
+			slime.set("max_hp", 5.0)
+			room.append(slime)
+		var saw_shatter := false
+		var saw_refund := false
+		var combo_done := false
+		(room[0] as Node).call("take_damage", 100.0, 1,
+			(room[0] as Node3D).global_position)
+		for i in 600:
+			pl.call("_pump_proc_chain")
+			for link in pl.get("_chain_last_links"):
+				var lk := link as Dictionary
+				if str(lk.get("affix", "")) == "shatter":
+					saw_shatter = true
+				if str(lk.get("kind", "")) == "refund":
+					saw_refund = true
+			var b_dead := bool((room[1] as Node).get("alive")) == false
+			var c_dead := bool((room[2] as Node).get("alive")) == false
+			var refunded := float(
+				(pl.get("ability_cds") as Dictionary).get("inferno", 60.0)) <= 0.0
+			if b_dead and c_dead and refunded:
+				combo_done = true
+				break
+			OS.delay_msec(10)
+		_assert(saw_shatter,
+			"285: the combo's Shatter link fired (v)")
+		_assert(saw_refund,
+			"285: the combo's Refund link fired (v)")
+		_assert(combo_done,
+			"285: Frostbite -> Shatter -> Detonation -> Refund -> specials fires end-to-end (v)")
+		for slime in room:
+			(slime as Node).free()
+	else:
+		_assert(false, "285: request_proc_chain exists")
+	current_scene = prev_scene
+	holder.free()
+	dgn.free()
+	print("[Playtest] Threaded proc chains (issue #285) done.")
+
+
+## Issue #290 (procedural items P6): build portability —
+## mode-independent character record, no-duplication,
+## join validation by regeneration, fresh-builds-only.
+func _test_build_portability_290() -> void:
+	print("[Playtest] Build portability (issue #290)...")
+	var CR = load("res://scripts/progression/character_record.gd")
+	var nm_src: String = FileAccess.get_file_as_string(
+		"res://scripts/autoload/network_manager.gd")
+	var dungeon_src: String = FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(nm_src.contains("\"fresh_builds_only\""),
+		"290: fresh-builds-only publishes to lobby data")
+	_assert(dungeon_src.contains("FRESH_BUILDS_MSG"),
+		"290: the fresh-builds refusal is a named message")
+	if CR == null:
+		_assert(false, "290: CharacterRecord exists (i)")
+		print("[Playtest] Build portability (issue #290) done.")
+		return
+	var PI = load("res://scripts/items/proc_items.gd")
+	var DT = load("res://scripts/progression/deep_tree.gd")
+	# A solo-earned build: level 25 rogue, a real rolled proc
+	# item, a handmade item, one regenerable tree node.
+	var proc_rec: Dictionary = PI.call("roll_record", 424242,
+		"worn_dagger", 2, {"profile": "rogue", "luck": 0.0,
+			"cycle": 1, "buildings": 0, "depth": 1,
+			"mob_id": "goblin", "theme": ""})
+	var tree_seed := 20261025
+	var node_id := -1
+	for idx in int(DT.call("width", tree_seed, 0, 1)):
+		var cand := int(DT.call("pack_id", 0, 1, idx))
+		var nd: Dictionary = DT.call("node_for", tree_seed,
+			"rogue", 0, 1, idx)
+		if not nd.is_empty() and not bool(nd.get("inert", false)) \
+				and bool(DT.call("prereq_met", tree_seed,
+					"rogue", cand, [])):
+			node_id = cand
+			break
+	_assert(node_id >= 0, "290: fixture tree node regenerates")
+	var build_state := {
+		"level": 25, "xp": 40, "xp_next": 900, "stat_points": 3,
+		"bonus_damage": 5.0, "bonus_health": 20.0,
+		"bonus_speed": 0.0, "bonus_aura": 0.0, "bonus_atk_spd": 0.0,
+		"specialization": "backstab",
+		"affinity": {"backstab": 55.0},
+		"family_collection": {}, "run_signatures": {},
+		"tree_seed": tree_seed, "tree_owned": [node_id],
+		"tree_lifetime": {"basic_attack": 100000.0},
+		"inventory": [
+			{"id": "worn_dagger", "count": 1, "slot": "",
+				"upgrade_level": 0},
+			{"id": "worn_dagger", "count": 1, "slot": "WEAPON",
+				"upgrade_level": 0, "proc": proc_rec}],
+		"equipped_special": "",
+		"run_kills": 17, "run_damage_dealt": 1234.0,
+		"supermarket_cash": 90, "bounty_progress": {},
+		"totem_charges": 0, "no_death_streak": 2,
+		"second_wind_armed": false, "second_wind_used": false,
+		"run_start_msec": 1000,
+	}
+	var record: Dictionary = CR.call("extract_build", build_state)
+	# (iv) world/run state does not port.
+	_assert(not record.has("run_kills")
+		and not record.has("supermarket_cash")
+		and not record.has("bounty_progress"),
+		"290: run state stays out of the character record (iv)")
+	var world_state := build_state.duplicate(true)
+	world_state["level_number"] = 4
+	world_state["buildings_cleared"] = 2
+	var world_rec: Dictionary = CR.call("extract_build", world_state)
+	_assert(not world_rec.has("level_number")
+		and not world_rec.has("buildings_cleared"),
+		"290: world state does not port (iv)")
+	var merged_world: Dictionary = CR.call("merge_build",
+		{"level_number": 7, "buildings_cleared": 0}, record)
+	_assert(int(merged_world.get("level_number", 0)) == 7
+		and int(merged_world.get("level", 0)) == 25,
+		"290: merging a build leaves world state untouched (iv)")
+	# Validation by regeneration accepts the honest build.
+	var check: Dictionary = CR.call("validate_build", record, "rogue")
+	_assert(bool(check.get("ok", false)),
+		"290: the solo-earned build validates by regeneration (i)")
+	# (ii) tampered records are refused.
+	var tampered_item := record.duplicate(true)
+	var t_affixes: Array = (tampered_item["inventory"][1]["proc"]
+		as Dictionary)["affixes"]
+	if not t_affixes.is_empty():
+		t_affixes[0]["value"] = float(t_affixes[0]["value"]) * 10.0 + 5.0
+	var check_item: Dictionary = CR.call("validate_build",
+		tampered_item, "rogue")
+	_assert(not bool(check_item.get("ok", true)),
+		"290: an affix outside its band is refused (ii)")
+	var tampered_tree := record.duplicate(true)
+	tampered_tree["tree_lifetime"] = {}
+	var check_tree: Dictionary = CR.call("validate_build",
+		tampered_tree, "rogue")
+	_assert(not bool(check_tree.get("ok", true)),
+		"290: a tree purchase that does not regenerate is refused (ii)")
+	# Handmade id that no longer resolves: dropped + recorded.
+	var dropped_rec := record.duplicate(true)
+	(dropped_rec["inventory"] as Array).append(
+		{"id": "no_such_item_290", "count": 2, "slot": "",
+			"upgrade_level": 0})
+	var check_drop: Dictionary = CR.call("validate_build",
+		dropped_rec, "rogue")
+	_assert(bool(check_drop.get("ok", false))
+		and (check_drop.get("dropped", []) as Array).size() == 1,
+		"290: unresolvable handmade id dropped and recorded")
+	# (iii)+(vi) file-level: standalone SaveManager in scratch.
+	var scratch := "user://runs_290_scratch"
+	if DirAccess.dir_exists_absolute(scratch):
+		for f in DirAccess.get_files_at(scratch):
+			DirAccess.remove_absolute(scratch.path_join(f))
+		DirAccess.remove_absolute(scratch)
+	var mgr = load("res://scripts/autoload/save_manager.gd").new()
+	mgr.set("_test_runs_dir", scratch)
+	mgr.set("_test_account_pin", "test290")
+	var solo_run := {"class_id": "rogue", "theme_id": "village",
+		"level_number": 3, "family_collection": {},
+		"player_state": build_state.duplicate(true)}
+	_assert(bool(mgr.call("save_run", solo_run, "solo", 0)),
+		"290: solo run saves")
+	var guest_state := {"level": 9, "inventory": [
+		{"id": "worn_dagger", "count": 1, "slot": "",
+			"upgrade_level": 0}]}
+	var mp_run := {"class_id": "rogue", "theme_id": "village",
+		"level_number": 3, "family_collection": {},
+		"player_state": build_state.duplicate(true),
+		"roster": [
+			{"steam_id": 111, "class_id": "rogue", "is_host": true,
+				"player_state": build_state.duplicate(true),
+				"rts_faction": -1},
+			{"steam_id": 222, "class_id": "mage", "is_host": false,
+				"player_state": guest_state, "rts_faction": -1}]}
+	_assert(bool(mgr.call("save_run", mp_run, "mp", 0)),
+		"290: mp run saves")
+	var solo_text := FileAccess.get_file_as_string(
+		scratch + "/solo_0.cfg")
+	var mp_text := FileAccess.get_file_as_string(scratch + "/mp_0.cfg")
+	_assert(not solo_text.contains("424242")
+		and not mp_text.contains("424242"),
+		"290: no item exists in two saves — run files reference the record (iii)")
+	_assert(solo_text.contains("character_ref")
+		and mp_text.contains("character_ref"),
+		"290: run saves reference the one character record (iii)")
+	var stored: Dictionary = mgr.call("load_character_record", "rogue")
+	_assert(JSON.stringify(stored.get("inventory", [])) \
+		== JSON.stringify(record.get("inventory", [])),
+		"290: the one record holds the inventory (iii)")
+	var solo_back: Dictionary = mgr.call("load_run", "solo", 0)
+	var mp_back: Dictionary = mgr.call("load_run", "mp", 0)
+	_assert(JSON.stringify(
+			(solo_back.get("player_state", {}) as Dictionary)
+				.get("inventory", []))
+		== JSON.stringify(
+			(mp_back.get("player_state", {}) as Dictionary)
+				.get("inventory", [])),
+		"290: solo and mp runs read the same inventory (iii)")
+	_assert(int((solo_back.get("player_state", {}) as Dictionary)
+			.get("level", 0)) == 25
+		and int(solo_back.get("level_number", 0)) == 3,
+		"290: rehydrated load carries build + run state (iii)")
+	# (vi) old-format save (embedded build, no reference)
+	# migrates losslessly: load full, save, load identical.
+	var old_cfg := ConfigFile.new()
+	var old_run := {"class_id": "rogue", "theme_id": "village",
+		"level": 1, "level_number": 3, "family_collection": {},
+		"is_multiplayer": false, "save_version": 2,
+		"saved_at": "2026-12-01T00:00:00",
+		"player_state": build_state.duplicate(true)}
+	old_cfg.set_value("run", "data", old_run)
+	old_cfg.save(scratch + "/solo_1.cfg")
+	var old_back: Dictionary = mgr.call("load_run", "solo", 1)
+	_assert(int((old_back.get("player_state", {}) as Dictionary)
+			.get("level", 0)) == 25,
+		"290: existing solo save loads its embedded build (vi)")
+	mgr.call("save_run", old_back, "solo", 1)
+	var migrated: Dictionary = mgr.call("load_run", "solo", 1)
+	_assert(JSON.stringify(
+			(migrated.get("player_state", {}) as Dictionary)
+				.get("inventory", []))
+		== JSON.stringify(record.get("inventory", []))
+		and int((migrated.get("player_state", {}) as Dictionary)
+			.get("level", 0)) == 25,
+		"290: existing saves migrate losslessly (vi)")
+	# (i)+(ii)+(v) submission legs on a composed dungeon.
+	for g in ["mobs", "players", "dungeon"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).queue_free()
+	var prev_scene: Node = current_scene
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	current_scene = dgn
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	var pl2 = load("res://scenes/player/player.tscn").instantiate()
+	pl2.set("class_id", "rogue")
+	pl2.name = "Player_2"
+	pl2.set_multiplayer_authority(2)
+	dgn.get_node("Players").add_child(pl2)
+	dgn.set("peer_classes", {1: "rogue", 2: "rogue"})
+	dgn.set("peer_steam_ids", {1: 76561198000000001,
+		2: 76561198000000002})
+	if dgn.has_method("_submit_character_record_as"):
+		var res := str(dgn.call("_submit_character_record_as",
+			1, record))
+		_assert(res == "" and int(pl.get("level")) == 25,
+			"290: a solo-earned build joins an MP game and validates (i)")
+		_assert((pl.get("inventory") as Array).size() >= 2,
+			"290: the ported inventory lands on the joiner (i)")
+		var res2 := str(dgn.call("_submit_character_record_as",
+			1, record))
+		_assert(res2 == "already_decided",
+			"290: one sender = one record")
+		# (ii) tampered submission refused at join.
+		var res_t := str(dgn.call("_submit_character_record_as",
+			2, tampered_item))
+		_assert(res_t == str(dgn.get("BUILD_VERIFY_MSG"))
+			and int(pl2.get("level")) == 1,
+			"290: a tampered record is refused at join (ii)")
+		# (v) fresh builds only refuses with the named message.
+		dgn.set("_character_decided", {})
+		var nm = root.get_node("NetworkManager")
+		nm.set("host_fresh_builds_only", true)
+		var res_f := str(dgn.call("_submit_character_record_as",
+			2, record))
+		_assert(res_f == str(dgn.get("FRESH_BUILDS_MSG"))
+			and int(pl2.get("level")) == 1,
+			"290: fresh builds only refuses a ported build by name (v)")
+		dgn.set("_character_decided", {})
+		var res_fresh := str(dgn.call("_submit_character_record_as",
+			2, {}))
+		_assert(res_fresh == "",
+			"290: a fresh build joins a fresh-builds-only lobby (v)")
+		nm.set("host_fresh_builds_only", false)
+		# Issue #291 seam: the ported flag wiring is
+		# defensive until P7's var lands.
+		_assert(dgn.has_method("_set_local_build_ported"),
+			"290: ported-flag seam wired for P7")
+		dgn.call("_set_local_build_ported", true)
+		dgn.call("_set_local_build_ported", false)
+	else:
+		_assert(false, "290: submission core exists (i)")
+	current_scene = prev_scene
+	dgn.free()
+	mgr.free()
+	if DirAccess.dir_exists_absolute(scratch):
+		for f in DirAccess.get_files_at(scratch):
+			DirAccess.remove_absolute(scratch.path_join(f))
+		DirAccess.remove_absolute(scratch)
+	print("[Playtest] Build portability (issue #290) done.")
+## Issue #289 (P5): Act 2 building theme dressing. The
+## building theme identity (anchor-lot key + WORLD_SEED)
+## connects the shell to the floors: street read and boss
+## loot pool agree by construction.
+func _test_building_theme_289() -> void:
+	print("[Playtest] Building theme dressing (issue #289)...")
+	var BT = load("res://scripts/world/building_theme.gd")
+	if BT == null:
+		_assert(false, "289: BuildingTheme exists (ii)")
+		print("[Playtest] Building theme dressing (issue #289) done.")
+		return
+	var WorldGenRes = load("res://scripts/world/world_gen.gd")
+	var FloorGenRes = load("res://scripts/world/floor_gen.gd")
+	var ProcItemsRes = load("res://scripts/items/proc_items.gd")
+	var seed: int = WorldGenRes.WORLD_SEED
+	# (i) the identity is a pure function of the anchor lot:
+	# same building, same identity and dressing, every peer,
+	# zero wire cost.
+	var id1: Dictionary = BT.call("identity_for", 3, -7)
+	var id2: Dictionary = BT.call("identity_for", 3, -7)
+	_assert(JSON.stringify(id1) == JSON.stringify(id2),
+		"289: same lot derives the identical identity twice (i)")
+	var idk: Dictionary = BT.call("identity_for_key", "3,-7")
+	_assert(JSON.stringify(id1) == JSON.stringify(idk),
+		"289: the key form derives the same identity (i)")
+	_assert(not id1.has("peer") and not id1.has("wire")
+			and not id1.has("rpc"),
+		"289: the identity carries no peer/wire payload (i)")
+	var fams := {}
+	for wlx in range(-10, 10):
+		for wlz in range(-10, 10):
+			var fam := str(BT.call("identity_for",
+				wlx, wlz).get("family", ""))
+			fams[fam] = true
+	_assert(fams.has("fire") and fams.has("frost")
+			and fams.has("storm") and not fams.has("")
+			and (fams.has("city") or fams.has("village")
+				or fams.has("wilderness")),
+		"289: identity space = elementals + district kinds (i)")
+	_assert(str(BT.call("boss_profile_for_family", "fire"))
+			== "boss_fire"
+		and str(BT.call("boss_profile_for_family", "frost"))
+			== "boss_frost"
+		and str(BT.call("boss_profile_for_family", "storm"))
+			== "boss_storm",
+		"289: elemental families map to their boss pools (ii)")
+	_assert(str(BT.call("boss_profile_for_family", "city")) == ""
+		and str(BT.call("boss_profile_for_family", "home")) == "",
+		"289: district/home families carry no boss pool (ii)")
+	var banner_cols := {}
+	for fam in ["fire", "frost", "storm"]:
+		var bc: Color = BT.call("banner_color_for_family", fam)
+		banner_cols[bc] = true
+	_assert(banner_cols.size() == 3,
+		"289: signage colors distinguish the families (i)")
+	# (ii) a building's boss draws from its theme pool: find
+	# a real fire building near a fixture city, then walk
+	# record -> floor theme -> boss profile -> rolled affixes.
+	var city: Dictionary = {}
+	for gx in range(-6, 7):
+		for gz in range(-6, 7):
+			var st: Dictionary = WorldGenRes.settlement_in_cell(
+				seed, gx, gz)
+			if not st.is_empty() and str(st["kind"]) == "city":
+				city = st
+				break
+		if not city.is_empty():
+			break
+	_assert(not city.is_empty(), "289: fixture city found (ii)")
+	var fire_key := ""
+	var fire_rec: Dictionary = {}
+	var fire_chunk := Vector2i(2147483647, 0)
+	if not city.is_empty():
+		var ccen: Vector2 = city.get("center", Vector2.ZERO)
+		var ccx := int(floor(ccen.x
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		var ccz := int(floor(ccen.y
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		for cx in range(ccx - 2, ccx + 3):
+			for cz in range(ccz - 2, ccz + 3):
+				var chunk = WorldGenRes.generate_chunk(cx, cz, seed)
+				for b in chunk.buildings:
+					var wlx2 := cx * 16 + int(b[0])
+					var wlz2 := cz * 16 + int(b[1])
+					if str(BT.call("identity_for", wlx2,
+							wlz2).get("family", "")) != "fire":
+						continue
+					var k := "%d,%d" % [wlx2, wlz2]
+					var r: Dictionary = FloorGenRes.record_for(k)
+					if r.is_empty():
+						continue
+					fire_key = k
+					fire_rec = r
+					fire_chunk = Vector2i(cx, cz)
+					break
+				if fire_key != "":
+					break
+			if fire_key != "":
+				break
+	_assert(fire_key != "",
+		"289: fixture fire building found (ii)")
+	if fire_key != "":
+		_assert(str(fire_rec.get("theme_family", "")) == "fire",
+			"289: the record carries the building identity (ii)")
+		var top := int(fire_rec["floors"]) - 1
+		var th = FloorGenRes.theme_for(fire_rec, top, 2, false)
+		_assert(str(th.get("theme_family")) == "fire",
+			"289: floor synthesis derives from the identity (ii)")
+		_assert(str(th.boss_id) != "",
+			"289: the top floor still seats its boss (ii)")
+		var prof := str(BT.call("boss_profile_for_family",
+			str(th.get("theme_family"))))
+		var rec2: Dictionary = ProcItemsRes.roll_record(424242,
+			"iron_sword", 4, {"profile": prof, "luck": 100.0,
+			"cycle": 1, "buildings": 0, "depth": top + 1,
+			"mob_id": str(th.boss_id), "theme": "fire"})
+		var affs: Array = rec2.get("affixes", [])
+		var all_fire := not affs.is_empty()
+		for a in affs:
+			var d: Dictionary = ProcItemsRes.affix_def(
+				str(a["id"]))
+			if str(d.get("theme", "")) != "fire":
+				all_fire = false
+		_assert(all_fire,
+			"289: the boss pool rolls only its theme (ii)")
+	var mob_src := FileAccess.get_file_as_string(
+		"res://scripts/mobs/mob.gd")
+	_assert(mob_src.contains("theme_family"),
+		"289: the boss drop reads the building family (ii)")
+	# (iii) the home building is unchanged: six Act 1
+	# floors, no theme, no dressing on the standalone path.
+	var home_rect := {"rect_x": 800.0, "rect_z": 800.0,
+		"rect_w": 64.0, "rect_d": 64.0, "footprint": 64.0}
+	var hrec: Dictionary = FloorGenRes.record_for("100,100",
+		home_rect)
+	_assert(str(hrec.get("theme_family", "")) == "home"
+			and int(hrec["floors"]) == 6,
+		"289: the home record reads home, six floors (iii)")
+	var home_ids := ["village", "dungeon", "depths",
+		"supermarket", "misty_docks", "warlord"]
+	var home_ok := true
+	for i in 6:
+		var hth = FloorGenRes.theme_for(hrec, i, 0, true)
+		if hth.theme_id != home_ids[i] \
+				or str(hth.get("theme_family")) != "":
+			home_ok = false
+	_assert(home_ok,
+		"289: home floors stay the six Act 1 themes, unthemed (iii)")
+	var streamer_src := FileAccess.get_file_as_string(
+		"res://scripts/world/world_streamer.gd")
+	var standalone_body := _bughunt_body(streamer_src,
+		"build_standalone_building")
+	_assert(not standalone_body.contains("BuildingTheme"),
+		"289: the home shell path carries no theme dressing (iii)")
+	# (iv) cold-cache: the identity derivation reads no
+	# cache (the suite itself runs fresh-XDG = cold), and
+	# dressing adds instances without collision, so it
+	# cannot mask a spawn fall-through.
+	var bt_src := FileAccess.get_file_as_string(
+		"res://scripts/world/building_theme.gd")
+	_assert(not bt_src.contains("WorldCache"),
+		"289: identity derivation is cache-independent (iv)")
+	if fire_key != "":
+		var StreamerRes = load(
+			"res://scripts/world/world_streamer.gd")
+		var st2 = StreamerRes.new()
+		get_root().add_child(st2)
+		st2.call("_build_chunk", fire_chunk.x, fire_chunk.y)
+		var arec: Dictionary = (st2.get("_active")
+			as Dictionary)["%d,%d" % [fire_chunk.x, fire_chunk.y]]
+		var bnode: Node = st2.call("_make_buildings", arec)
+		var astate: Dictionary = st2.call("debug_chunk_state",
+			fire_chunk.x, fire_chunk.y)
+		var dress_mat = st2.get("_dressing_mat")
+		var dress_instances := 0
+		for c in bnode.get_children():
+			if c is MultiMeshInstance3D and \
+					(c as MultiMeshInstance3D).material_override \
+					== dress_mat:
+				dress_instances += (c as MultiMeshInstance3D)\
+					.multimesh.instance_count
+		_assert(dress_instances > 0,
+			"289: the themed chunk wears its dressing (iv)")
+		_assert(int(astate["collision_shapes"])
+				== int(astate["shell_pieces"])
+				+ int(astate["playable_doors"]),
+			"289: dressing adds no collision (iv)")
+		get_root().remove_child(st2)
+		st2.free()
+	print("[Playtest] Building theme dressing (issue #289) done.")
 
 
 # Issue #202: the P2 dome skybox pass. Parameter work on the existing
@@ -13484,6 +14542,8 @@ func _test_facades_208() -> void:
 	if fc.x != 2147483647:
 		var exp_shells := 0
 		var exp_playable := 0
+		var exp_dress := 0
+		var BTRes = load("res://scripts/world/building_theme.gd")
 		var tint_set := {}
 		for b in fdata.buildings:
 			var plan: Dictionary = BuildingGenRes.plan_for(seed,
@@ -13503,6 +14563,13 @@ func _test_facades_208() -> void:
 				exp_playable += 1
 			else:
 				exp_shells += 1
+			# Issue #289 (P5): every building also wears
+			# its theme dressing (banner + ground marks).
+			exp_dress += 1 + int(BTRes.call(
+				"ground_instances_for_family",
+				str(BTRes.call("identity_for",
+					fc.x * 16 + int(b[0]),
+					fc.y * 16 + int(b[1])).get("family", ""))))
 		var st2 = StreamerRes.new()
 		root.add_child(st2)
 		st2.call("_build_chunk", fc.x, fc.y)
@@ -13529,12 +14596,12 @@ func _test_facades_208() -> void:
 				mats[(c as MultiMeshInstance3D).material_override] = true
 				inst_total += mm.instance_count
 		_assert(inst_total == exp_shells
-				+ int(astate2["playable_doors"]),
-			"208: instanced pieces == shells + door slabs")
+				+ int(astate2["playable_doors"]) + exp_dress,
+			"208: instanced pieces == shells + door slabs + dressing (#289)")
 		_assert(mats.size() == fvars.size()
 				+ (1 if int(astate2["playable_doors"]) > 0
-					else 0),
-			"208: shells batch by exactly the buildings' texture variants (+ the door batch)")
+					else 0) + 1,
+			"208: shells batch by exactly the buildings' texture variants (+ door + dressing batches)")
 		_assert(tint_set.size() >= 2,
 			"208: the fixture chunk's buildings wear more than one tint")
 		root.remove_child(st2)
@@ -15078,7 +16145,7 @@ func _test_building_boards_209() -> void:
 			"get_remote_sender_id() not in [0, 1]"),
 		"209: the completion announce is server-origin guarded")
 	_assert(_source_has(dun_src, "announce_building_cleared",
-			"upload_building"),
+			"upload_score"),
 		"209: every peer's handler posts under its own account")
 	var trig_src := FileAccess.get_file_as_string(
 		"res://scripts/world/transfer_trigger.gd")
@@ -15086,6 +16153,176 @@ func _test_building_boards_209() -> void:
 			"load_floor\", building_key, 0, true"),
 		"209: Enter building runs the existing transfer")
 	print("[Playtest] Building boards test done.")
+
+
+func _test_leaderboard_p7_291() -> void:
+	print("[Playtest] Leaderboards reconciliation P7 (issue #291)...")
+	var LBScript = load("res://scripts/autoload/leaderboard.gd")
+	var lb: Node = root.get_node_or_null("Leaderboard")
+	_assert(lb != null, "291: Leaderboard autoload exists")
+
+	# 1. AGGREGATE BOARD IDENTITY + SORTS (spec section 11;
+	# fork 7 ruled): named fixed boards. Fastest boards
+	# ascend; most-buildings DESCENDS and must be
+	# pre-registered — ensure_board defaults unknown boards
+	# to ascending, and a wrong-sort Steam board is forever.
+	_assert(str(LBScript.get("BOARD_FASTEST_BUILDING"))
+			== "fastest_building_clear",
+		"291: fastest building board name")
+	_assert(str(LBScript.get("BOARD_FASTEST_BOSS"))
+			== "fastest_boss_kill",
+		"291: fastest boss board name")
+	_assert(str(LBScript.get("BOARD_MOST_BUILDINGS"))
+			== "most_buildings_cleared",
+		"291: most buildings board name")
+	lb.call("_register_defaults")
+	var cfgs291: Dictionary = lb.get("_board_configs")
+	_assert(int((cfgs291.get("fastest_building_clear", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		"291: fastest building sorts ascending")
+	_assert(int((cfgs291.get("fastest_boss_kill", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		"291: fastest boss sorts ascending")
+	_assert(int((cfgs291.get("most_buildings_cleared", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_DESCENDING,
+		"291: most buildings sorts descending (pre-registered)")
+	# Pin (ii): the daily pair is unchanged.
+	_assert(int((cfgs291.get("daily_depth", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_DESCENDING,
+		"291: daily_depth still descends (unchanged)")
+	_assert(int((cfgs291.get("daily_speed", {})
+			as Dictionary).get("sort", -1))
+			== Steam.LEADERBOARD_SORT_METHOD_ASCENDING,
+		"291: daily_speed still ascends (unchanged)")
+	_assert(LBScript.format_score("most_buildings_cleared", 7) == "7",
+		"291: the count board formats as a plain count")
+	_assert(LBScript.format_score("fastest_boss_kill", 95) == "1:35",
+		"291: the boss board formats as m:ss")
+
+	# 2. THE PORTED FLAG (spec section 11; fork 8 ruled):
+	# details slot 4, stamped per-peer at post time from
+	# the local build's state. Red-before: no flag exists.
+	_assert("local_build_ported" in lb,
+		"291: the ported-state seam exists")
+	_assert(lb.has_method("details_with_ported"),
+		"291: details_with_ported exists")
+	_assert(lb.has_method("building_clear_posts"),
+		"291: building_clear_posts planner exists")
+	_assert(lb.has_method("boss_kill_post"),
+		"291: boss_kill_post planner exists")
+	_assert(lb.has_method("buildings_count_post"),
+		"291: buildings_count_post planner exists")
+	if "local_build_ported" in lb:
+		# Issue #290 (P6 landed second): the ambient autoload
+		# value is session state now — single-process MP
+		# sections can legitimately port the suite profile's
+		# record. The default is pinned on a fresh instance.
+		var lb_fresh = load(
+			"res://scripts/autoload/leaderboard.gd").new()
+		_assert(bool(lb_fresh.get("local_build_ported")) == false,
+			"291: fresh by default (pre-P6 no build can be ported)")
+		lb_fresh.free()
+	if lb.has_method("details_with_ported"):
+		_assert(lb.call("details_with_ported", [2, 1, 4, 1], true)
+				== [2, 1, 4, 1, 1],
+			"291: a ported clear posts with the flag set (slot 4)")
+		_assert(lb.call("details_with_ported", [2, 1, 4, 1], false)
+				== [2, 1, 4, 1, 0],
+			"291: a fresh clear posts without the flag")
+		var src291 := [2, 1, 4, 1]
+		lb.call("details_with_ported", src291, true)
+		_assert(src291 == [2, 1, 4, 1],
+			"291: stamping does not mutate the server tuple")
+		_assert(lb.call("details_with_ported", [1], true)
+				== [1, 0, 0, 0, 1],
+			"291: short payloads pad to the flag slot")
+	# Pin (i) through the posting planner — the exact posts
+	# the announce handler uploads, driven by the seam.
+	if "local_build_ported" in lb \
+			and lb.has_method("building_clear_posts"):
+		lb.set("local_build_ported", true)
+		var posts291: Array = lb.call("building_clear_posts",
+			"bld_-128_42", 272, [2, 1, 4, 1],
+			bool(lb.get("local_build_ported")))
+		_assert(posts291 == [["bld_-128_42", 272, [2, 1, 4, 1, 1]],
+				["fastest_building_clear", 272, [2, 1, 4, 1, 1]]],
+			"291: a ported-build clear posts flagged to both boards")
+		lb.set("local_build_ported", false)
+		posts291 = lb.call("building_clear_posts",
+			"bld_-128_42", 272, [2, 1, 4, 1],
+			bool(lb.get("local_build_ported")))
+		_assert(posts291 == [["bld_-128_42", 272, [2, 1, 4, 1, 0]],
+				["fastest_building_clear", 272, [2, 1, 4, 1, 0]]],
+			"291: a fresh-build clear posts unflagged to both boards")
+
+	# 3. BOSS + COUNT POST SHAPES: the flag rides slot 4 on
+	# every board that carries details.
+	if lb.has_method("boss_kill_post"):
+		_assert(lb.call("boss_kill_post", 95, true, 2, 4, true)
+				== ["fastest_boss_kill", 95, [1, 2, 4, 1, 1]],
+			"291: an apex kill posts [is_apex, party, danger, layout, ported]")
+		_assert(lb.call("boss_kill_post", 95, false, 1, 0, false)
+				== ["fastest_boss_kill", 95, [0, 1, 0, 1, 0]],
+			"291: a fresh normal boss kill posts unflagged")
+	if lb.has_method("buildings_count_post"):
+		_assert(lb.call("buildings_count_post", 7, true)
+				== ["most_buildings_cleared", 7, [0, 0, 0, 1, 1]],
+			"291: the count posts with the flag in slot 4")
+		_assert(lb.call("buildings_count_post", 7, false)
+				== ["most_buildings_cleared", 7, [0, 0, 0, 1, 0]],
+			"291: a fresh count posts unflagged")
+
+	# 4. THE BOSS TIMER: injectable-clock statics in the
+	# attempt timer's shape — spawn stamp to death, the
+	# apex flag recorded, a cleared timer posts nothing.
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var dun_methods291 := {}
+	for m291 in DungeonScript.get_script_method_list():
+		dun_methods291[str(m291.get("name", ""))] = true
+	_assert(dun_methods291.has("boss_timer_begin"),
+		"291: the boss timer seam exists")
+	if dun_methods291.has("boss_timer_begin"):
+		DungeonScript.call("boss_timer_begin", 1000000, true)
+		_assert(int(DungeonScript.call(
+				"boss_elapsed_seconds", 1045000)) == 45,
+			"291: boss elapsed reads through the injected clock")
+		_assert(bool(DungeonScript.get("boss_is_apex")) == true,
+			"291: the timer records the apex flag")
+		DungeonScript.call("boss_timer_clear")
+		_assert(int(DungeonScript.call(
+				"boss_elapsed_seconds", 1045000)) == -1,
+			"291: a cleared timer posts nothing")
+		DungeonScript.call("boss_timer_begin", 2000000, false)
+		_assert(bool(DungeonScript.get("boss_is_apex")) == false,
+			"291: a normal boss records apex unflagged")
+		DungeonScript.call("boss_timer_clear")
+
+	# 5. WIRING (source pins): Steam is absent on the VM,
+	# so the uploads no-op — the planners above are the
+	# behavioral surface; these pin that the handlers route
+	# through them and stamp from the local state.
+	var dun_src291 := FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(_source_has(dun_src291, "announce_building_cleared",
+			"building_clear_posts"),
+		"291: the clear announce posts through the planner")
+	_assert(_source_has(dun_src291, "announce_building_cleared",
+			"local_build_ported"),
+		"291: the flag stamps from the local build's state")
+	_assert(_source_has(dun_src291, "announce_boss_killed",
+			"get_remote_sender_id() not in [0, 1]"),
+		"291: the boss announce is server-origin guarded")
+	_assert(_source_has(dun_src291, "announce_boss_killed",
+			"boss_kill_post"),
+		"291: the boss announce posts through the planner")
+	_assert(_source_has(dun_src291, "post_buildings_count",
+			"max_buildings_cleared"),
+		"291: the count post reads the menu's figure")
+	print("[Playtest] Leaderboards P7 test done.")
 
 
 func _test_annex_departure() -> void:
@@ -16336,17 +17573,20 @@ func _test_dock_goods_drops_155() -> void:
 	# ---- Composition: the real tables, as literal maps ---------------
 	# id -> sorted weights (skeleton lists swift_potion twice).
 	var expected := {
-		"goblin": {"count": 10, "chance": 0.4, "luck": 0.5, "shares": [10, 10, 12],
-			"table": {"worn_dagger": [2.0], "iron_sword": [1.0], "swift_boots": [1.0],
+		# Issue #284: each table gained one procedural entry
+		# (goblin worn_dagger w0.8, skeleton iron_sword w0.8,
+		# bat lucky_charm w0.8) — counts/tables/shares moved.
+		"goblin": {"count": 11, "chance": 0.4, "luck": 0.5, "shares": [9, 9, 11],
+			"table": {"worn_dagger": [0.8, 2.0], "iron_sword": [1.0], "swift_boots": [1.0],
 				"scholar_tome": [1.0], "health_potion": [1.5], "swift_potion": [1.0],
 				"upgrade_kit": [1.0], "farm_cash": [1.0], "seed_packet": [1.0], "bait_lure": [1.0]}},
-		"skeleton": {"count": 12, "chance": 0.5, "luck": 1.0, "shares": [7, 7, 10],
-			"table": {"iron_sword": [2.0], "plate_armor": [2.0], "lucky_charm": [1.0],
+		"skeleton": {"count": 13, "chance": 0.5, "luck": 1.0, "shares": [7, 7, 10],
+			"table": {"iron_sword": [0.8, 2.0], "plate_armor": [2.0], "lucky_charm": [1.0],
 				"ember_amulet": [0.7], "health_potion": [1.0], "swift_potion": [1.0, 1.0],
 				"power_elixir": [0.7], "upgrade_kit": [1.0], "farm_cash": [1.0],
 				"seed_packet": [1.0], "bait_lure": [1.0]}},
-		"bat": {"count": 7, "chance": 0.3, "luck": 0.0, "shares": [20, 20, 20],
-			"table": {"health_potion": [2.0], "swift_potion": [1.0], "lucky_charm": [1.0],
+		"bat": {"count": 8, "chance": 0.3, "luck": 0.0, "shares": [17, 17, 17],
+			"table": {"health_potion": [2.0], "swift_potion": [1.0], "lucky_charm": [0.8, 1.0],
 				"upgrade_kit": [1.0], "farm_cash": [1.0], "seed_packet": [1.0], "bait_lure": [1.0]}},
 	}
 	var potions := ["health_potion", "swift_potion", "power_elixir"]
@@ -17179,7 +18419,10 @@ func _test_save_format_pf1() -> void:
 		pidx += 1
 
 	# --- migrate_run: v1 -> v2 changes the stamp (+ the #192 rescale where a bonus exists); idempotent, non-mutating, no deletes.
-	_assert(sm_src.contains("return migrate_run(data)"), "pf1: load_run routes through migrate_run")
+	# Issue #290: the funnel now wraps migrate_run with the
+	# character-record rehydrate; the property (every stored
+	# run routes through migrate_run) is unchanged.
+	_assert(sm_src.contains("_rehydrate_local_build(migrate_run(data))"), "pf1: load_run routes through migrate_run")
 	var msrc_dict := {"theme_id": "dungeon", "save_version": 1,
 		"player_state": {"level": 2, "future_key": {"nested": [1, 2]}},
 		"roster": [{"steam_id": 5, "unknown_entry_key": "x"}]}
@@ -18581,6 +19824,17 @@ class ApexDungeonStub extends Node:
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, pos, value_mult])
 
+	## Issue #288 (audit): the #284 proc-drop branch rpc's
+	## spawn_proc_pickup_allocated on the dungeon; record them (same shape
+	## as spawn_pickup_allocated) instead of erroring, so _drop_and_reward
+	## runs to completion. No kill-drive runs under this stub today — the
+	## recorder is preventive, same gap, same family.
+	var proc_pickups: Array = []
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		proc_pickups.append([record, pos, value_mult])
+
 	var placed: Array = []
 
 	@rpc("any_peer", "call_local")
@@ -18638,6 +19892,15 @@ func _test_apex_mechanics() -> void:
 	root.add_child(holder)
 	# -s script mode has no current_scene; positional SFX needs one.
 	current_scene = holder
+
+	# Issue #288 (audit): the proc-drop recorder exists on ApexDungeonStub
+	# too — same gap, same family; pinned directly since no kill-drive
+	# runs under this stub today.
+	var probe_record := {"base": "health_potion", "rarity": 1}
+	stub.spawn_proc_pickup_allocated(probe_record, Vector3.ZERO, 1.0)
+	_assert(stub.proc_pickups.size() == 1, "288: proc pickup records on ApexDungeonStub")
+	var last_probe: Dictionary = stub.proc_pickups[0][0]
+	_assert(str(last_probe.get("base", "")) == "health_potion", "288: recorded proc record keeps its base")
 
 	# --- Enrage (Apex Bristleback): below 30% HP -> +40% speed, 7s->4s cd.
 	var bdata: Resource = load("res://data/mobs/apex_boar.tres")
@@ -19572,8 +20835,56 @@ class RelicDungeonStub extends Node:
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, pos, value_mult])
 
+	## Issue #288: the #284 proc-drop branch rpc's spawn_proc_pickup_allocated
+	## on the dungeon; record them (same shape as spawn_pickup_allocated)
+	## instead of erroring, so _drop_and_reward runs to completion.
+	var proc_pickups: Array = []
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		proc_pickups.append([record, pos, value_mult])
+
 	func get_player_node(_peer_id: int) -> Node:
 		return null
+
+
+## Stub dungeon for mob-conversion tests (#286 P3): routes kill
+## credit to a stub player, records bounty kills and pickups.
+class ConvertDungeonStub extends Node:
+	var pickups: Array = []
+	var bounty_kills: Array = []
+	var players_by_peer := {}
+
+	func get_player_node(peer_id: int) -> Node:
+		return players_by_peer.get(peer_id)
+
+	func notify_bounty_kill(peer_id: int, mob_id: String, elite: bool) -> void:
+		bounty_kills.append([peer_id, mob_id, elite])
+
+	func is_floor_replay() -> bool:
+		return false
+
+	@rpc("any_peer", "call_local")
+	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
+		pickups.append([item_id, pos, value_mult])
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		pickups.append(["proc", record, pos, value_mult])
+
+
+## Stub player for mob-conversion tests (#286 P3): alive +
+## stealthed flags so _nearest_player() sees it like a real
+## player, plus an XP ledger so kill credit is observable
+## without a full Player scene.
+class ConvertPlayerStub extends Node3D:
+	var alive := true
+	var stealthed := false
+	var xp_gained := 0
+
+	@rpc("any_peer", "call_local")
+	func gain_xp(amount: int) -> void:
+		xp_gained += amount
 
 
 ## Stub player for lobby MP sims: just alive + a peer id, so
@@ -19620,6 +20931,15 @@ class HolyDungeonStub extends Node3D:
 	@rpc("any_peer", "call_local")
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, pos, value_mult])
+
+	## Issue #288: the #284 proc-drop branch rpc's spawn_proc_pickup_allocated
+	## on the dungeon; record them (same shape as spawn_pickup_allocated)
+	## instead of erroring, so _drop_and_reward runs to completion.
+	var proc_pickups: Array = []
+
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		proc_pickups.append([record, pos, value_mult])
 
 
 func _test_apex_relics() -> void:
@@ -19731,7 +21051,21 @@ func _test_apex_relics() -> void:
 	for pk in stub.pickups:
 		if str(pk[0]).begins_with("relic_apex_"):
 			found_any_relic = true
+	# Issue #288: a proc drop lands in proc_pickups (record's "base"), not
+	# pickups — scan both, so the pin reads a real completed drop.
+	for pk in stub.proc_pickups:
+		var rec: Dictionary = pk[0]
+		if str(rec.get("base", "")).begins_with("relic_apex_"):
+			found_any_relic = true
 	_assert(not found_any_relic, "relic3: normal boss drops no relic")
+	# Issue #288: the proc-drop surface, pinned directly — the branch fires
+	# only when the global RNG lands on a proc entry, so the kill above
+	# cannot prove the recorder exists. A synthetic record must land.
+	var probe_record := {"base": "health_potion", "rarity": 1}
+	stub.spawn_proc_pickup_allocated(probe_record, Vector3.ZERO, 1.0)
+	_assert(stub.proc_pickups.size() >= 1, "288: proc pickup records on RelicDungeonStub")
+	var last_probe: Dictionary = stub.proc_pickups[stub.proc_pickups.size() - 1][0]
+	_assert(str(last_probe.get("base", "")) == "health_potion", "288: recorded proc record keeps its base")
 
 	amob.queue_free()
 	nmob.queue_free()
@@ -20096,6 +21430,13 @@ func _test_holy_light_heal() -> void:
 	_assert(float(far.get("hp")) == far_max * 0.5, "holy: ally at 20m not healed")
 	# Phase 2: mob in the 4m beam column takes damage (1.0x base per tick).
 	_assert(float(mob.get("hp")) < mob_hp0, "holy: mob in beam takes damage")
+	# Issue #288: the proc-drop surface on HolyDungeonStub, pinned directly
+	# (same reason as the relic test — the branch is RNG-gated).
+	var probe_record := {"base": "health_potion", "rarity": 1}
+	stub.spawn_proc_pickup_allocated(probe_record, Vector3.ZERO, 1.0)
+	_assert(stub.proc_pickups.size() >= 1, "288: proc pickup records on HolyDungeonStub")
+	var last_probe: Dictionary = stub.proc_pickups[stub.proc_pickups.size() - 1][0]
+	_assert(str(last_probe.get("base", "")) == "health_potion", "288: recorded proc record keeps its base")
 	# Cleanup.
 	stub.remove_from_group("dungeon")
 	stub.queue_free()
@@ -21415,8 +22756,8 @@ func _test_snapshot_yaw() -> void:
 	_assert(src.contains("yaw_v: float"), "push_snapshot takes yaw_v")
 	# Caller passes _yaw (and, since issue #104 Phase 3, equipped_ids;
 	# since issue #126 Phase 1, rod_out too).
-	_assert(src.contains('rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"))'),
-		"caller passes _yaw (and, since #167, max_hp; since #163, downed; since #172, the revive pool fraction; since #184, the ATK SPD investment; since #206 that term is bonus + tree)")
+	_assert(src.contains('rpc("push_snapshot", global_position, hp, level, alive, _yaw, equipped_ids, rod_out, max_hp, downed, _revive_pool_frac, bonus_atk_spd + _tree_stat("atk_spd"), equipped_proc)'),
+		"caller passes _yaw (and, since #167, max_hp; since #163, downed; since #172, the revive pool fraction; since #184, the ATK SPD investment; since #206 that term is bonus + tree; since #284 the equipped proc records)")
 	_assert(src.contains("eq_ids: Dictionary = {}"), "push_snapshot takes eq_ids (#104 P3)")
 	_assert(src.contains("rod_out_v: bool = false"), "push_snapshot takes rod_out_v (#126 P1)")
 	# _remote_yaw stored and interpolated with lerp_angle.
@@ -24057,6 +25398,13 @@ class _DungeonStub146:
 	@rpc("any_peer", "call_local")
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		spawns.append([item_id, count])
+
+	# Issue #286 P3 (harness fix, same latent gap as RelicDungeonStub):
+	# _drop_and_reward's P1 proc branch calls spawn_proc_pickup_allocated;
+	# without it a proc drop roll aborts the reward mid-function.
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		spawns.append(["proc", record, pos, value_mult])
 
 
 ## Issue #146: sections modeling IN-LEVEL play need a dungeon
@@ -27623,8 +28971,8 @@ func _test_atk_spd_184() -> void:
 		"184(s2): the snapshot writes the mirror var net_bonus_atk_spd")
 	_assert(absf(mult_of.call(rep) - 1.25) < 0.001,
 		"184(s2): atk_spd_mult() off the replica reads the mirror (1.25)")
-	_assert(psrc.contains("downed, _revive_pool_frac, bonus_atk_spd + _tree_stat(\"atk_spd\"))"),
-		"184(s2): the emit call site carries the sender's bonus_atk_spd (labeled source pin; since #206 the term is bonus + tree, spec section 4.5)")
+	_assert(psrc.contains("downed, _revive_pool_frac, bonus_atk_spd + _tree_stat(\"atk_spd\"), equipped_proc)"),
+		"184(s2): the emit call site carries the sender's bonus_atk_spd (labeled source pin; since #206 the term is bonus + tree, spec section 4.5; since #284 the equipped proc records ride last)")
 	# The divided SERVER gate at the mirror value: this replica
 	# is the server's copy of its player — its equipped state
 	# set as replication leaves it (equipped_ids; equip_stack
@@ -28310,7 +29658,9 @@ func _test_atk_spd_retune_192() -> void:
 	var smconsts: Dictionary = load("res://scripts/autoload/save_manager.gd").get_script_constant_map()
 	_assert(int(smconsts.get("SAVE_VERSION", -1)) == 2,
 		"192: SAVE_VERSION is 2 (the retune is a format version, not a silent reinterpretation)")
-	_assert(smsrc.contains("return migrate_run(data)"),
+	# Issue #290: the funnel wraps migrate_run with the
+	# character-record rehydrate; single-funnel property kept.
+	_assert(smsrc.contains("_rehydrate_local_build(migrate_run(data))"),
 		"192: load_run routes every stored run through migrate_run (the single funnel) [source pin]")
 	var bonus_in := func(run: Dictionary, key: String) -> float:
 		var ps: Dictionary = run.get(key, {})
@@ -34123,6 +35473,218 @@ func _test_mob_status_rings_173() -> void:
 	print("[Playtest] Mob status rings (issue #173) done")
 
 
+## Issue #286 P3: dungeon mob conversion (spec §8) — team field,
+## team-aware targeting, mob-vs-mob damage, aura team respect,
+## golden-ring presentation (derived from the snapshot mask),
+## timed conversion with refresh, kill credit, server-decided flips.
+## Literals throughout: team 0 = hostile (today's only side),
+## team 1 = player-aligned; STATUS_CONVERT bit = 64 (slot 6, gold).
+func _test_mob_conversion_286() -> void:
+	print("[Playtest] Dungeon mob conversion (issue #286 P3)...")
+	# Cross-section hygiene (the P1 pattern, made synchronous):
+	# earlier sections queue_free their fixtures, but deferred
+	# frees never execute during _run — the nodes linger in
+	# their groups and hijack _pick_target/_nearest_player
+	# scans (green-run 286(i)/(ii) failures) and break later
+	# sections' group iterations (the bounty int(null)). Free
+	# them NOW; they are finished sections' garbage.
+	for g in ["mobs", "players", "dungeon", "decoys", "structures"]:
+		for n in get_nodes_in_group(g):
+			(n as Node).free()
+	var holder := Node3D.new()
+	holder.name = "MobConversion286Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")
+	var slime_data: Resource = load("res://data/mobs/slime.tres")
+	var ward_data: Resource = load("res://data/mobs/gravewarden.tres")
+	var make_mob := func(pos: Vector3, mob_data: Resource) -> Node:
+		var m = MobScene.instantiate()
+		m.setup(60, mob_data)
+		holder.add_child(m)
+		m.global_position = pos
+		return m
+	# --- Red-before gate: the conversion API must exist. On the
+	# unmodified tree this assert fails and the section stops here —
+	# no mob can target another mob (spec §13 P3 red-before).
+	var probe = make_mob.call(Vector3(400, 0, 400), slime_data)
+	if not probe.has_method("convert_to_side"):
+		_assert(false, "286(i) RED-BEFORE: Mob has no convert_to_side — no mob can target another mob on the unmodified tree")
+		holder.free()
+		print("[Playtest] Dungeon mob conversion (issue #286 P3) done.")
+		return
+	# --- (vi) defaults: fresh mobs are team 0, mask 0 ----------
+	_assert(int(probe.get("team")) == 0, "286(vi): a fresh mob is team 0 (today's only side)")
+	_assert(int(probe.call("status_mask")) == 0, "286(vi): a fresh mob's status mask is 0")
+	# Conversion affix data entry (Appendix A pattern).
+	var ProcItems: GDScript = load("res://scripts/items/proc_items.gd")
+	var cdef: Dictionary = ProcItems.call("affix_def", "conversion")
+	_assert(not cdef.is_empty() and str(cdef.get("hook", "")) == "on_kill", "286: Conversion affix data entry exists on the on-kill hook")
+	_assert((cdef.get("band", []) as Array) == [0.05, 0.15], "286: Conversion band is the 5–15% chance placeholder")
+	# --- (i) a converted mob targets former allies, never players --
+	var conv = make_mob.call(Vector3(0, 0, 0), slime_data)
+	var foe = make_mob.call(Vector3(3, 0, 0), slime_data)
+	var ply = ConvertPlayerStub.new()
+	ply.name = "ConvPlayer"
+	holder.add_child(ply)
+	ply.add_to_group("players")
+	ply.global_position = Vector3(1, 0, 0)  # CLOSER than the foe
+	_assert(bool(conv.call("convert_to_side", 1)) == true, "286(i): convert_to_side accepts a living hostile mob")
+	_assert(int(conv.get("team")) == 1, "286(i): the converted mob is team 1")
+	_assert(int(conv.call("status_mask")) == 64, "286: a converted mob's mask carries STATUS_CONVERT (bit 64)")
+	var tgt = conv.call("_pick_target")
+	_assert(tgt == foe, "286(i): a converted mob targets a former ally (nearest hostile mob)")
+	_assert(tgt != ply, "286(i): a converted mob never targets a player, even the closest one")
+	conv.set("_target", foe)
+	var foe_hp0: float = float(foe.get("hp"))
+	conv.call("_do_attack")
+	_assert(float(foe.get("hp")) < foe_hp0, "286(i): the converted mob's attack damages its former ally")
+	# --- (ii) team-0 prioritizes players over converted mobs -----
+	var hunter = make_mob.call(Vector3(20, 0, 0), slime_data)
+	ply.global_position = Vector3(1, 0, 0)
+	conv.global_position = Vector3(22, 0, 0)  # 2m from hunter, player 19m
+	_assert(hunter.call("_pick_target") == ply, "286(ii): a team-0 mob prioritizes the player over a nearer converted mob")
+	ply.set("stealthed", true)
+	_assert(hunter.call("_pick_target") == conv, "286(ii): with no player in range, a team-0 mob targets the converted mob")
+	ply.set("stealthed", false)
+	ply.set("alive", false)
+	_assert(hunter.call("_pick_target") == conv, "286(ii): with the player dead, a team-0 mob targets the converted mob")
+	ply.set("alive", true)
+	# --- (iii) expiry: the timer reverts the team --------------
+	conv.call("_tick_convert", 7.0)
+	_assert(int(conv.get("team")) == 1, "286(iii): conversion survives 7s of its 15s duration")
+	conv.call("_tick_convert", 8.0)
+	_assert(int(conv.get("team")) == 0, "286(iii): conversion expires at 15s and the mob reverts to team 0")
+	_assert(int(conv.call("status_mask")) == 0, "286(iii): the ring bit clears on revert")
+	conv.call("convert_to_side", 1)
+	conv.call("_tick_convert", 10.0)
+	conv.call("convert_to_side", 1)  # refresh
+	conv.call("_tick_convert", 10.0)
+	_assert(int(conv.get("team")) == 1, "286(iii): re-conversion refreshes the timer (10s + 10s < 15s after refresh)")
+	conv.call("_tick_convert", 6.0)
+	_assert(int(conv.get("team")) == 0, "286(iii): the refreshed timer still expires")
+	# --- (iii) room-clear: converted mobs don't count -----------
+	# Bare-dungeon pattern (the wave-stall watchdog harness):
+	# the scene carries no $Mobs child (it is built by _ready),
+	# so the holder is made by hand and the dungeon is never
+	# added to the tree (keeps the "dungeon" group clean).
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var dun = DungeonScript.new()
+	var mobs_node := Node3D.new()
+	mobs_node.name = "Mobs"
+	dun.add_child(mobs_node)
+	var c1 = MobScene.instantiate()
+	c1.setup(61, slime_data)
+	mobs_node.add_child(c1)
+	var c2 = MobScene.instantiate()
+	c2.setup(62, slime_data)
+	mobs_node.add_child(c2)
+	_assert(int(dun.call("_mobs_alive")) == 2, "286(iii): two living hostile mobs count toward room-clear")
+	# Team set directly: the mobs are off-tree (the bare-dungeon
+	# pattern), so convert_to_side's server check cannot run here
+	# (multiplayer is null off-tree). The flip itself is pinned
+	# on in-tree mobs in the timer leg above; this leg pins the
+	# _mobs_alive counting site only.
+	c1.set("team", 1)
+	_assert(int(dun.call("_mobs_alive")) == 1, "286(iii): a converted mob does not count toward room-clear while alive")
+	c1.set("team", 0)
+	_assert(int(dun.call("_mobs_alive")) == 2, "286(iii): a reverted mob counts toward room-clear again")
+	dun.free()
+	# --- (iv) a converted mob's kills credit the converter -------
+	var stub_dgn = ConvertDungeonStub.new()
+	stub_dgn.add_to_group("dungeon")
+	root.add_child(stub_dgn)
+	var credit = ConvertPlayerStub.new()
+	credit.name = "CreditPlayer"
+	holder.add_child(credit)
+	stub_dgn.players_by_peer[1] = credit
+	var killer = make_mob.call(Vector3(10, 0, 10), slime_data)
+	var victim = make_mob.call(Vector3(12, 0, 10), slime_data)
+	killer.call("convert_to_side", 1)
+	killer.set("_target", victim)
+	for i in 5:
+		killer.call("_do_attack")
+	_assert(not bool(victim.get("alive")), "286(iv): the converted mob's attacks kill its former ally")
+	_assert(int(credit.get("xp_gained")) == 10, "286(iv): the kill credits the converting player (slime XP 10)")
+	_assert((stub_dgn.get("bounty_kills") as Array) == [[1, "slime", false]], "286(iv): the bounty kill is recorded for the converter")
+	# No double-dip: the converted mob's own death pays once.
+	var xp_before: int = int(credit.get("xp_gained"))
+	killer.call("take_damage", 999.0, 1, killer.global_position)
+	_assert(int(credit.get("xp_gained")) == xp_before + 10, "286(iv): the converted mob's own death pays its own drop roll once, no double-dip")
+	stub_dgn.free()
+	# --- (v) the Gravewarden aura heals same-team only ----------
+	var ward = make_mob.call(Vector3(60, 0, 60), ward_data)
+	var w0 = make_mob.call(Vector3(62, 0, 60), slime_data)
+	var w1 = make_mob.call(Vector3(64, 0, 60), slime_data)
+	w0.set("hp", 10.0)
+	w1.set("hp", 10.0)
+	w1.call("convert_to_side", 1)
+	ward.call("_support_tick")
+	_assert(absf(float(w0.get("hp")) - 13.0) < 0.001, "286(v): the team-0 aura heals a team-0 ally (+3.0 per 0.5s tick)")
+	_assert(absf(float(w1.get("hp")) - 10.0) < 0.001, "286(v): the team-0 aura does NOT heal a converted mob")
+	_assert(float(w0.get("_support_dmg_t")) > 0.0, "286(v): the healed ally gets the aura damage buff")
+	_assert(float(w1.get("_support_dmg_t")) == 0.0, "286(v): the unhealed mob gets no aura buff")
+	ward.call("convert_to_side", 1)
+	w0.set("hp", 10.0)
+	w1.set("hp", 10.0)
+	ward.call("_support_tick")
+	_assert(absf(float(w1.get("hp")) - 13.0) < 0.001, "286(v): a converted Gravewarden heals its converted ally")
+	_assert(absf(float(w0.get("hp")) - 10.0) < 0.001, "286(v): a converted Gravewarden does NOT heal team-0 mobs")
+	# --- Conversion affix handler: the real proc_on_kill ---------
+	var dgn = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dgn)
+	for c in dgn.get_node("Players").get_children():
+		c.free()
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	pl.set("class_id", "rogue")
+	pl.name = "Player_1"
+	dgn.get_node("Players").add_child(pl)
+	pl.set("equipped_proc", {0: {"kind": "proc", "base": "worn_dagger", "rarity": 0, "affixes": [{"id": "conversion", "value": 1.0}], "seed": 1, "lottery": false, "ctx": {}}})
+	var dead = make_mob.call(Vector3(30, 0, 30), slime_data)
+	dead.set("alive", false)
+	var near = make_mob.call(Vector3(33, 0, 30), slime_data)
+	pl.call("proc_on_kill", dead, 1)
+	_assert(int(near.get("team")) == 1, "286: Conversion on-kill (chance 1.0) converts the nearest other living hostile mob")
+	pl.set("equipped_proc", {0: {"kind": "proc", "base": "worn_dagger", "rarity": 0, "affixes": [{"id": "conversion", "value": 0.0}], "seed": 1, "lottery": false, "ctx": {}}})
+	var dead2 = make_mob.call(Vector3(50, 0, 50), slime_data)
+	dead2.set("alive", false)
+	var near2 = make_mob.call(Vector3(53, 0, 50), slime_data)
+	pl.call("proc_on_kill", dead2, 1)
+	_assert(int(near2.get("team")) == 0, "286: Conversion on-kill (chance 0.0) converts nothing")
+	dgn.free()
+	# --- (vi) arrows: team-0 never damages a mob; converted does --
+	var archer_data: Resource = load("res://data/mobs/archer.tres")
+	var arc = make_mob.call(Vector3(80, 0, 80), archer_data)
+	var tgt0 = make_mob.call(Vector3(81, 0, 80), slime_data)
+	var arr = load("res://scripts/combat/enemy_arrow.gd").new()
+	arr.setup(Vector3.ZERO, 8.0, 0, 0)
+	holder.add_child(arr)
+	arr.global_position = Vector3(81, 1.0, 80)
+	arr.call("_physics_process", 0.016)
+	_assert(absf(float(tgt0.get("hp")) - 30.0) < 0.001, "286(vi): a team-0 arrow never damages a team-0 mob (same-team skip)")
+	var arc1 = make_mob.call(Vector3(90, 0, 90), archer_data)
+	arc1.call("convert_to_side", 1)
+	var tgt1 = make_mob.call(Vector3(91, 0, 90), slime_data)
+	var arr1 = load("res://scripts/combat/enemy_arrow.gd").new()
+	arr1.setup(Vector3.ZERO, 8.0, 1, 1)
+	holder.add_child(arr1)
+	arr1.global_position = Vector3(91, 1.0, 90)
+	arr1.call("_physics_process", 0.016)
+	_assert(float(tgt1.get("hp")) < 30.0, "286(i): a converted archer's arrow damages a former ally")
+	# --- Source pins: the wiring that the behavior pins ride on ---
+	var mob_src: String = (load("res://scripts/mobs/mob.gd") as GDScript).source_code
+	_assert(mob_src.contains("func convert_to_side"), "286: mob.gd defines convert_to_side")
+	_assert(mob_src.contains("_tick_convert(delta)"), "286: _physics_process ticks the conversion timer")
+	_assert(mob_src.contains("STATUS_CONVERT"), "286: mob.gd carries the STATUS_CONVERT ring bit")
+	_assert(mob_src.contains("TEAM_HOSTILE"), "286: mob.gd names the hostile team")
+	var dgn_src: String = (load("res://scripts/dungeon/dungeon.gd") as GDScript).source_code
+	_assert(dgn_src.contains("team == Mob.TEAM_HOSTILE"), "286: _mobs_alive counts hostile-team mobs only")
+	var pl_src: String = (load("res://scripts/player/player.gd") as GDScript).source_code
+	_assert(pl_src.contains("_proc_convert_nearby"), "286: proc_on_kill routes Conversion to the conversion handler")
+	holder.free()
+	print("[Playtest] Dungeon mob conversion (issue #286 P3) done.")
+
+
 ## Issue #155 (ii): seed tiering — the Quality Seed Packet, the
 ## tiered ledger, the harvest gate, and Jesse's tap/hold UX
 ## semantics at the plot_action boundary. Literal expectations
@@ -34456,6 +36018,13 @@ class DockStub160 extends Node:
 	@rpc("any_peer", "call_local")
 	func spawn_pickup_allocated(item_id: String, pos: Vector3, value_mult: float = 1.0, count: int = 1) -> void:
 		pickups.append([item_id, count])
+
+	# Issue #286 P3 (harness fix, same latent gap as RelicDungeonStub):
+	# _drop_and_reward's P1 proc branch calls spawn_proc_pickup_allocated;
+	# without it a proc drop roll aborts the reward mid-function.
+	@rpc("any_peer", "call_local")
+	func spawn_proc_pickup_allocated(record: Dictionary, pos: Vector3, value_mult: float = 1.0) -> void:
+		pickups.append(["proc", record, pos, value_mult])
 
 
 func _test_dock_mirror_invariant_160() -> void:
@@ -40652,3 +42221,427 @@ func _test_rts_build_complete_251() -> void:
 	for n in displaced_mgrs:
 		n.add_to_group("rts_manager")
 	print("[Playtest] RTS build completion broadcast (issue #251) done.")
+
+## Stub player for mob-variety tests (#292 P8): records the
+## damage / poison / slow deliveries a modifier makes, without
+## a full Player scene.
+class VariantPlayerStub extends Node3D:
+	var alive := true
+	var stealthed := false
+	var hp := 100.0
+	var poison_calls: Array = []
+	var slow_calls: Array = []
+
+	@rpc("any_peer", "call_local")
+	func take_damage(amount: float, _attacker_name: String = "") -> void:
+		hp -= amount
+
+	@rpc("any_peer", "call_local")
+	func apply_poison(duration: float, dps: float, _src_name: String = "") -> void:
+		poison_calls.append([duration, dps])
+
+	@rpc("any_peer", "call_local")
+	func apply_slow(duration: float, mult: float) -> void:
+		slow_calls.append([duration, mult])
+
+
+func _test_mob_variety_292() -> void:
+	print("[Playtest] Procedural mob variety (issue #292 P8)...")
+	# Cross-section hygiene (the P3 pattern): free lingering
+	# fixtures from earlier sections NOW so group scans in this
+	# section see only its own nodes.
+	for g in ["mobs", "players", "dungeon", "decoys", "structures"]:
+		for n in get_nodes_in_group(g):
+			(n as Node).free()
+	var holder := Node3D.new()
+	holder.name = "MobVariety292Holder"
+	root.add_child(holder)
+	current_scene = holder
+	# --- Red-before gate (pin i): the per-spawn roll must exist.
+	# On the unmodified tree there is no variant roll at all.
+	if not ResourceLoader.exists("res://scripts/mobs/mob_variant.gd"):
+		_assert(false, "292(i) RED-BEFORE: no mob variant roll exists on the unmodified tree")
+		holder.free()
+		print("[Playtest] Procedural mob variety (issue #292 P8) done.")
+		return
+	var MV: GDScript = load("res://scripts/mobs/mob_variant.gd")
+	var MobScene: PackedScene = load("res://scenes/mobs/mob.tscn")
+	var slime_data: Resource = load("res://data/mobs/slime.tres")
+	var boss_data: Resource = load("res://data/mobs/boss_boar.tres")
+	var ctx := {"theme": "", "top_floor": false, "level": 1}
+	var make_mob := func(pos: Vector3, mob_data: Resource, elite: bool, champion: bool, variant: Dictionary, hp_scale: float = 1.0, dmg_scale: float = 1.0) -> Node:
+		var m = MobScene.instantiate()
+		m.setup(700, mob_data, hp_scale, dmg_scale, elite, 1.0, champion, variant)
+		holder.add_child(m)
+		m.global_position = pos
+		return m
+	var rec_with := func(mods: Array) -> Dictionary:
+		return {"seed": 42, "hp_band": 1.0, "dmg_band": 1.0,
+			"size_band": 1.0, "speed_band": 1.0,
+			"modifiers": mods, "theme": "", "title": "", "special": ""}
+	# --- (i) regeneration: same seed + context, same record ----
+	var r1: Dictionary = MV.call("roll", 4471, "slime", 1, ctx)
+	var r2: Dictionary = MV.call("roll", 4471, "slime", 1, ctx)
+	_assert(r1 == r2, "292(i): same seed + context regenerates the same variant record")
+	_assert(bool(MV.call("validate", r1, "slime", 1, ctx)), "292(i): a rolled record validates by regeneration")
+	var tampered: Dictionary = r1.duplicate(true)
+	tampered["hp_band"] = float(tampered["hp_band"]) + 0.01
+	_assert(not bool(MV.call("validate", tampered, "slime", 1, ctx)), "292(i): a tampered record does not regenerate (client cannot invent a variant)")
+	var r3: Dictionary = MV.call("roll", 4472, "slime", 1, ctx)
+	_assert(r1 != r3, "292(i): a different seed rolls a different record")
+	# Band widths + modifier counts across many seeds (frequency
+	# is given-tier: regulars 0, elites 1, champions 2 distinct).
+	var bands_ok := true
+	var counts_ok := true
+	for s in range(1, 301):
+		var reg: Dictionary = MV.call("roll", s, "slime", 0, ctx)
+		if absf(float(reg["hp_band"]) - 1.0) > 0.1501 or absf(float(reg["dmg_band"]) - 1.0) > 0.1001:
+			bands_ok = false
+		if float(reg["size_band"]) < 0.8499 or float(reg["size_band"]) > 1.2001:
+			bands_ok = false
+		if float(reg["speed_band"]) < 0.8999 or float(reg["speed_band"]) > 1.1501:
+			bands_ok = false
+		if not (reg["modifiers"] as Array).is_empty():
+			counts_ok = false
+		var eli: Dictionary = MV.call("roll", s, "slime", 1, ctx)
+		if (eli["modifiers"] as Array).size() != 1:
+			counts_ok = false
+		var cha: Dictionary = MV.call("roll", s, "slime", 2, ctx)
+		var cmods: Array = cha["modifiers"]
+		if cmods.size() != 2 or str(cmods[0]["id"]) == str(cmods[1]["id"]):
+			counts_ok = false
+	_assert(bands_ok, "292: regular bands stay inside +-15% hp / +-10% dmg / size 0.85-1.2 / speed 0.9-1.15")
+	_assert(counts_ok, "292: modifier counts are given-tier (regular 0, elite 1, champion 2 distinct)")
+	# Theme weighting (Act 1 flavor): frost context rolls
+	# Frostbound more often than unthemed over the same seeds.
+	var frost_ctx := {"theme": "frost", "top_floor": false, "level": 1}
+	var frost_hits := 0
+	var plain_hits := 0
+	for s in range(1, 401):
+		if bool(MV.call("has_modifier", MV.call("roll", s, "slime", 1, frost_ctx), "frostbound")):
+			frost_hits += 1
+		if bool(MV.call("has_modifier", MV.call("roll", s, "slime", 1, ctx), "frostbound")):
+			plain_hits += 1
+	_assert(frost_hits > plain_hits, "292: frost theme weighting rolls Frostbound more often (%d > %d)" % [frost_hits, plain_hits])
+	# --- (v) bosses roll no bands -------------------------------
+	var boss_rec: Dictionary = MV.call("roll", 99, "boss_boar", 3, ctx)
+	_assert(float(boss_rec["hp_band"]) == 1.0 and float(boss_rec["dmg_band"]) == 1.0 \
+		and (boss_rec["modifiers"] as Array).is_empty(),
+		"292(v): a boss roll is neutral (no bands, no modifiers)")
+	var boss_mob = make_mob.call(Vector3(300, 0, 300), boss_data, false, false,
+		rec_with.call([{"id": "armored", "value": 0.5}]), 2.0, 1.0)
+	_assert(absf(float(boss_mob.get("max_hp")) - float(boss_data.get("health")) * 2.0) < 0.01,
+		"292(v): setup refuses bands on a boss even if handed a banded record")
+	# --- (iii) bands compose with difficulty scaling -------------
+	var banded: Dictionary = rec_with.call([])
+	banded["hp_band"] = 1.1
+	banded["dmg_band"] = 1.2
+	banded["size_band"] = 1.1
+	banded["speed_band"] = 1.1
+	var bm = make_mob.call(Vector3(0, 0, 0), slime_data, false, false, banded, 2.0, 3.0)
+	_assert(absf(float(bm.get("max_hp")) - 30.0 * 2.0 * 1.1) < 0.01,
+		"292(iii): hp band multiplies the already-scaled HP (composes, never replaces)")
+	_assert(absf(float(bm.call("_dmg_mult")) - 1.2) < 0.001,
+		"292(iii): dmg band folds into the outgoing damage multiplier")
+	_assert(absf(float(bm.call("_move_speed_mult")) - 1.1) < 0.001,
+		"292(iii): speed band folds into the move-speed multiplier")
+	_assert(absf((bm.get("_base_scale") as Vector3).x - 1.1) < 0.001,
+		"292(iii): size band multiplies the base scale")
+	# --- (vi) neutral roll is today's game ----------------------
+	var plain = make_mob.call(Vector3(5, 0, 0), slime_data, false, false, {})
+	var neutral = make_mob.call(Vector3(7, 0, 0), slime_data, false, false, MV.call("neutral"))
+	_assert(float(plain.get("max_hp")) == float(neutral.get("max_hp")) \
+		and float(plain.call("_dmg_mult")) == float(neutral.call("_dmg_mult")) \
+		and float(plain.call("_move_speed_mult")) == float(neutral.call("_move_speed_mult")) \
+		and (plain.get("_base_scale") as Vector3) == (neutral.get("_base_scale") as Vector3) \
+		and int(neutral.call("status_mask")) == 0,
+		"292(vi): a neutral (1.0-band) variant is behavior-identical to no variant")
+	# --- (iv) elite modifier readable before first hit ----------
+	var thorned = make_mob.call(Vector3(10, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "thorned", "value": 0.25}]))
+	var label: Label3D = thorned.get_node("Label3D")
+	_assert(label.text.begins_with("Thorned"), "292(iv): nameplate carries the modifier prefix (%s)" % label.text)
+	var sprite: AnimatedSprite3D = thorned.get_node("AnimatedSprite3D")
+	_assert(sprite.modulate != Color.WHITE, "292(iv): per-spawn tint is applied at setup")
+	_assert(thorned.get_node_or_null("VariantTell") != null, "292(iv): permanent effect tell rides spawn data")
+	# --- (ii) replay carries record + champion ------------------
+	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
+	_assert(dsrc.contains("mob.is_champion, mob.variant"),
+		"292(ii): the late-join replay passes is_champion AND the variant record")
+	var champ_rec: Dictionary = MV.call("roll", 1234, "slime", 2, ctx)
+	var host_side = make_mob.call(Vector3(15, 0, 0), slime_data, true, true, champ_rec)
+	var joiner_side = make_mob.call(Vector3(17, 0, 0), slime_data, true, true, champ_rec.duplicate(true))
+	_assert((host_side.get_node("Label3D") as Label3D).text == (joiner_side.get_node("Label3D") as Label3D).text \
+		and float(host_side.get("max_hp")) == float(joiner_side.get("max_hp")) \
+		and (host_side.get_node("AnimatedSprite3D") as AnimatedSprite3D).modulate \
+			== (joiner_side.get_node("AnimatedSprite3D") as AnimatedSprite3D).modulate,
+		"292(ii): a late joiner renders the same variant + champion tell as the host")
+	# --- Modifier behaviors (server-decided, real seams) --------
+	# Armored: damage reduction in take_damage.
+	var armored = make_mob.call(Vector3(20, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "armored", "value": 0.5}]))
+	var arm_hp0: float = float(armored.get("hp"))
+	armored.call("take_damage", 10.0, 0, Vector3(19, 0, 0))
+	_assert(absf((arm_hp0 - float(armored.get("hp"))) - 5.0) < 0.01,
+		"292: Armored halves incoming damage")
+	# Regenerating: HP regen tick.
+	var regen = make_mob.call(Vector3(25, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "regenerating", "value": 0.02}]))
+	regen.set("hp", float(regen.get("max_hp")) - 10.0)
+	regen.call("_tick_variant", 1.0)
+	_assert(float(regen.get("hp")) > float(regen.get("max_hp")) - 10.0,
+		"292: Regenerating restores HP over time")
+	# Swift: speed + attack cooldown.
+	var swift = make_mob.call(Vector3(30, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "swift", "value": 0.3}]))
+	_assert(float(swift.call("_move_speed_mult")) > 1.29, "292: Swift raises move speed")
+	_assert(float(swift.call("_attack_cooldown")) < float(slime_data.get("attack_cooldown")),
+		"292: Swift shortens the attack cooldown")
+	# Venomous: poison DoT on a mob victim + status ring bit.
+	var venom = make_mob.call(Vector3(35, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "venomous", "value": 0.6}]))
+	var venom_victim = make_mob.call(Vector3(36, 0, 0), slime_data, false, false, {})
+	venom.set("_target", venom_victim)
+	venom.call("_do_attack")
+	_assert(float(venom_victim.get("_poison_t")) > 0.0, "292: Venomous poisons its victim")
+	_assert(int(venom_victim.call("status_mask")) & 128 != 0, "292: poison feeds the status rings (bit 128)")
+	var vv_hp: float = float(venom_victim.get("hp"))
+	venom_victim.call("_tick_variant", 1.0)
+	_assert(float(venom_victim.get("hp")) < vv_hp, "292: poison ticks damage over time")
+	# Vampiric: hits heal the mob.
+	var vamp = make_mob.call(Vector3(40, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "vampiric", "value": 0.5}]))
+	vamp.set("hp", float(vamp.get("max_hp")) - 10.0)
+	var vamp_victim = make_mob.call(Vector3(41, 0, 0), slime_data, false, false, {})
+	vamp.set("_target", vamp_victim)
+	# Hostile-vs-hostile melee never happens via _pick_target;
+	# drive the hit-dealt hook directly (the arrow/melee seam).
+	vamp.call("_on_hit_dealt", vamp_victim, 6.0)
+	_assert(float(vamp.get("hp")) > float(vamp.get("max_hp")) - 10.0,
+		"292: Vampiric heals the mob on hit")
+	# Frostbound slows, Ember-touched burns, Storm-touched chains.
+	var frost = make_mob.call(Vector3(45, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "frostbound", "value": 0.3}]))
+	var frost_victim = make_mob.call(Vector3(46, 0, 0), slime_data, false, false, {})
+	frost.call("_on_hit_dealt", frost_victim, 6.0)
+	_assert(float(frost_victim.get("_slow_t")) > 0.0, "292: Frostbound slows its victim")
+	var ember = make_mob.call(Vector3(50, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "ember_touched", "value": 0.5}]))
+	var ember_victim = make_mob.call(Vector3(51, 0, 0), slime_data, false, false, {})
+	ember.call("_on_hit_dealt", ember_victim, 6.0)
+	_assert(float(ember_victim.get("_burn_t")) > 0.0, "292: Ember-touched burns its victim")
+	var storm = make_mob.call(Vector3(55, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "storm_touched", "value": 0.5}]))
+	storm.call("convert_to_side", 1)
+	var storm_victim = make_mob.call(Vector3(56, 0, 0), slime_data, false, false, {})
+	var storm_chain = make_mob.call(Vector3(58, 0, 0), slime_data, false, false, {})
+	var chain_hp: float = float(storm_chain.get("hp"))
+	storm.call("_on_hit_dealt", storm_victim, 6.0)
+	_assert(float(storm_chain.get("hp")) < chain_hp, "292: Storm-touched chains to a nearby opposing mob")
+	# Volatile: explodes on death against the opposing side.
+	var volatile = make_mob.call(Vector3(60, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "volatile", "value": 2.0}]))
+	volatile.call("convert_to_side", 1)
+	var blast_victim = make_mob.call(Vector3(61, 0, 0), slime_data, false, false, {})
+	var blast_hp: float = float(blast_victim.get("hp"))
+	volatile.call("take_damage", 999.0, 0, Vector3(59, 0, 0))
+	_assert(not bool(volatile.get("alive")) and float(blast_victim.get("hp")) < blast_hp,
+		"292: Volatile explodes on death (converted: against its former side)")
+	# --- (vii) converted variant keeps its variant --------------
+	var conv_thorned = make_mob.call(Vector3(70, 0, 0), slime_data, true, false,
+		rec_with.call([{"id": "thorned", "value": 0.5}]))
+	var record_before: Dictionary = (conv_thorned.get("variant") as Dictionary).duplicate(true)
+	conv_thorned.call("convert_to_side", 1)
+	_assert((conv_thorned.get("variant") as Dictionary) == record_before,
+		"292(vii): conversion touches no spawn-side variant state")
+	var former_ally = make_mob.call(Vector3(71, 0, 0), slime_data, false, false, {})
+	var ally_hp: float = float(former_ally.get("hp"))
+	conv_thorned.call("take_damage", 10.0, 0, former_ally.global_position, false, former_ally)
+	_assert(float(former_ally.get("hp")) < ally_hp,
+		"292(vii): a converted Thorned brute reflects its former allies' hits")
+	_assert(conv_thorned.get_node_or_null("VariantTell") != null \
+		and int(conv_thorned.call("status_mask")) & 64 != 0,
+		"292(vii): variant tell and golden conversion ring compose")
+	# --- Named mini-boss (champion + title + special) -----------
+	var top_ctx := {"theme": "", "top_floor": true, "level": 6}
+	var mini_rec: Dictionary = MV.call("roll", 777, "slime", 2, top_ctx)
+	_assert(str(mini_rec.get("title", "")) != "" and str(mini_rec.get("special", "")) in ["slam", "charge"],
+		"292: a top-floor champion rolls a generated title + one special (mini-boss)")
+	var mini = make_mob.call(Vector3(80, 0, 0), slime_data, true, true, mini_rec)
+	_assert(bool(mini.get("_is_miniboss")), "292: the mini-boss flag is set from the record")
+	_assert((mini.get_node("Label3D") as Label3D).text.contains(str(mini_rec["title"])),
+		"292: the mini-boss nameplate carries its generated title")
+	var plain_champ_rec: Dictionary = MV.call("roll", 777, "slime", 2, ctx)
+	_assert(str(plain_champ_rec.get("title", "")) == "",
+		"292: a non-top-floor champion rolls no mini-boss title")
+	# --- Converted arrows never hit players ---------------------
+	var ply = VariantPlayerStub.new()
+	ply.name = "VariantPlayer"
+	holder.add_child(ply)
+	ply.add_to_group("players")
+	ply.global_position = Vector3(90, 0, 90)
+	var arr = load("res://scripts/combat/enemy_arrow.gd").new()
+	arr.setup(Vector3.ZERO, 8.0, 1, 1)
+	holder.add_child(arr)
+	arr.global_position = Vector3(90, 1.0, 90)
+	arr.call("_physics_process", 0.016)
+	_assert(float(ply.get("hp")) == 100.0, "292: a converted mob's arrow never damages a player")
+	holder.free()
+	print("[Playtest] Procedural mob variety (issue #292 P8) done.")
+
+
+## Issue #293 (P8 follow-up, §A2.4 pin viii): Act 2
+## building-theme weighting. A frost building's elites roll
+## frost-family modifiers at the weighted rate and their
+## drops match the identity — driven through the real
+## BuildingTheme identity, not a fabricated theme string.
+func _test_building_variant_293() -> void:
+	print("[Playtest] Building variant weighting (issue #293)...")
+	var BT = load("res://scripts/world/building_theme.gd")
+	var WorldGenRes = load("res://scripts/world/world_gen.gd")
+	var FloorGenRes = load("res://scripts/world/floor_gen.gd")
+	var MV = load("res://scripts/mobs/mob_variant.gd")
+	var ProcItemsRes = load("res://scripts/items/proc_items.gd")
+	var seed: int = WorldGenRes.WORLD_SEED
+	# Red-before gate: the unified family read must exist.
+	# On the unmodified tree _variant_ctx reads variant_theme
+	# ("" on synthesized floors), so the building identity
+	# never reaches the roll and elites roll unweighted.
+	var probe_theme = FloorGenRes.theme_for(
+		{"key": "0,0", "kind": "city", "floors": 3,
+		"theme_family": "frost"}, 0, 2, false)
+	if not probe_theme.has_method("variant_family"):
+		_assert(false, "293(viii) RED-BEFORE: no building identity reaches the variant ctx on the unmodified tree")
+		print("[Playtest] Building variant weighting (issue #293) done.")
+		return
+	# --- Seam unification: one family read -------------------
+	_assert(str(probe_theme.call("variant_family")) == "frost",
+		"293: a frost building floor reads frost for variants")
+	var district_theme = FloorGenRes.theme_for(
+		{"key": "0,0", "kind": "city", "floors": 3,
+		"theme_family": "city"}, 0, 2, false)
+	_assert(str(district_theme.call("variant_family")) == "",
+		"293: a district building rolls unthemed variants (no modifier family)")
+	var depths_theme = load("res://data/levels/theme_depths.tres")
+	_assert(str(depths_theme.call("variant_family")) == "frost"
+		and str(depths_theme.get("theme_family")) == "",
+		"293: Act 1 depths flavor stands, boss-pool family stays unstamped")
+	var village_theme = load("res://data/levels/theme_village.tres")
+	_assert(str(village_theme.call("variant_family")) == "",
+		"293: an unthemed Act 1 floor rolls unthemed variants")
+	# --- (viii) real frost building, weighted roll -----------
+	var city: Dictionary = {}
+	for gx in range(-6, 7):
+		for gz in range(-6, 7):
+			var st: Dictionary = WorldGenRes.settlement_in_cell(
+				seed, gx, gz)
+			if not st.is_empty() and str(st["kind"]) == "city":
+				city = st
+				break
+		if not city.is_empty():
+			break
+	_assert(not city.is_empty(), "293(viii): fixture city found")
+	var frost_key := ""
+	var frost_rec: Dictionary = {}
+	if not city.is_empty():
+		var ccen: Vector2 = city.get("center", Vector2.ZERO)
+		var ccx := int(floor(ccen.x
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		var ccz := int(floor(ccen.y
+			/ float(WorldGenRes.CHUNK_SIZE)))
+		for cx in range(ccx - 3, ccx + 4):
+			for cz in range(ccz - 3, ccz + 4):
+				var chunk = WorldGenRes.generate_chunk(cx, cz, seed)
+				for b in chunk.buildings:
+					var wlx2 := cx * 16 + int(b[0])
+					var wlz2 := cz * 16 + int(b[1])
+					if str(BT.call("identity_for", wlx2,
+							wlz2).get("family", "")) != "frost":
+						continue
+					var k := "%d,%d" % [wlx2, wlz2]
+					var r: Dictionary = FloorGenRes.record_for(k)
+					if r.is_empty():
+						continue
+					frost_key = k
+					frost_rec = r
+					break
+				if frost_key != "":
+					break
+			if frost_key != "":
+				break
+	_assert(frost_key != "",
+		"293(viii): fixture frost building found")
+	if frost_key != "":
+		_assert(str(frost_rec.get("theme_family", "")) == "frost",
+			"293(viii): the record carries the frost identity")
+		var th = FloorGenRes.theme_for(frost_rec, 0, 2, false)
+		var family := str(th.call("variant_family"))
+		_assert(family == "frost",
+			"293(viii): building identity reaches the variant ctx")
+		var frost_ctx := {"theme": family, "top_floor": false,
+			"level": 1}
+		var plain_ctx := {"theme": "", "top_floor": false,
+			"level": 1}
+		var frost_hits := 0
+		var plain_hits := 0
+		for s in range(1, 401):
+			if bool(MV.call("has_modifier",
+					MV.call("roll", s, "slime", 1, frost_ctx),
+					"frostbound")):
+				frost_hits += 1
+			if bool(MV.call("has_modifier",
+					MV.call("roll", s, "slime", 1, plain_ctx),
+					"frostbound")):
+				plain_hits += 1
+		_assert(frost_hits > plain_hits * 3 / 2,
+			"293(viii): frost building elites roll Frostbound at the weighted rate (%d > %d of 400)" % [frost_hits, plain_hits])
+		var rec: Dictionary = MV.call("roll", 4471, "slime", 1,
+			frost_ctx)
+		_assert(str(rec.get("theme", "")) == "frost",
+			"293(viii): the variant record carries the building family")
+	# --- (viii) drops match identity -------------------------
+	var drop_frost := 0
+	var drop_plain := 0
+	for s in range(1, 301):
+		for themed in [true, false]:
+			var drec: Dictionary = ProcItemsRes.roll_record(s,
+				"iron_sword", 3, {"profile": "generic",
+				"luck": 0.0, "cycle": 1, "buildings": 0,
+				"depth": 1, "mob_id": "slime",
+				"theme": "frost" if themed else ""})
+			for a in drec.get("affixes", []):
+				var d: Dictionary = ProcItemsRes.affix_def(
+					str(a["id"]))
+				if str(d.get("theme", "")) == "frost":
+					if themed:
+						drop_frost += 1
+					else:
+						drop_plain += 1
+	_assert(drop_frost > drop_plain * 3 / 2,
+		"293(viii): drops match identity, frost affixes lean weighted (%d > %d)" % [drop_frost, drop_plain])
+	# Boss-pool filter intact: a boss profile still draws
+	# only its theme even with a foreign ctx theme.
+	var boss_rec: Dictionary = ProcItemsRes.roll_record(424242,
+		"iron_sword", 4, {"profile": "boss_frost", "luck": 100.0,
+		"cycle": 1, "buildings": 0, "depth": 3,
+		"mob_id": "boss_boar", "theme": "fire"})
+	var boss_all_frost := not (boss_rec.get("affixes", []) as Array).is_empty()
+	for a in boss_rec.get("affixes", []):
+		var bd: Dictionary = ProcItemsRes.affix_def(str(a["id"]))
+		if str(bd.get("theme", "")) != "frost":
+			boss_all_frost = false
+	_assert(boss_all_frost,
+		"293: the boss theme pool filter is unchanged by the ctx lean")
+	# --- True building-top mini-boss gate --------------------
+	var dungeon_src := FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(dungeon_src.contains("building_floors - 1")
+		and not dungeon_src.contains("floor_index >= 2"),
+		"293: mini-boss gate reads true building top, not the depth approximation")
+	_assert(dungeon_src.contains("variant_family()"),
+		"293: the variant ctx reads the unified family seam")
+	var mob_src := FileAccess.get_file_as_string(
+		"res://scripts/mobs/mob.gd")
+	_assert(mob_src.contains("drop_theme"),
+		"293(viii): the drop ctx carries the variant identity")
+	print("[Playtest] Building variant weighting (issue #293) done.")

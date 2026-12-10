@@ -66,6 +66,7 @@ const WorldGen := preload("res://scripts/world/world_gen.gd")
 const ChunkData := preload("res://scripts/world/chunk_data.gd")
 const BuildingGen := preload("res://scripts/world/building_gen.gd")
 const BuildingSelect := preload("res://scripts/world/building_select.gd")
+const BuildingTheme := preload("res://scripts/world/building_theme.gd")
 const ScatterGen := preload("res://scripts/world/scatter_gen.gd")
 const WorldCache := preload("res://scripts/world/world_cache.gd")
 const TransferTrigger := preload("res://scripts/world/transfer_trigger.gd")
@@ -366,7 +367,8 @@ func _redress_changed_chunks(old_inputs: Dictionary) -> void:
 			rec["solid_buildings"] = 0
 			fresh_b = {"b_done": false, "cursor": 0,
 				"bnode": null, "buckets": {},
-				"door_xforms": [], "shell_total": 0,
+				"door_xforms": [], "dress_xforms": [],
+				"dress_colors": [], "shell_total": 0,
 				"collision_shapes": 0, "playable_doors": 0,
 				"solid_buildings": 0}
 			if not (data.buildings as Array).is_empty():
@@ -402,7 +404,8 @@ func _redress_changed_chunks(old_inputs: Dictionary) -> void:
 				"b": fresh_b if fresh_b != null else {
 					"b_done": true, "cursor": 0,
 					"bnode": rec.get("buildings"),
-					"buckets": {}, "door_xforms": [],
+					"buckets": {}, "door_xforms": [], "dress_xforms": [],
+				"dress_colors": [],
 					"shell_total": 0, "collision_shapes": 0,
 					"playable_doors": 0,
 					"solid_buildings": 0},
@@ -461,6 +464,7 @@ var _building_mats: Array = [] ## #208: the six facade variants
 var _interior_mat: StandardMaterial3D = null
 var _terrain_mat: StandardMaterial3D = null
 var _door_mat: StandardMaterial3D = null
+var _dressing_mat: StandardMaterial3D = null ## #289: theme dressing batch
 var _scatter_meshes := {}
 
 
@@ -1186,7 +1190,8 @@ func _detail_job(rec: Dictionary) -> Dictionary:
 	var dj = rec.get("detail_job")
 	if dj == null:
 		dj = {"b": {"b_done": false, "cursor": 0, "bnode": null,
-				"buckets": {}, "door_xforms": [], "shell_total": 0,
+				"buckets": {}, "door_xforms": [], "dress_xforms": [],
+				"dress_colors": [], "shell_total": 0,
 				"collision_shapes": 0, "playable_doors": 0,
 				"solid_buildings": 0},
 			"s": {"s_done": false, "started": false,
@@ -1725,6 +1730,8 @@ func _buildings_job_step(rec: Dictionary, job: Dictionary) -> bool:
 	var cz: int = data.cz
 	var shell_buckets: Dictionary = job["buckets"]
 	var door_xforms: Array = job["door_xforms"]
+	var dress_xforms: Array = job["dress_xforms"]
+	var dress_colors: Array = job["dress_colors"]
 	var shell_total := int(job["shell_total"])
 	var collision_shapes := int(job["collision_shapes"])
 	var playable_doors := int(job["playable_doors"])
@@ -1787,13 +1794,26 @@ func _buildings_job_step(rec: Dictionary, job: Dictionary) -> bool:
 		node.add_child(body)
 		var variant := facade_variant(WorldGen.WORLD_SEED,
 			wlx, wlz)
+		# Issue #289 (P5): the building theme identity —
+		# exterior palette shift toward the family, plus
+		# signage + ground dressing below. Constant
+		# dressing: the same read at any size.
+		var identity := BuildingTheme.identity_for(wlx, wlz)
+		var tint: Color = identity["facade_tint"]
+		# Tinted facade color per floor, computed once —
+		# assembly runs inside the step budget.
+		var floor_cols := {}
 		for p in plan["pieces"]:
 			if not bool(p["shell"]):
 				continue
 			var xf := Transform3D(Basis.from_scale(p["s"]), origin + (p["c"] as Vector3))
+			var pfloor := facade_floor(p["c"], floors)
+			if not floor_cols.has(pfloor):
+				floor_cols[pfloor] = facade_color(
+					WorldGen.WORLD_SEED, wlx, wlz, style,
+					pfloor).lerp(tint, 0.55)
 			_bucket_add(shell_buckets, variant, xf,
-				facade_color(WorldGen.WORLD_SEED, wlx, wlz,
-					style, facade_floor(p["c"], floors)))
+				floor_cols[pfloor])
 			shell_total += 1
 			_add_box_shape(body, xf)
 			collision_shapes += 1
@@ -1844,8 +1864,34 @@ func _buildings_job_step(rec: Dictionary, job: Dictionary) -> bool:
 			solid_buildings += 1
 			_bucket_add(shell_buckets, variant, slab_xf,
 				facade_color(WorldGen.WORLD_SEED, wlx, wlz,
-					style, 0))
+					style, 0).lerp(tint, 0.55))
 			shell_total += 1
+		# Issue #289 (P5): signage tell + ground dressing.
+		# Decals/props in the dressing batch — no collision,
+		# no lights; the read is identical at a glance
+		# regardless of size (constant dressing, §14).
+		var banner_size := Vector3(3.2, 0.9, 0.1) if wall < 2 \
+			else Vector3(0.1, 0.9, 3.2)
+		dress_xforms.append(Transform3D(
+			Basis.from_scale(banner_size),
+			gap_c + (door["normal"] as Vector3) * 0.12
+				+ Vector3(0, BuildingGen.DOOR_H + 0.55, 0)))
+		dress_colors.append(identity["banner_color"])
+		if str(identity["ground_kind"]) != "":
+			var step_c: Vector3 = door["doorstep"]
+			var ground_size := Vector3(2.6, 0.06, 1.8) \
+				if wall < 2 else Vector3(1.8, 0.06, 2.6)
+			dress_xforms.append(Transform3D(
+				Basis.from_scale(ground_size),
+				step_c + Vector3(0, 0.03, 0)))
+			dress_colors.append(identity["ground_color"])
+			if str(identity["ground_kind"]) == "arc":
+				var arc_size := Vector3(0.18, 0.08, 1.8) \
+					if wall < 2 else Vector3(1.8, 0.08, 0.18)
+				dress_xforms.append(Transform3D(
+					Basis.from_scale(arc_size),
+					step_c + Vector3(0, 0.05, 0)))
+				dress_colors.append(identity["arc_color"])
 	job["cursor"] = idx
 	job["shell_total"] = shell_total
 	job["collision_shapes"] = collision_shapes
@@ -1868,6 +1914,9 @@ func _buildings_job_step(rec: Dictionary, job: Dictionary) -> bool:
 			whites.append(Color.WHITE)
 		node.add_child(_piece_multimesh(door_xforms, whites,
 			_door_mat))
+	if not dress_xforms.is_empty():
+		node.add_child(_piece_multimesh(dress_xforms,
+			dress_colors, _dressing_mat))
 	rec["buildings"] = node
 	job["b_done"] = true
 	return true
@@ -2208,6 +2257,12 @@ func _ensure_assets() -> void:
 	_building_mat = StandardMaterial3D.new()
 	_building_mat.albedo_texture = _window_texture()
 	_building_mat.roughness = 0.9
+	# Issue #289: instance colors only reach the render
+	# with vertex_color_use_as_albedo — without it the
+	# facade tints (#204) and the theme palette shift
+	# (#289) are both fiction. Frames caught it: dressed
+	# buildings rendered white/tan, no family read.
+	_building_mat.vertex_color_use_as_albedo = true
 	# Issue #208: six facade texture variants — three
 	# window-grid phase offsets x the shipped texture and
 	# its 180-degree rotation (the texture is near-symmetric
@@ -2228,6 +2283,7 @@ func _ensure_assets() -> void:
 		m.albedo_texture = tex_b if i >= 3 else tex_a
 		m.uv1_offset = Vector3(offs[i % 3].x, offs[i % 3].y, 0.0)
 		m.roughness = 0.9
+		m.vertex_color_use_as_albedo = true
 		_building_mats.append(m)
 	_interior_mat = StandardMaterial3D.new()
 	_interior_mat.albedo_color = Color(0.84, 0.80, 0.74)
@@ -2235,6 +2291,17 @@ func _ensure_assets() -> void:
 	_door_mat = StandardMaterial3D.new()
 	_door_mat.albedo_color = Color(0.36, 0.24, 0.14)
 	_door_mat.roughness = 0.95
+	# Issue #289 (P5): theme dressing (banner + ground
+	# marks) batches under one white material; the family
+	# color rides the instance color. No new lights.
+	_dressing_mat = StandardMaterial3D.new()
+	_dressing_mat.albedo_color = Color.WHITE
+	_dressing_mat.roughness = 0.9
+	_dressing_mat.vertex_color_use_as_albedo = true
+	# Unshaded: the signage read must survive any sun
+	# angle (SNES register — flat sign colors).
+	_dressing_mat.shading_mode = \
+		BaseMaterial3D.SHADING_MODE_UNSHADED
 	for t in SCATTER_MODELS:
 		_scatter_meshes[t] = _glb_mesh(SCATTER_MODELS[t])
 

@@ -6,6 +6,7 @@
 script = ExtResource("1")
 theme_id = "depths"
 display_name = "The Depths"
+variant_theme = "frost"
 grid_size = 24
 cell_size = 2.0
 clear_radius = 3

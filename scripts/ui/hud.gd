@@ -3291,6 +3291,9 @@ var _equip_button: Button
 ## chosen via focus + ui_accept, "" while the bag owns the selection.
 var _selected_slot := ""
 var _unequip_button: Button = null
+## Issue #284: reroll/swap buttons (lottery items only).
+var _reroll_button: Button = null
+var _swap_button: Button = null
 
 
 func _build_character_panel() -> void:
@@ -3430,6 +3433,23 @@ func _build_character_panel() -> void:
 	_unequip_button.disabled = true
 	_unequip_button.pressed.connect(_on_unequip_pressed)
 	actions.add_child(_unequip_button)
+	# Issue #284 (spec §5): reroll a selected lottery item —
+	# the confirm dialog states the exact destruction odds
+	# (from the owned count) and gold cost before commit.
+	_reroll_button = Button.new()
+	_reroll_button.name = "RerollButton"
+	_reroll_button.text = "Reroll (lottery)"
+	_reroll_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_reroll_button.disabled = true
+	_reroll_button.pressed.connect(_on_reroll_pressed.bind(false))
+	actions.add_child(_reroll_button)
+	_swap_button = Button.new()
+	_swap_button.name = "SwapAffixButton"
+	_swap_button.text = "Swap affix (lottery)"
+	_swap_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_swap_button.disabled = true
+	_swap_button.pressed.connect(_on_reroll_pressed.bind(true))
+	actions.add_child(_swap_button)
 
 
 func _selected_bag_index() -> int:
@@ -3551,6 +3571,18 @@ func _refresh_char_actions() -> void:
 	if _selected_slot != "" and _player != null:
 		live = not (_player.equipped_entry(_selected_slot) as Dictionary).is_empty()
 	_unequip_button.disabled = not live
+	# Issue #284: reroll/swap live only on a selected
+	# procedural lottery item.
+	var can_reroll := false
+	if _player != null and _reroll_button != null:
+		var sel := _selected_bag_index()
+		if sel >= 0 and sel < _player.inventory.size():
+			var rec: Dictionary = (_player.inventory[sel] as Dictionary).get("proc", {})
+			can_reroll = bool(rec.get("lottery", false))
+	if _reroll_button != null:
+		_reroll_button.disabled = not can_reroll
+	if _swap_button != null:
+		_swap_button.disabled = not can_reroll
 	# Issue #156: this refresh changes the panel's focusable set
 	# WITHOUT re-chaining — if the Unequip button just disabled
 	# under the pad's focus, focus would rest on the dead control.
@@ -3580,7 +3612,9 @@ func refresh_inventory(p: Player) -> void:
 			item_label.add_theme_color_override("font_color", Color(0.75, 0.75, 0.75))
 		else:
 			var item := entry["item"] as ItemData
-			var label := item.display_name
+			# Issue #284: procedural entries read their
+			# generated name.
+			var label := Player.entry_display_name(entry)
 			# Issue #113 Phase 1: an upgraded stack reads "Iron Sword +3",
 			# and the weapon slot adds the detail line under the name.
 			var ulevel := int(entry.get("upgrade_level", 0))
@@ -3603,7 +3637,7 @@ func refresh_inventory(p: Player) -> void:
 			continue
 		var entry: Dictionary = p.inventory[i]
 		var item := entry["item"] as ItemData
-		var label := item.display_name
+		var label := Player.entry_display_name(entry)
 		# Issue #113 Phase 1: upgraded stacks read "Iron Sword +3" in
 		# the bag too (same read as the slot box).
 		if int(entry.get("upgrade_level", 0)) > 0:
@@ -3617,6 +3651,17 @@ func refresh_inventory(p: Player) -> void:
 		var summary := _item_summary(item)
 		if summary != "":
 			label += "  " + summary
+		# Issue #284: affix lines for procedural entries.
+		var prec: Dictionary = entry.get("proc", {})
+		if not prec.is_empty():
+			var parts: Array[String] = []
+			for a in prec.get("affixes", []):
+				parts.append("%s %s" % [str((a as Dictionary).get("id", "")),
+					str(snappedf(float((a as Dictionary).get("value", 0.0)), 0.01))])
+			if bool(prec.get("lottery", false)):
+				parts.append("LOTTERY")
+			if not parts.is_empty():
+				label += "  [" + ", ".join(parts) + "]"
 		if not item.allowed_classes.is_empty():
 			label += "  [%s only]" % _class_tag(item)
 		row.text = label
@@ -3661,6 +3706,39 @@ func _on_dispose_pressed() -> void:
 					_player.dispose_item(sel))
 		return
 	_player.dispose_item(sel)
+
+
+## Issue #284 (spec §5): the reroll confirm — exact odds
+## (from the owned lottery count) and gold cost stated
+## BEFORE the player commits; destruction announced after.
+func _on_reroll_pressed(swap: bool) -> void:
+	if _player == null:
+		return
+	var sel := _selected_bag_index()
+	if sel < 0 or sel >= _player.inventory.size():
+		toast("Select a lottery item first.")
+		return
+	var entry: Dictionary = _player.inventory[sel]
+	var rec: Dictionary = entry.get("proc", {})
+	if not bool(rec.get("lottery", false)):
+		toast("Only lottery items can be rerolled.")
+		return
+	var owned: int = _player.owned_lottery_count()
+	var odds := ProcItems.reroll_odds(owned)
+	var cost := ProcItems.reroll_cost(int(rec.get("rarity", 0)), swap)
+	var disp := Player.entry_display_name(entry)
+	_show_quit_confirm(
+		"Reroll %s?\n\nDestruction risk: %d%% (you own %d lottery item%s)\nCost: $%d (you have $%d)\n\n%s" % [
+			disp, int(round(odds * 100.0)), owned,
+			"s" if owned != 1 else "", cost,
+			_player.supermarket_cash,
+			"Swap re-rolls one affix itself." if swap \
+				else "Re-rolls one affix's value."],
+		func() -> void:
+			if _player != null and sel < _player.inventory.size():
+				var res: Dictionary = _player.reroll_proc_item(sel, swap)
+				if not bool(res.get("ok", false)):
+					toast("Reroll refused: %s" % str(res.get("reason", "?"))))
 
 
 func _on_use_pressed() -> void:

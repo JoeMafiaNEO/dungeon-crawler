@@ -60,6 +60,12 @@ var lobby_visibility: String = "public"  # public, friends, private
 var lobby_player_cap: int = 4
 ## Allow strangers to join a continued save (fresh level-1 characters).
 var lobby_open_roster: bool = false
+## Issue #290 (spec §10): "fresh builds only" host option — a
+## PvP host can require builds created in-session instead of
+## a ported solo build. Published to Steam lobby data like
+## the other host options; the server refuses a ported build
+## at join with a named message.
+var host_fresh_builds_only: bool = false
 ## Issue #266: Warlord Standalone hosting. host_mode selects the
 ## hosted game ("dungeon" default / "warlord"); a warlord lobby
 ## carries the picked map (canonical JSON + its hash) and the
@@ -286,6 +292,8 @@ func _on_lobby_created(connect_result: int, new_lobby_id: int) -> void:
 	Steam.setLobbyData(lobby_id, "difficulty_preset", host_difficulty_preset)
 	Steam.setLobbyData(lobby_id, "player_cap", str(lobby_player_cap))
 	Steam.setLobbyData(lobby_id, "visibility", lobby_visibility)
+	Steam.setLobbyData(lobby_id, "fresh_builds_only",
+		"1" if host_fresh_builds_only else "0")
 	if host_mode == "warlord":
 		# Issue #266: the Warlord lobby advertises its mode, map
 		# (name + hash only — the map itself travels by RPC on
@@ -788,6 +796,9 @@ func load_floor(building_key: String, floor_idx: int,
 		if entry:
 			Dungeon.attempt_begin(building_key,
 				Time.get_ticks_msec())
+			# Issue #291: a fresh visit starts with no boss
+			# clock (the attempt lifecycle).
+			Dungeon.boss_timer_clear()
 	get_tree().change_scene_to_file(
 		"res://scenes/dungeon/dungeon.tscn")
 
@@ -806,6 +817,8 @@ func load_world_from_floor() -> void:
 		# Issue #209: leaving the building abandons the
 		# attempt — no post; re-entry starts a fresh one.
 		Dungeon.attempt_clear()
+		# Issue #291: the boss clock abandons with it.
+		Dungeon.boss_timer_clear()
 	get_tree().change_scene_to_file(Dungeon.WORLD_SCENE)
 
 
@@ -1465,6 +1478,8 @@ func _on_lobby_joined(joined_id: int, _permissions: int, _locked: bool, response
 	var loot_str := Steam.getLobbyData(lobby_id, "loot_mult")
 	host_difficulty = float(diff_str) if diff_str != "" else 1.0
 	host_loot_mult = float(loot_str) if loot_str != "" else 1.0
+	host_fresh_builds_only = Steam.getLobbyData(
+		lobby_id, "fresh_builds_only") == "1"
 
 
 func _on_connected_to_server() -> void:
@@ -1830,6 +1845,8 @@ func start_continued_run() -> void:
 	# is never saved, and a restored party has no active
 	# attempt until it exits and re-enters via the street.
 	Dungeon.attempt_clear()
+	# Issue #291: the boss clock ends with the attempt.
+	Dungeon.boss_timer_clear()
 	# Broadcast the level load to all clients (they pull state via
 	# register_class, and the server matches them against the saved roster).
 	# Without this the host loads alone and clients sit in staging forever.

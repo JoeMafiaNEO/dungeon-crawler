@@ -6,6 +6,30 @@ extends Resource
 
 @export var theme_id: String = ""
 @export var display_name: String = ""
+## Issue #292 P8 (§A2.4): the floor's variant theme family
+## ("fire" | "frost" | "storm" | "" = unthemed). Elite
+## modifier rolls weight toward the family. This is the
+## Act 1 authored floor-flavor leg (depths/misty_docks).
+@export var variant_theme: String = ""
+## Issue #289 (P5): the Act 2 building theme family this
+## synthesized floor belongs to (fire/frost/storm or a
+## district kind); "" on authored themes (Act 1, home).
+## The boss loot pool reads it — street and pool agree.
+@export var theme_family: String = ""
+
+
+## Issue #293 (P8 follow-up, §A2.4): the ONE family read
+## for mob variants — the building identity where P5
+## stamped one (elemental families only; district kinds
+## carry no modifier family), else the authored Act 1
+## flavor. The two exports stay distinct legs: stamping
+## the authored flavor into theme_family would make Act 1
+## bosses draw the building theme pool, which is P5's
+## contract to keep "" on authored themes.
+func variant_family() -> String:
+	if theme_family in ["fire", "frost", "storm"]:
+		return theme_family
+	return variant_theme
 
 # --- Layout ---
 @export var grid_size: int = 24 ## cells per side (arena is grid_size x grid_size)

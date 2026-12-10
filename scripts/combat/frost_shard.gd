@@ -93,6 +93,10 @@ func _ready() -> void:
 	add_child(light)
 	if velocity.length() > 0.01:
 		rotation.y = atan2(velocity.x, velocity.z)
+	# Issue #287: the item overlay composes over the tree
+	# body (§12.2) — tint + proc presence from the caster's
+	# equipped records; the body above is never touched.
+	ProcEffects.apply_projectile_overlay(self, owner_peer)
 
 
 func _physics_process(delta: float) -> void:
