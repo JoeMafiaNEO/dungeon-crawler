@@ -330,6 +330,7 @@ func _run() -> void:
 	_test_rts_civ_unique_sprites_301()
 	_test_building_group_296()
 	_test_production_queue_299()
+	_test_queue_scroll_303()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -8374,6 +8375,140 @@ func _test_production_queue_299() -> void:
 		if is_instance_valid(n):
 			(n as Node).add_to_group("rts_manager")
 	print("[Playtest] Production queue (issue #299) done.")
+## Issue #303 (Jesse's ruling): building queue screens
+## scroll. Pins: (i) the queue popup caps at
+## QUEUE_POPUP_MAX_H and scrolls when a full group
+## queue overflows it, with the Close button still
+## inside the scroll (reachable, not clipped away);
+## (ii) the train grid caps at TRAIN_GRID_MAX_H when
+## the group union overflows it, gear button outside
+## the scroll; (iii) a short queue shows at natural
+## height (no forced tall panel); (iv) no other
+## surface gains scrolling — the build panel has no
+## ScrollContainer anywhere in its subtree.
+func _test_queue_scroll_303() -> void:
+	print("[Playtest] Queue screens scroll (issue #303)...")
+	var probe = load("res://scripts/rts/rts_hud.gd").new()
+	var has_surface: bool = probe.has_method("_cap_queue_popup") \
+		and probe.has_method("_cap_train_grid")
+	probe.free()
+	_assert(has_surface, "303: scroll caps exist (i)")
+	if not has_surface:
+		print("[Playtest] Queue screens scroll (issue #303) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS303Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 99999,
+		"food": 99999, "gold": 99999, "stone": 99999}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var mk_building := func(btype: String, pos: Vector3) -> Node3D:
+		var b = load("res://scripts/rts/building.gd").new()
+		b.name = "RTSBuilding_303_" + btype
+		holder.add_child(b)
+		b.setup(0, btype, load("res://scripts/rts/civ_data.gd").new())
+		b.global_position = pos
+		b.set("rts_manager", mgr)
+		b.set_process(false)
+		return b
+	var hud = load("res://scripts/rts/rts_hud.gd").new()
+	root.add_child(hud)
+	hud.set("_manager", mgr)
+	hud.set("_faction_id", 0)
+	# (i) full group queue: 3 barracks at max queue (5
+	# each) = 15 rows + headers + totals + villagers.
+	var group: Array = []
+	for i in 3:
+		var b = mk_building.call("barracks", Vector3(i * 7, 0, 0))
+		for j in 5:
+			b.call("queue_unit", "spearman")
+		group.append(b)
+	hud.set("_train_group", group)
+	hud.call("_refresh_queue_popup")
+	hud.call("_cap_queue_popup")
+	var scroll = hud.get("_queue_scroll")
+	var rows := hud.get("_queue_rows") as Control
+	var content := rows.get_combined_minimum_size().y
+	_assert(scroll != null
+		and int(scroll.get("vertical_scroll_mode")) \
+			== ScrollContainer.SCROLL_MODE_AUTO
+		and float(scroll.custom_minimum_size.y) == 480.0
+		and content > 480.0,
+		"303: full group queue caps + scrolls (i)")
+	var close_found := false
+	for c in rows.get_children():
+		if c is Button and str((c as Button).text) == "Close":
+			close_found = true
+	_assert(close_found,
+		"303: Close stays in the scroll (reachable) (i)")
+	# (ii) train grid: 5-type group union = 26 train
+	# buttons over 2 columns = 13 rows > the 260 cap.
+	var mixed: Array = []
+	for btype in ["barracks", "archery_range", "siege_workshop",
+			"monastery", "town_hall"]:
+		mixed.append(mk_building.call(btype, Vector3(30, 0, 0)))
+	hud.call("show_train_menu_group", mixed)
+	hud.call("_cap_train_grid")
+	var tscroll = hud.get("_train_scroll")
+	var tgrid := hud.get("_train_panel").get_node(
+		"VBoxContainer/TrainScroll/TrainGrid") as Control
+	_assert(tscroll != null
+		and float(tscroll.custom_minimum_size.y) == 260.0
+		and tgrid.get_combined_minimum_size().y > 260.0,
+		"303: train grid caps + scrolls on a wide union (ii)")
+	# Gear button sits outside the scroll (sibling of
+	# the scroll in the panel's VBox), so it is never
+	# scrolled away.
+	var gear_outside := false
+	var tvb: Node = (hud.get("_train_panel") as Node).get_node("VBoxContainer")
+	for c in tvb.get_children():
+		if c is Button and str((c as Button).text).begins_with("⚙"):
+			gear_outside = c.get_parent() == tvb
+	_assert(gear_outside,
+		"303: gear button outside the train scroll (ii)")
+	# (iii) short queue: one building, one unit — the
+	# popup shows at natural height, not the cap.
+	hud.set("_train_group", [group[0]])
+	(group[0] as Node).call("cancel_queue_item", 4)
+	(group[0] as Node).call("cancel_queue_item", 3)
+	(group[0] as Node).call("cancel_queue_item", 2)
+	(group[0] as Node).call("cancel_queue_item", 1)
+	hud.call("_refresh_queue_popup")
+	hud.call("_cap_queue_popup")
+	_assert(float(scroll.custom_minimum_size.y) < 480.0,
+		"303: short queue at natural height (iii)")
+	# (iv) no scroll anywhere in the build panel.
+	var build_scroll := false
+	var bp = hud.get("_build_panel")
+	var stack: Array = [bp]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is ScrollContainer:
+			build_scroll = true
+		for c in n.get_children():
+			stack.append(c)
+	_assert(not build_scroll,
+		"303: build panel gains no scrolling (iv)")
+	hud.free()
+	current_scene = prev_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] Queue screens scroll (issue #303) done.")
 ## Issue #284 (procedural items P1): record round-trip,
 ## deterministic generation, server-rolled drops, profile
 ## weighting, boss theme pools, luck, reroll odds, stacking.

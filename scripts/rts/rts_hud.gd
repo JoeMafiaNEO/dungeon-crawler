@@ -42,6 +42,44 @@ var _train_panel: PanelContainer = null
 var _train_title: Label = null
 var _train_buttons: Dictionary = {}
 var _train_building: Node3D = null
+# Issue #303: scroll caps (px) for the two queue
+# screens. 720p is the verified resolution: the queue
+# popup cap leaves room for its panel frame, the train
+# grid cap leaves room for title + gear + bottom pin.
+var _train_scroll: ScrollContainer = null
+const TRAIN_GRID_MAX_H := 260.0
+const QUEUE_POPUP_MAX_H := 480.0
+
+
+## Issue #303: cap the train grid's visible height at
+## TRAIN_GRID_MAX_H; short lists show at natural height.
+## Plain method so pins drive it without a frame wait.
+## Rows are queue_free'd (deferred), so the height
+## counts only children not queued for deletion —
+## otherwise a rebuilt short list still measures tall.
+func _cap_train_grid() -> void:
+	if _train_scroll == null:
+		return
+	var grid := _train_panel.get_node("VBoxContainer/TrainScroll/TrainGrid")
+	_train_scroll.custom_minimum_size = Vector2(0, minf(_live_content_height(grid), TRAIN_GRID_MAX_H))
+
+
+## Live-children content height of a container
+## (skips rows queue_free'd but not yet deleted).
+func _live_content_height(box: Control) -> float:
+	var total := 0.0
+	var live := 0
+	for c in box.get_children():
+		if c is Control and not (c as Node).is_queued_for_deletion():
+			total += (c as Control).get_combined_minimum_size().y
+			live += 1
+	if live > 1 and box is BoxContainer:
+		total += float(live - 1) * float((box as BoxContainer).get_theme_constant("separation"))
+	if live > 1 and box is GridContainer:
+		var cols := maxi(1, (box as GridContainer).columns)
+		var rows_n := int(ceil(float(live) / float(cols)))
+		total += float(rows_n - 1) * float((box as GridContainer).get_theme_constant("v_separation"))
+	return total
 # Issue #297 (F5): tech buttons in the unique building's panel.
 var _tech_buttons: Dictionary = {}
 # Issue #296 (RTS F3): the selected building group behind
@@ -174,17 +212,28 @@ func _build_panels() -> void:
 	_train_title = Label.new()
 	_train_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	tvb.add_child(_train_title)
+	# Issue #303 (Jesse's ruling): the production popup
+	# scrolls — a group union over 17 troop types is 9
+	# grid rows. The scroll caps the grid; the gear
+	# button below it stays outside the scroll and
+	# reachable. No other UI surface scrolls.
+	_train_scroll = ScrollContainer.new()
+	_train_scroll.name = "TrainScroll"
+	_train_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_train_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	tvb.add_child(_train_scroll)
 	var tgrid := GridContainer.new()
 	tgrid.columns = 2
 	tgrid.add_theme_constant_override("h_separation", 8)
 	tgrid.add_theme_constant_override("v_separation", 4)
-	tvb.add_child(tgrid)
+	_train_scroll.add_child(tgrid)
 	tgrid.name = "TrainGrid"
 	# Issue #299 (RTS F4): gear opens the queue popup.
 	var gear := Button.new()
 	gear.text = "⚙ Queue"
 	gear.pressed.connect(_toggle_queue_popup)
 	tvb.add_child(gear)
+	call_deferred("_cap_train_grid")
 	add_child(_train_panel)
 	_build_queue_popup()
 
@@ -301,7 +350,7 @@ func show_train_menu(building: Node3D) -> void:
 	_train_panel.visible = true
 	call_deferred("_pin_train_panel")
 	_train_title.text = "%s — train units" % CivData.type_display_name(btype)
-	var grid := _train_panel.get_node("VBoxContainer/TrainGrid")
+	var grid := _train_panel.get_node("VBoxContainer/TrainScroll/TrainGrid")
 	for c in grid.get_children():
 		c.queue_free()
 	_train_buttons.clear()
@@ -325,6 +374,7 @@ func show_train_menu(building: Node3D) -> void:
 			grid.add_child(tbtn)
 			_tech_buttons[tech_id] = tbtn
 	_refresh_train_buttons()
+	call_deferred("_cap_train_grid")
 
 
 func hide_train_menu() -> void:
@@ -368,7 +418,7 @@ func show_train_menu_group(buildings: Array) -> void:
 		btype.replace("_", " ").capitalize(), group.size()]) \
 		if same_type else ("Buildings x%d — train units"
 			% group.size())
-	var grid := _train_panel.get_node("VBoxContainer/TrainGrid")
+	var grid := _train_panel.get_node("VBoxContainer/TrainScroll/TrainGrid")
 	for c in grid.get_children():
 		c.queue_free()
 	_train_buttons.clear()
@@ -381,6 +431,7 @@ func show_train_menu_group(buildings: Array) -> void:
 		grid.add_child(btn)
 		_train_buttons[utype] = btn
 	_refresh_train_buttons()
+	call_deferred("_cap_train_grid")
 
 
 func _unit_button_text(utype: String) -> String:
@@ -686,10 +737,16 @@ func _on_season_ended(event_id: String) -> void:
 
 
 # Issue #299 (RTS F4, spec §4): gear popup — production
-# queue management + villager assignment. Fit-to-screen,
-# no scroll, never pauses (plain Control overlay).
+# queue management + villager assignment. Plain Control
+# overlay, never pauses. Issue #303 (Jesse's ruling):
+# the popup SCROLLS — a 3-barracks group at max queue
+# is ~25 rows, taller than a 720p screen. The rows
+# live in a ScrollContainer capped at QUEUE_POPUP_MAX_H;
+# totals + villager controls stay inside the scroll, so
+# they are reachable by scrolling, never clipped away.
 var _queue_popup: PanelContainer = null
 var _queue_rows: VBoxContainer = null
+var _queue_scroll: ScrollContainer = null
 
 
 func _build_queue_popup() -> void:
@@ -697,10 +754,24 @@ func _build_queue_popup() -> void:
 	_queue_popup.set_anchors_preset(Control.PRESET_CENTER)
 	_queue_popup.custom_minimum_size = Vector2(460, 0)
 	_queue_popup.visible = false
+	_queue_scroll = ScrollContainer.new()
+	_queue_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_queue_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	_queue_popup.add_child(_queue_scroll)
 	_queue_rows = VBoxContainer.new()
 	_queue_rows.add_theme_constant_override("separation", 3)
-	_queue_popup.add_child(_queue_rows)
+	_queue_scroll.add_child(_queue_rows)
 	add_child(_queue_popup)
+
+
+## Issue #303: cap the queue popup's visible height at
+## QUEUE_POPUP_MAX_H; short queues show at natural
+## height. Plain method so pins drive it directly.
+func _cap_queue_popup() -> void:
+	if _queue_scroll == null:
+		return
+	_queue_scroll.custom_minimum_size = Vector2(460,
+		minf(_live_content_height(_queue_rows), QUEUE_POPUP_MAX_H))
 
 
 func _toggle_queue_popup() -> void:
@@ -803,7 +874,9 @@ func _refresh_queue_popup() -> void:
 	close.pressed.connect(func() -> void:
 		_queue_popup.visible = false)
 	_queue_rows.add_child(close)
-	# Fit-to-screen: recenter once rows have sized.
+	# Fit-to-screen: cap the scroll height, then recenter
+	# once rows have sized.
+	call_deferred("_cap_queue_popup")
 	call_deferred("_recenter_queue_popup")
 
 
