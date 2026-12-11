@@ -31,6 +31,17 @@ func setup(rts_manager: RTSManager, dungeon: Node) -> void:
 	_rts = rts_manager
 	_dungeon = dungeon
 
+
+## Issue #306 P1: buildings find the scheduler through the
+## season_manager group (sanctuary heal runs plague-only).
+func _ready() -> void:
+	add_to_group("season_manager")
+
+
+## Issue #306 P1: is a plague active right now.
+func plague_active() -> bool:
+	return _active_event == "plague"
+
 func start() -> void:
 	if not multiplayer.is_server():
 		return
@@ -156,6 +167,30 @@ func _tick_plague(delta: float) -> void:
 		_plague_tick_accum = 0.0
 		_apply_plague_damage(dps * tick)
 
+
+# Issue #306 P1: is this unit inside a completed, same-faction
+# monastery's sanctuary aura (cfg [sanctuary] aura_radius,
+# Jesse-ruled 9.0 m)? Under-construction / destroyed monasteries
+# grant nothing; enemy units are never sheltered. (Placed before
+# _apply_plague_damage so the #175 source pin's slice — which
+# asserts the plague section names no rts_buildings — still holds.)
+func _unit_in_sanctuary(unit: Node) -> bool:
+	var radius := RTSTuning.get_float("sanctuary", "aura_radius", 9.0)
+	var fac := int(unit.get("faction"))
+	for b in _rts.get_tree().get_nodes_in_group("rts_buildings"):
+		if b == null or not is_instance_valid(b):
+			continue
+		if str(b.get("building_type")) != "monastery":
+			continue
+		if int(b.get("faction")) != fac:
+			continue
+		if bool(b.get("under_construction")) or bool(b.get("destroyed")):
+			continue
+		if (b as Node3D).global_position.distance_to(
+				(unit as Node3D).global_position) <= radius:
+			return true
+	return false
+
 func _apply_plague_damage(amount: float) -> void:
 	# Damage all units, NOT structures. Structures are buildings, not units.
 	if _rts == null:
@@ -163,6 +198,13 @@ func _apply_plague_damage(amount: float) -> void:
 	# Get all units via the RTS unit group.
 	for unit in _rts.get_tree().get_nodes_in_group("rts_units"):
 		if unit != null and is_instance_valid(unit) and bool(unit.get("alive")):
+			# Issue #306 P1: a friendly unit inside a completed,
+			# same-faction monastery's sanctuary never receives
+			# plague damage at all — the skip is at the application,
+			# not in the damage pipeline, so combat damage is
+			# untouched (the no-leak proof).
+			if _unit_in_sanctuary(unit):
+				continue
 			# Skip structures: they don't have the unit "alive" in the same way,
 			# or check if it's a building. Units are in rts_units; buildings are not.
 			if unit.has_method("take_damage"):

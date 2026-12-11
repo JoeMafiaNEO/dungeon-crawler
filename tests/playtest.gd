@@ -331,6 +331,7 @@ func _run() -> void:
 	_test_building_group_296()
 	_test_production_queue_299()
 	_test_queue_scroll_303()
+	_test_monastery_sanctuary_306()
 	_test_standalone_tab_302()
 	_test_villager_auto_stay_304()
 	_test_farming_f0_305()
@@ -8517,6 +8518,166 @@ func _test_queue_scroll_303() -> void:
 		if is_instance_valid(n):
 			(n as Node).add_to_group("rts_manager")
 	print("[Playtest] Queue screens scroll (issue #303) done.")
+## Issue #306 P1: monastery sanctuary aura (immunity + heal, core).
+func _test_monastery_sanctuary_306() -> void:
+	print("[Playtest] Monastery sanctuary (issue #306 P1)...")
+	var probe = load("res://scripts/rts/building.gd").new()
+	var has_surface: bool = probe.has_method("_sanctuary_scan") \
+		and probe.has_method("_sanctuary_heal")
+	probe.free()
+	var sm_probe = load("res://scripts/rts/season_manager.gd").new()
+	has_surface = has_surface and sm_probe.has_method("plague_active") \
+		and sm_probe.has_method("_unit_in_sanctuary")
+	sm_probe.free()
+	var hud_probe = load("res://scripts/rts/rts_hud.gd").new()
+	has_surface = has_surface and hud_probe.has_method("_season_warning_text")
+	hud_probe.free()
+	_assert(has_surface, "306: sanctuary surface exists (i)")
+	if not has_surface:
+		print("[Playtest] Monastery sanctuary (issue #306 P1) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS306Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true},
+		1: {"resources": {"wood": 500, "food": 500,
+		"gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1, 1: -1})
+	var mk_building := func(btype: String, fac: int, pos: Vector3):
+		var b = load("res://scripts/rts/building.gd").new()
+		holder.add_child(b)
+		b.setup(fac, btype, load("res://scripts/rts/civ_data.gd").new())
+		b.global_position = pos
+		b.set("rts_manager", mgr)
+		b.set_process(false)
+		return b
+	var mk_unit := func(utype: String, fac: int, pos: Vector3):
+		var u = load("res://scripts/rts/unit.gd").new()
+		holder.add_child(u)
+		u.setup(fac, utype, load("res://scripts/rts/civ_data.gd").new())
+		u.global_position = pos
+		u.set("hp", float(u.get("max_hp")))
+		u.set_process(false)
+		return u
+	var mon = mk_building.call("monastery", 0, Vector3(0, 0, 0))
+	var friendly_in = mk_unit.call("villager", 0, Vector3(2, 0, 0))
+	var friendly_out = mk_unit.call("villager", 0, Vector3(30, 0, 0))
+	var enemy_in = mk_unit.call("villager", 1, Vector3(2, 0, 0))
+	var spearman = mk_unit.call("spearman", 1, Vector3(3, 0, 0))
+	var sm = load("res://scripts/rts/season_manager.gd").new()
+	holder.add_child(sm)
+	sm.call("setup", mgr, holder)
+	sm.call("_start_event", "plague")
+	# (i) one plague tick: the friendly unit inside the aura
+	# takes 0; the friendly unit outside takes the full 5.0.
+	var hp_in := float(friendly_in.get("hp"))
+	var hp_out := float(friendly_out.get("hp"))
+	sm.call("_tick_active_event", 1.0)
+	_assert(float(friendly_in.get("hp")) == hp_in,
+		"306: friendly unit inside the aura takes 0 plague damage (i)")
+	_assert(float(friendly_out.get("hp")) == hp_out - 5.0,
+		"306: friendly unit outside the aura takes full plague damage (i)")
+	# (iii) an enemy unit inside the aura takes full plague damage.
+	_assert(float(enemy_in.get("hp")) == hp_in - 5.0,
+		"306: enemy unit inside the aura takes full plague damage (iii)")
+	# (ii) the no-leak proof: the same sheltered unit takes full
+	# damage from a spearman in the same frame (8.0, no reduction).
+	friendly_in.call("take_damage", 8.0, spearman)
+	_assert(float(friendly_in.get("hp")) == hp_in - 8.0,
+		"306: sheltered unit still takes full combat damage (ii)")
+	# (iv) the unit crosses out of the aura: the next tick hits it.
+	friendly_in.global_position = Vector3(30, 0, 0)
+	var hp_moved := float(friendly_in.get("hp"))
+	sm.call("_tick_active_event", 1.0)
+	_assert(float(friendly_in.get("hp")) == hp_moved - 5.0,
+		"306: unit that crossed out takes plague damage next tick (iv)")
+	# (v) the heal runs DURING plague at 1.5 HP/s, capped at max_hp.
+	friendly_in.global_position = Vector3(2, 0, 0)
+	friendly_in.set("hp", 10.0)
+	mon.call("_sanctuary_scan")
+	mon.call("_sanctuary_heal", 1.0)
+	_assert(float(friendly_in.get("hp")) == 11.5,
+		"306: heal runs during plague at 1.5 HP/s (v)")
+	var max_hp := float(friendly_in.get("max_hp"))
+	friendly_in.set("hp", max_hp - 0.5)
+	mon.call("_sanctuary_heal", 1.0)
+	_assert(float(friendly_in.get("hp")) == max_hp,
+		"306: sanctuary heal caps at max_hp (v)")
+	# (v, plague-only) once the plague ends, the heal stops.
+	sm.call("_end_event")
+	friendly_in.set("hp", 10.0)
+	mon.call("_sanctuary_heal", 1.0)
+	_assert(float(friendly_in.get("hp")) == 10.0,
+		"306: no heal outside plague (plague-only ruling) (v)")
+	# (vi) two overlapping monasteries heal at 1.5 HP/s, not 3.0.
+	sm.call("_start_event", "plague")
+	var mon2 = mk_building.call("monastery", 0, Vector3(4, 0, 0))
+	friendly_in.set("hp", 10.0)
+	mon.call("_sanctuary_scan")
+	mon2.call("_sanctuary_scan")
+	mon.call("_sanctuary_heal", 1.0)
+	mon2.call("_sanctuary_heal", 1.0)
+	_assert(float(friendly_in.get("hp")) == 11.5,
+		"306: two overlapping monasteries heal at 1.5 HP/s, not 3.0 (vi)")
+	# (viii) the plague warning subtext: only for plague, only
+	# when the receiving player owns a completed monastery.
+	var hud = load("res://scripts/rts/rts_hud.gd").new()
+	root.add_child(hud)
+	hud.set("_manager", mgr)
+	hud.set("_faction_id", 0)
+	hud.set_season_manager(sm)
+	var sub := "Get your units to the monastery"
+	_assert(str(hud.call("_season_warning_text", "plague", 30.0)).contains(sub),
+		"306: plague warning carries the monastery subtext (viii)")
+	_assert(not str(hud.call("_season_warning_text", "gold_rush", 30.0)).contains(sub),
+		"306: Gold Rush warning carries no subtext (viii)")
+	_assert(not str(hud.call("_season_warning_text", "mercenary_raid", 30.0)).contains(sub),
+		"306: Mercenary Raid warning carries no subtext (viii)")
+	hud.set("_faction_id", 1)
+	_assert(not str(hud.call("_season_warning_text", "plague", 30.0)).contains(sub),
+		"306: plague warning without a monastery carries no subtext (viii)")
+	# (vii) an under-construction / destroyed monastery grants
+	# nothing: the sheltered unit takes full plague damage, and
+	# the scan caches nobody.
+	mon.set("under_construction", true)
+	mon2.set("destroyed", true)
+	friendly_in.global_position = Vector3(2, 0, 0)
+	var hp_vii := float(friendly_in.get("hp"))
+	sm.call("_tick_active_event", 1.0)
+	_assert(float(friendly_in.get("hp")) == hp_vii - 5.0,
+		"306: under-construction/destroyed monastery grants nothing (vii)")
+	mon.call("_sanctuary_scan")
+	_assert((mon.get("_sanctuary_cached") as Array).is_empty(),
+		"306: under-construction monastery scans nobody (vii)")
+	# Cfg carries the ruled values.
+	var cfg := FileAccess.get_file_as_string("res://scripts/rts/rts_tuning.cfg")
+	_assert(cfg.contains("[sanctuary]") and cfg.contains("aura_radius = 9.0") \
+		and cfg.contains("heal_rate = 1.5"),
+		"306: cfg [sanctuary] carries aura_radius 9.0 + heal_rate 1.5")
+	hud.free()
+	current_scene = prev_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] Monastery sanctuary (issue #306 P1) done.")
+
+
 ## Issue #284 (procedural items P1): record round-trip,
 ## deterministic generation, server-rolled drops, profile
 ## weighting, boss theme pools, luck, reroll odds, stacking.

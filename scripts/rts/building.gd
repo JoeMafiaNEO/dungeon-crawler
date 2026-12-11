@@ -481,6 +481,72 @@ const TOWER_DAMAGE := 8.0
 const TOWER_COOLDOWN := 1.5
 
 
+## Issue #306 P1: monastery sanctuary aura (Jesse-ruled: heal
+## 1.5 HP/s, plague-only, units only, 9.0 m, non-stacking).
+var _sanctuary_t := 0.0
+var _sanctuary_cached: Array = []
+
+
+func sanctuary_aura_radius() -> float:
+	return RTSTuning.get_float("sanctuary", "aura_radius", 9.0)
+
+
+func sanctuary_heal_rate() -> float:
+	return RTSTuning.get_float("sanctuary", "heal_rate", 1.5)
+
+
+## Is a plague active right now (via the season_manager group;
+## false when no scheduler is in the tree — the heal then stays off).
+func _sanctuary_plague_active() -> bool:
+	if not is_inside_tree():
+		return false
+	var sm := get_tree().get_first_node_in_group("season_manager")
+	if sm == null or not sm.has_method("plague_active"):
+		return false
+	return bool(sm.call("plague_active"))
+
+
+## Recompute the cached in-range set (0.5 s staggered scan, §2.4).
+## A unit joins only if unclaimed, claimed by this monastery, or
+## its claim is stale (>0.6 s — a destroyed monastery releases its
+## units); otherwise the claiming monastery owns the heal and this
+## one skips it, so two overlapping auras heal at 1.5 HP/s, not 3.0.
+## Plain method so pins drive it without a frame wait.
+func _sanctuary_scan() -> void:
+	_sanctuary_cached.clear()
+	if under_construction or destroyed:
+		return
+	var radius := sanctuary_aura_radius()
+	var now := Time.get_ticks_msec() / 1000.0
+	var mine := get_instance_id()
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if u == null or not is_instance_valid(u):
+			continue
+		if int(u.get("faction")) != faction or not bool(u.get("alive")):
+			continue
+		if global_position.distance_to((u as Node3D).global_position) > radius:
+			continue
+		var owner := int(u.get("_sanctuary_owner"))
+		var claimed := float(u.get("_sanctuary_claim_t"))
+		if owner != -1 and owner != mine and now - claimed <= 0.6:
+			continue
+		u.set("_sanctuary_owner", mine)
+		u.set("_sanctuary_claim_t", now)
+		_sanctuary_cached.append(u)
+
+
+## Heal the cached set (per-frame from the scan; the cap lives in
+## unit.heal). No-op when the plague is not active — the heal is
+## plague-only per Jesse's ruling, not a standing aura.
+func _sanctuary_heal(delta: float) -> void:
+	if not _sanctuary_plague_active():
+		return
+	var amount := sanctuary_heal_rate() * delta
+	for u in _sanctuary_cached:
+		if is_instance_valid(u) and bool(u.get("alive")):
+			u.call("heal", amount)
+
+
 func _tower_range() -> float:
 	var r := RTSTuning.get_float("buildings", "tower_range", TOWER_RANGE)
 	# Issue #297: the Bastion out-ranges a tower.
@@ -532,6 +598,20 @@ func _process(delta: float) -> void:
 			if global_position.distance_to(b.global_position) <= 12.0 \
 					and b.has_method("repair"):
 				b.repair(3.0 * delta)
+	# Issue #306 P1: monastery sanctuary heal (plague-only, units
+	# only, non-stacking). Staggered 0.5 s scan + per-frame heal
+	# from the cached set; the heal itself gates on the plague.
+	if building_type == "monastery" and not under_construction \
+			and not destroyed:
+		_sanctuary_t += delta
+		var stagger := 0.5 + float(get_instance_id() % 10) * 0.05
+		if _sanctuary_t >= stagger:
+			_sanctuary_t = 0.0
+			if _sanctuary_plague_active():
+				_sanctuary_scan()
+			else:
+				_sanctuary_cached.clear()
+		_sanctuary_heal(delta)
 	# Tower defense: shoot nearby enemies (Bastion included, #297).
 	if building_type in ["tower", "bastion"] and not under_construction and not destroyed:
 		_tower_cd -= delta

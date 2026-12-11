@@ -20,6 +20,11 @@ var damage: float = 5.0
 var attack_range: float = 1.5
 var move_speed: float = 3.0
 var alive: bool = true
+## Issue #306 P1: sanctuary heal claim — the monastery that last
+## claimed this unit for its (non-stacking) heal, and when, in
+## seconds (Time.get_ticks_msec() / 1000). -1 = unclaimed.
+var _sanctuary_owner: int = -1
+var _sanctuary_claim_t: float = -99.0
 ## Issue #266: faction of the last attacker to damage this unit
 ## (-1 = unknown/unattributed). Read at _die() for kill attribution.
 var last_attacker_faction: int = -1

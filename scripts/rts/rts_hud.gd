@@ -793,11 +793,42 @@ func _update_season_line() -> void:
 
 
 func _on_season_warning(event_id: String, seconds: float) -> void:
-	var ename: String = _season_manager.event_display_name(event_id) if _season_manager != null else event_id
 	# 30s warning banner via the main HUD announce (if available).
 	var hud := get_tree().get_first_node_in_group("hud")
 	if hud != null and hud.has_method("announce"):
-		hud.announce("%s incoming in %ds!" % [ename, int(seconds)], Color(1.0, 0.85, 0.4))
+		hud.announce(_season_warning_text(event_id, seconds), Color(1.0, 0.85, 0.4))
+
+
+## Issue #306 P1 (§2.6): the announce line for a season warning.
+## Plague only, and only when this player owns a completed
+## monastery, the warning names the safe place: "Get your units
+## to the monastery". Every other event, and a player with no
+## completed monastery, sees the standard warning without it.
+## Pure (no HUD lookup) so pins drive it directly.
+func _season_warning_text(event_id: String, seconds: float) -> String:
+	var ename: String = _season_manager.event_display_name(event_id) if _season_manager != null else event_id
+	var line := "%s incoming in %ds!" % [ename, int(seconds)]
+	if event_id == "plague" and _owns_completed_monastery():
+		line += "\nGet your units to the monastery"
+	return line
+
+
+## Does this HUD's faction own a completed monastery (not under
+## construction, not destroyed)? The subtext is only actionable then.
+func _owns_completed_monastery() -> bool:
+	if not is_inside_tree():
+		return false
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if b == null or not is_instance_valid(b):
+			continue
+		if str(b.get("building_type")) != "monastery":
+			continue
+		if int(b.get("faction")) != _faction_id:
+			continue
+		if bool(b.get("under_construction")) or bool(b.get("destroyed")):
+			continue
+		return true
+	return false
 
 
 func _on_season_started(event_id: String) -> void:
