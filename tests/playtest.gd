@@ -327,6 +327,7 @@ func _run() -> void:
 	_test_rts_civ_identity_297()
 	_test_radial_menu_295()
 	_test_rts_troop_expansion_298()
+	_test_rts_civ_unique_sprites_301()
 	_test_building_group_296()
 	_test_production_queue_299()
 	_test_proc_items_284()
@@ -7902,6 +7903,176 @@ func _test_rts_troop_expansion_298() -> void:
 			(n as Node).add_to_group("rts_manager")
 	current_scene = prev_scene
 	print("[Playtest] RTS troop expansion (issue #298) done.")
+
+
+func _test_rts_civ_unique_sprites_301() -> void:
+	print("[Playtest] RTS civ unique sprites (issue #301)...")
+	# Issue #301: the 8 cut sprites are wired in — the four civ
+	# uniques stop rendering on fallback/primitive visuals.
+	# [civ_id, unique unit, unique building]
+	var pairs: Array = [
+		["iron_vanguard", "legionary", "bastion"],
+		["shadow_covenant", "ranger", "hideout"],
+		["arcane_dominion", "spellblade", "spire"],
+		["architect", "golem_engineer", "guild_hall"],
+	]
+	var has_sprites := true
+	for p in pairs:
+		if not ResourceLoader.exists(
+				"res://assets/sprites/rts/%s_%s.png" % [p[0], p[1]]) \
+				or not ResourceLoader.exists(
+					"res://assets/sprites/rts/%s_%s.png" % [p[0], p[2]]):
+			has_sprites = false
+	_assert(has_sprites,
+		"301 RED-BEFORE: all 8 civ-unique sprite files exist")
+	if not has_sprites:
+		print("[Playtest] RTS civ unique sprites (issue #301) done.")
+		return
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS301Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	var civ_ids: Array = ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	var classes: Array = ["warrior", "rogue", "mage", "architect"]
+	for i in 4:
+		mgr.call("register_faction", i, -1, classes[i], civ_ids[i])
+		var f: Dictionary = mgr.factions[i]
+		f["resources"] = {"wood": 100000, "food": 100000,
+			"gold": 100000, "stone": 100000}
+	var next_id := [9900]
+	var mk_bldg := func(faction: int, btype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var b = BldScript.new()
+		b.call("setup", faction, btype, mgr.call("get_civ", faction))
+		b.name = "RTSBuilding_%d" % next_id[0]
+		b.set("building_id", next_id[0])
+		holder.add_child(b)
+		b.set("rts_manager", mgr)
+		b.global_position = pos
+		b.set_process(false)
+		return b
+	var mk_unit := func(faction: int, utype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.call("setup", faction, utype, mgr.call("get_civ", faction))
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	# (i) Each unique unit renders its own sprite, not the
+	# base-slot fallback. The Architect pair proves the naming
+	# choice: the civ id is "architect", so the loader looks for
+	# architect_golem_engineer.png (not architects_guild_*).
+	for pi in 4:
+		var civ_id := str(pairs[pi][0])
+		var utype := str(pairs[pi][1])
+		var want := "res://assets/sprites/rts/%s_%s.png" % [civ_id, utype]
+		var u = mk_unit.call(pi, utype, Vector3(-20 + pi * 10, 0, 0))
+		var spr = u.get("_sprite")
+		_assert(spr != null and spr is Sprite3D,
+			"301(i): %s has a unit sprite" % utype)
+		var got := ""
+		var h := 0
+		if spr != null and spr.texture != null:
+			got = str(spr.texture.resource_path)
+			h = spr.texture.get_height()
+		_assert(got == want,
+			"301(i): %s renders %s (not fallback)" % [utype, want])
+		_assert(h == 256,
+			"301(i): %s sprite is 256px" % utype)
+	# (ii) Each unique building shows its billboard, not
+	# primitives. Body holds exactly 3 children: the BuildingSprite
+	# plus the faction flag's pole and banner (no primitive body).
+	for pi in 4:
+		var civ_id := str(pairs[pi][0])
+		var btype := str(pairs[pi][2])
+		var want := "res://assets/sprites/rts/%s_%s.png" % [civ_id, btype]
+		var b = mk_bldg.call(pi, btype, Vector3(-20 + pi * 10, 0, 20))
+		var bspr = b.get_node_or_null("Body/BuildingSprite")
+		_assert(bspr != null and bspr is Sprite3D,
+			"301(ii): %s has a BuildingSprite billboard" % btype)
+		var got := ""
+		if bspr != null and bspr.texture != null:
+			got = str(bspr.texture.resource_path)
+		_assert(got == want,
+			"301(ii): %s billboard is %s" % [btype, want])
+		if bspr != null:
+			_assert(int(bspr.billboard)
+					== int(BaseMaterial3D.BILLBOARD_FIXED_Y),
+				"301(ii): %s billboard is fixed-Y" % btype)
+			_assert(absf(float(bspr.pixel_size) - 2.5 / 256.0) < 0.0001,
+				"301(ii): %s billboard is ~2.5m" % btype)
+		var body = b.get_node_or_null("Body")
+		var n_children := -1
+		if body != null:
+			n_children = body.get_child_count()
+		_assert(n_children == 3,
+			"301(ii): %s Body holds sprite + flag only (no primitives)" % btype)
+	# (iii) No regression: base-slot units still load their own
+	# civ sprite, F6 fallback chain intact, non-unique buildings
+	# keep their primitives.
+	for pi in 4:
+		var civ_id := str(pairs[pi][0])
+		var base_type := str(["spearman", "archer", "knight", "spearman"][pi])
+		var want := "res://assets/sprites/rts/%s_%s.png" % [civ_id, base_type]
+		if pi == 3:
+			# Architect ships no civ spearman file (its spearman
+			# slot is replaced by the Golem-Engineer): the loader
+			# correctly falls through to the generic sprite.
+			want = "res://assets/sprites/rts/spearman.png"
+		var u = mk_unit.call(pi, base_type, Vector3(-20 + pi * 10, 0, -20))
+		var spr = u.get("_sprite")
+		var got := ""
+		if spr != null and spr.texture != null:
+			got = str(spr.texture.resource_path)
+		_assert(got == want,
+			"301(iii): base %s still loads %s" % [base_type, want])
+	var sw = mk_unit.call(0, "swordsman", Vector3(30, 0, -20))
+	var swspr = sw.get("_sprite")
+	var swgot := ""
+	if swspr != null and swspr.texture != null:
+		swgot = str(swspr.texture.resource_path)
+	_assert(swgot == "res://assets/sprites/rts/iron_vanguard_spearman.png",
+		"301(iii): swordsman still falls back to civ spearman sprite")
+	var barr = mk_bldg.call(0, "barracks", Vector3(30, 0, 20))
+	_assert(barr.get_node_or_null("Body/BuildingSprite") == null,
+		"301(iii): barracks has no billboard")
+	var bbody = barr.get_node_or_null("Body")
+	var n_mesh := -1
+	if bbody != null:
+		n_mesh = 0
+		for c in bbody.get_children():
+			if c is MeshInstance3D:
+				n_mesh += 1
+	_assert(n_mesh > 3,
+		"301(iii): barracks keeps its primitive body")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	mgr.free()
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	current_scene = prev_scene
+	print("[Playtest] RTS civ unique sprites (issue #301) done.")
 
 
 func _test_radial_menu_295() -> void:

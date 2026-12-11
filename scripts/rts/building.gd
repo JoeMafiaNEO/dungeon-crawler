@@ -778,6 +778,31 @@ func _box(parent: Node3D, size: Vector3, pos: Vector3, color: Color) -> MeshInst
 	return mi
 
 
+## Issue #301: civ-unique buildings render their cut sprite as a
+## billboard (~2.5 m) instead of code primitives. Path follows the
+## unit convention: <civ_id>_<building_type>.png (the Architect
+## files are copied as architect_* — the civ id is "architect",
+## not "architects_guild"). Returns true when the billboard was
+## built; primitives remain the fallback when the texture is absent.
+func _build_unique_billboard() -> bool:
+	if civ == null:
+		return false
+	var tex_path := "res://assets/sprites/rts/%s_%s.png" % [civ.civ_id, building_type]
+	if not ResourceLoader.exists(tex_path):
+		return false
+	var spr := Sprite3D.new()
+	spr.name = "BuildingSprite"
+	spr.texture = load(tex_path) as Texture2D
+	spr.billboard = BaseMaterial3D.BILLBOARD_FIXED_Y
+	if spr.texture != null and spr.texture.get_height() > 0:
+		spr.pixel_size = 2.5 / spr.texture.get_height()
+	else:
+		spr.pixel_size = 0.01
+	spr.position = Vector3(0, 1.25, 0)
+	_body_root.add_child(spr)
+	return true
+
+
 func _build_visuals() -> void:
 	_body_root = Node3D.new()
 	_body_root.name = "Body"
@@ -1005,85 +1030,101 @@ func _build_visuals() -> void:
 			shape.size = Vector3(2.2, 1.6, 2.0)
 			col.position = Vector3(0, 0.8, 0)
 		"bastion":
-			# Issue #297: fortified tower variant — wider shaft,
-			# double crenellations, iron gate.
-			var bshaft := MeshInstance3D.new()
-			var bsm := CylinderMesh.new()
-			bsm.top_radius = 1.2
-			bsm.bottom_radius = 1.6
-			bsm.height = 3.4
-			bsm.radial_segments = 8
-			bshaft.mesh = bsm
-			bshaft.material_override = _mat(stone.darkened(0.15))
-			bshaft.position = Vector3(0, 1.7, 0)
-			_body_root.add_child(bshaft)
-			_box(_body_root, Vector3(3.0, 0.35, 3.0), Vector3(0, 3.55, 0), stone.darkened(0.2))
-			for cx in [-1.3, -0.45, 0.45, 1.3]:
-				for cz in [-1.3, 1.3]:
-					_box(_body_root, Vector3(0.4, 0.5, 0.4), Vector3(cx, 3.95, cz), stone.darkened(0.25))
-			_box(_body_root, Vector3(0.9, 1.4, 0.1), Vector3(0, 0.7, 1.45), Color(0.2, 0.2, 0.25))
-			_box(_body_root, Vector3(0.9, 1.1, 0.06), Vector3(0, 2.5, 1.35), accent)
+			# Issue #301: cut-sprite billboard replaces the
+			# primitives when the texture exists; the primitives
+			# below are the fallback.
+			if not _build_unique_billboard():
+				# Issue #297: fortified tower variant — wider shaft,
+				# double crenellations, iron gate.
+				var bshaft := MeshInstance3D.new()
+				var bsm := CylinderMesh.new()
+				bsm.top_radius = 1.2
+				bsm.bottom_radius = 1.6
+				bsm.height = 3.4
+				bsm.radial_segments = 8
+				bshaft.mesh = bsm
+				bshaft.material_override = _mat(stone.darkened(0.15))
+				bshaft.position = Vector3(0, 1.7, 0)
+				_body_root.add_child(bshaft)
+				_box(_body_root, Vector3(3.0, 0.35, 3.0), Vector3(0, 3.55, 0), stone.darkened(0.2))
+				for cx in [-1.3, -0.45, 0.45, 1.3]:
+					for cz in [-1.3, 1.3]:
+						_box(_body_root, Vector3(0.4, 0.5, 0.4), Vector3(cx, 3.95, cz), stone.darkened(0.25))
+				_box(_body_root, Vector3(0.9, 1.4, 0.1), Vector3(0, 0.7, 1.45), Color(0.2, 0.2, 0.25))
+				_box(_body_root, Vector3(0.9, 1.1, 0.06), Vector3(0, 2.5, 1.35), accent)
 			shape.size = Vector3(3.0, 4.0, 3.0)
 			col.position = Vector3(0, 2.0, 0)
 		"hideout":
-			# Issue #297: low camouflaged hut under a leaf canopy.
-			_box(_body_root, Vector3(2.4, 1.1, 2.2), Vector3(0, 0.55, 0), wood.darkened(0.25))
-			var canopy := MeshInstance3D.new()
-			var cm2 := SphereMesh.new()
-			cm2.radius = 1.9
-			cm2.height = 1.6
-			canopy.mesh = cm2
-			canopy.material_override = _mat(Color(0.2, 0.42, 0.18))
-			canopy.position = Vector3(0, 1.7, 0)
-			_body_root.add_child(canopy)
-			_box(_body_root, Vector3(0.7, 0.9, 0.08), Vector3(0, 0.45, 1.12), Color(0.1, 0.08, 0.06))
-			_box(_body_root, Vector3(2.5, 0.1, 0.12), Vector3(0, 1.12, 1.1), accent)
+			# Issue #301: cut-sprite billboard replaces the
+			# primitives when the texture exists; the primitives
+			# below are the fallback.
+			if not _build_unique_billboard():
+				# Issue #297: low camouflaged hut under a leaf canopy.
+				_box(_body_root, Vector3(2.4, 1.1, 2.2), Vector3(0, 0.55, 0), wood.darkened(0.25))
+				var canopy := MeshInstance3D.new()
+				var cm2 := SphereMesh.new()
+				cm2.radius = 1.9
+				cm2.height = 1.6
+				canopy.mesh = cm2
+				canopy.material_override = _mat(Color(0.2, 0.42, 0.18))
+				canopy.position = Vector3(0, 1.7, 0)
+				_body_root.add_child(canopy)
+				_box(_body_root, Vector3(0.7, 0.9, 0.08), Vector3(0, 0.45, 1.12), Color(0.1, 0.08, 0.06))
+				_box(_body_root, Vector3(2.5, 0.1, 0.12), Vector3(0, 1.12, 1.1), accent)
 			shape.size = Vector3(2.6, 1.8, 2.4)
 			col.position = Vector3(0, 0.9, 0)
 		"spire":
-			# Issue #297: tall arcane spire with a floating crystal.
-			var sshaft := MeshInstance3D.new()
-			var ssm := CylinderMesh.new()
-			ssm.top_radius = 0.55
-			ssm.bottom_radius = 1.1
-			ssm.height = 4.2
-			ssm.radial_segments = 6
-			sshaft.mesh = ssm
-			sshaft.material_override = _mat(stone.lightened(0.1))
-			sshaft.position = Vector3(0, 2.1, 0)
-			_body_root.add_child(sshaft)
-			var crystal := MeshInstance3D.new()
-			var crm := CylinderMesh.new()
-			crm.radial_segments = 4
-			crm.top_radius = 0.02
-			crm.bottom_radius = 0.45
-			crm.height = 1.1
-			crystal.mesh = crm
-			crystal.material_override = _mat(Color(0.45, 0.65, 1.0))
-			crystal.position = Vector3(0, 4.9, 0)
-			crystal.rotation.y = PI / 4.0
-			_body_root.add_child(crystal)
-			_box(_body_root, Vector3(0.8, 1.3, 0.1), Vector3(0, 0.65, 1.0), Color(0.15, 0.12, 0.25))
-			_box(_body_root, Vector3(0.7, 0.9, 0.06), Vector3(0, 2.6, 0.82), accent)
+			# Issue #301: cut-sprite billboard replaces the
+			# primitives when the texture exists; the primitives
+			# below are the fallback.
+			if not _build_unique_billboard():
+				# Issue #297: tall arcane spire with a floating crystal.
+				var sshaft := MeshInstance3D.new()
+				var ssm := CylinderMesh.new()
+				ssm.top_radius = 0.55
+				ssm.bottom_radius = 1.1
+				ssm.height = 4.2
+				ssm.radial_segments = 6
+				sshaft.mesh = ssm
+				sshaft.material_override = _mat(stone.lightened(0.1))
+				sshaft.position = Vector3(0, 2.1, 0)
+				_body_root.add_child(sshaft)
+				var crystal := MeshInstance3D.new()
+				var crm := CylinderMesh.new()
+				crm.radial_segments = 4
+				crm.top_radius = 0.02
+				crm.bottom_radius = 0.45
+				crm.height = 1.1
+				crystal.mesh = crm
+				crystal.material_override = _mat(Color(0.45, 0.65, 1.0))
+				crystal.position = Vector3(0, 4.9, 0)
+				crystal.rotation.y = PI / 4.0
+				_body_root.add_child(crystal)
+				_box(_body_root, Vector3(0.8, 1.3, 0.1), Vector3(0, 0.65, 1.0), Color(0.15, 0.12, 0.25))
+				_box(_body_root, Vector3(0.7, 0.9, 0.06), Vector3(0, 2.6, 0.82), accent)
 			shape.size = Vector3(2.2, 4.4, 2.2)
 			col.position = Vector3(0, 2.2, 0)
 		"guild_hall":
-			# Issue #297: broad hall with a gear-and-hammer sign.
-			_box(_body_root, Vector3(4.2, 2.0, 3.0), Vector3(0, 1.0, 0), wood.lightened(0.1))
-			_box(_body_root, Vector3(4.6, 0.25, 3.4), Vector3(0, 2.1, 0), Color(0.55, 0.38, 0.14))
-			_box(_body_root, Vector3(4.3, 0.14, 0.16), Vector3(0, 1.95, 1.55), accent)
-			var gear := MeshInstance3D.new()
-			var gm := CylinderMesh.new()
-			gm.top_radius = 0.55
-			gm.bottom_radius = 0.55
-			gm.height = 0.12
-			gm.radial_segments = 8
-			gear.mesh = gm
-			gear.material_override = _mat(Color(0.85, 0.65, 0.25))
-			gear.rotation.x = PI / 2.0
-			gear.position = Vector3(0, 2.75, 1.2)
-			_body_root.add_child(gear)
-			_box(_body_root, Vector3(1.0, 1.5, 0.1), Vector3(0, 0.75, 1.52), Color(0.2, 0.13, 0.08))
+			# Issue #301: cut-sprite billboard replaces the
+			# primitives when the texture exists; the primitives
+			# below are the fallback.
+			if not _build_unique_billboard():
+				# Issue #297: broad hall with a gear-and-hammer sign.
+				_box(_body_root, Vector3(4.2, 2.0, 3.0), Vector3(0, 1.0, 0), wood.lightened(0.1))
+				_box(_body_root, Vector3(4.6, 0.25, 3.4), Vector3(0, 2.1, 0), Color(0.55, 0.38, 0.14))
+				_box(_body_root, Vector3(4.3, 0.14, 0.16), Vector3(0, 1.95, 1.55), accent)
+				var gear := MeshInstance3D.new()
+				var gm := CylinderMesh.new()
+				gm.top_radius = 0.55
+				gm.bottom_radius = 0.55
+				gm.height = 0.12
+				gm.radial_segments = 8
+				gear.mesh = gm
+				gear.material_override = _mat(Color(0.85, 0.65, 0.25))
+				gear.rotation.x = PI / 2.0
+				gear.position = Vector3(0, 2.75, 1.2)
+				_body_root.add_child(gear)
+				_box(_body_root, Vector3(1.0, 1.5, 0.1), Vector3(0, 0.75, 1.52), Color(0.2, 0.13, 0.08))
 			shape.size = Vector3(4.2, 2.6, 3.0)
 			col.position = Vector3(0, 1.3, 0)
 	add_child(col)
