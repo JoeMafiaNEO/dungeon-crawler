@@ -338,6 +338,7 @@ func _run() -> void:
 	_test_farming_f2_305()
 	_test_farming_f3_305()
 	_test_farming_f4_305()
+	_test_farming_f5_305()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -8853,14 +8854,14 @@ func _test_farming_f1_305() -> void:
 			if int(c.get(k, 0)) != int(costs[farm][k]):
 				map_ok = false
 	_assert(map_ok, "305-F1: FARM_BUILDINGS map, owner gate, costs (i)")
-	# (ii) Each farm renders its OWN visuals: the billboard hook
-	# path is live (returns false with no art on disk — the art
-	# gap is the flag, not a silent fallback), and the fallback
-	# primitives are distinct per farm (mesh counts 12/10/9/8,
-	# each including the shared faction flag's 2 meshes).
+	# (ii) Each farm renders its OWN art: the billboard hook
+	# finds the F5 sprite, the Sprite3D is present, and no
+	# fallback primitives are built (Body holds only the
+	# shared faction flag's 2 meshes). Issue #305 F5 flipped
+	# this pin from the F1 fallback world.
 	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
-	var expect_counts := {"legion_fields": 12, "bloodroot_hollow": 10,
-		"aether_orchard": 9, "granary_engine": 8}
+	var expect_counts := {"legion_fields": 2, "bloodroot_hollow": 2,
+		"aether_orchard": 2, "granary_engine": 2}
 	var visuals_ok := true
 	var bidx := 0
 	for civ_id in farm_of:
@@ -8885,13 +8886,13 @@ func _test_farming_f1_305() -> void:
 					mesh_count += 1
 				if ch is Sprite3D:
 					has_sprite = true
-		if mesh_count != expect_counts[farm] or has_sprite:
+		if mesh_count != expect_counts[farm] or not has_sprite:
 			visuals_ok = false
-		if ResourceLoader.exists("res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]):
+		if not ResourceLoader.exists("res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]):
 			visuals_ok = false
 		if not is_equal_approx(float(b.get("max_hp")), 4000.0):
 			visuals_ok = false
-	_assert(visuals_ok, "305-F1: each farm has distinct fallback visuals, no billboard art yet (ii)")
+	_assert(visuals_ok, "305-F1: each farm renders on its own art, no fallback (ii)")
 	# (iii) Construction channels, completes, farm has its HP.
 	var farm0 = BuildingScript.new()
 	farm0.name = "RTSFarm305F1_build"
@@ -9250,24 +9251,24 @@ func _test_farming_f3_305() -> void:
 		"305-F3: Hollow cycle 2 pays 11 again (ii)")
 	_assert(bool(farm.get("_farm_ripe")),
 		"305-F3: Hollow ripe on the burst cycle (ii)")
-	var glow := false
-	for ch in farm.get_node("Body").get_children():
-		if not (ch is MeshInstance3D):
-			continue
-		var mat = (ch as MeshInstance3D).material_override
-		if mat != null and mat is StandardMaterial3D:
-			var sm := mat as StandardMaterial3D
-			if sm.albedo_color.r > 0.6 and sm.albedo_color.g < 0.35 \
-					and sm.emission_enabled:
-				glow = true
+	# Issue #305 F5: with art wired, the ripe glow is the
+	# billboard sprite's warm tint (no red fallback meshes
+	# exist under the billboard).
+	var spr = farm.get_node_or_null("Body/BuildingSprite")
+	var glow := spr != null and spr is Sprite3D \
+		and (spr as Sprite3D).modulate == Color(1.0, 0.6, 0.5)
 	_assert(glow,
-		"305-F3: Hollow root meshes glow while ripe (ii)")
+		"305-F3: Hollow billboard tints warm while ripe (ii)")
 	food0 = _f3_food(mgr)
 	farm.call("_process", 5.0)
 	_assert(_f3_food(mgr) - food0 == 99,
 		"305-F3: Hollow burst cycle pays 18/s x 1.1 x 5 s = 99 (ii)")
 	_assert(not bool(farm.get("_farm_ripe")),
 		"305-F3: Hollow not ripe after the burst (ii)")
+	var spr_b = farm.get_node_or_null("Body/BuildingSprite")
+	_assert(spr_b != null and spr_b is Sprite3D \
+			and (spr_b as Sprite3D).modulate == Color.WHITE,
+		"305-F3: Hollow billboard tint clears after the burst (ii)")
 	# (iii) Orchard age table 4/6/9 (base) under get_gather_mult:
 	# age 0: 4 x 1.0 x 5 = 20; age 1: 6 x 1.25 x 5 = 37.5 -> 37;
 	# age 2: 9 x 1.5 x 5 = 67.5 -> 67.
@@ -9288,18 +9289,18 @@ func _test_farming_f3_305() -> void:
 	farm.call("_process", 5.0)
 	_assert(_f3_food(mgr) - food0 == 67,
 		"305-F3: Orchard at age 2 pays int(9 x 1.5 x 5) = 67 (iii)")
-	var fruit_glow := 0.0
+	# Issue #305 F5: with art wired there are no fruit
+	# meshes to brighten — the sprite is the Orchard's look,
+	# and the age scaling is pinned by the amounts above.
+	# Assert the billboard is there and no fallback meshes
+	# were built (Body holds only the flag's 2 meshes).
+	var spr3 = farm.get_node_or_null("Body/BuildingSprite")
+	var mesh3 := 0
 	for ch in farm.get_node("Body").get_children():
-		if not (ch is MeshInstance3D):
-			continue
-		var mat2 = (ch as MeshInstance3D).material_override
-		if mat2 != null and mat2 is StandardMaterial3D:
-			var sm2 := mat2 as StandardMaterial3D
-			if sm2.albedo_color.r > 0.4 and sm2.albedo_color.r < 0.7 \
-					and sm2.albedo_color.b > 0.7:
-				fruit_glow = sm2.emission_energy_multiplier
-	_assert(fruit_glow > 0.8,
-		"305-F3: Orchard fruit brightens with age (iii)")
+		if ch is MeshInstance3D:
+			mesh3 += 1
+	_assert(spr3 != null and spr3 is Sprite3D and mesh3 == 2,
+		"305-F3: Orchard renders on its art, no fallback (iii)")
 	# (iv) Engine steady 7/s.
 	fx = _f3_make_farm("engineer", "granary_engine", 0, 1)
 	mgr = fx["mgr"]
@@ -9574,6 +9575,134 @@ func _test_farming_f4_305() -> void:
 		"305-F4: 11 villagers (3 farm-posted) train one more (iv)")
 	current_scene = fx["prev_scene"]
 	print("[Playtest] Farming F4 AI build + staff (issue #305) done.")
+
+
+## Issue #305 F5: art wiring + balance. (i) Every farm renders
+## on its own cut sprite (the F1 fallback is gone — the pin
+## there was flipped in the same twin). (ii) The driven-match
+## balance measurement: 3 villagers on a plentiful food node
+## vs 3 villagers posted to a Legion farm, 60 s simulated —
+## the farm is a floor (real yield, above half the node rate)
+## not a flood (below the node rate). The band is the spec
+## §4.1 spine itself: farm 6/s vs node 8/s nominal, so the
+## measured ratio should sit near 0.75 — the probe measured
+## 0.758 (1424 node vs 1080 farm). No rate change: the
+## measurement confirms the §4.1 rates as tuned.
+func _test_farming_f5_305() -> void:
+	print("[Playtest] Farming F5 art + balance (issue #305)...")
+	# (i) All four farms render on their own art.
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_manager"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS305F5Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var art_ok := true
+	var farm_of := {"iron_vanguard": "legion_fields",
+		"shadow_covenant": "bloodroot_hollow",
+		"arcane_dominion": "aether_orchard",
+		"architect": "granary_engine"}
+	var class_of := {"iron_vanguard": "warrior",
+		"shadow_covenant": "rogue", "arcane_dominion": "mage",
+		"architect": "engineer"}
+	for civ_id in farm_of:
+		var farm: String = farm_of[civ_id]
+		var b = BuildingScript.new()
+		# Type + civ BEFORE add_child: _ready builds the
+		# visuals once, with the right type (the F1 lesson —
+		# setting them after add_child builds the empty-type
+		# visuals and no billboard).
+		b.set("building_type", farm)
+		b.set("civ", CivDataScript.call("for_class", class_of[civ_id]))
+		b.set("faction", 0)
+		holder.add_child(b)
+		b.call("setup", 0, farm,
+			CivDataScript.call("for_class", class_of[civ_id]))
+		var body = b.get_node_or_null("Body")
+		var spr = b.get_node_or_null("Body/BuildingSprite")
+		var mesh_count := 0
+		if body != null:
+			for ch in body.get_children():
+				if ch is MeshInstance3D:
+					mesh_count += 1
+		if spr == null or not (spr is Sprite3D):
+			art_ok = false
+		elif (spr as Sprite3D).texture == null:
+			art_ok = false
+		elif str((spr as Sprite3D).texture.resource_path) \
+				!= "res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]:
+			art_ok = false
+		if mesh_count != 2:
+			art_ok = false
+	_assert(art_ok,
+		"305-F5: all four farms render on their own art, no fallback (i)")
+	# (ii) Driven-match food economy: nodes vs farm, 60 s.
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.call("register_faction", 0, -1, "warrior")
+	var facs: Dictionary = mgr.get("factions")
+	var f0: Dictionary = facs[0]
+	f0["resources"] = {"wood": 500, "food": 200, "gold": 0, "stone": 500}
+	f0["age"] = 0
+	mgr.set("factions", facs)
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var node = load("res://scripts/rts/resource_node.gd").new()
+	holder.add_child(node)
+	node.add_to_group("rts_resources")
+	node.setup("food", 100000)
+	node.global_position = Vector3(3, 0, 0)
+	for i in 3:
+		var u = UnitScript.new()
+		holder.add_child(u)
+		u.setup(0, "villager", null)
+		u.set("unit_id", 30801 + i)
+		u.global_position = Vector3(0, 0, i * 2)
+		u.call("order_gather", node)
+	var food0: int = int((mgr.call("get_resources", 0) as Dictionary).get("food", 0))
+	for k in 120:
+		for u in root.get_tree().get_nodes_in_group("rts_units"):
+			u.call("_physics_process", 0.5)
+	var food_node: int = int((mgr.call("get_resources", 0) as Dictionary).get("food", 0)) - food0
+	# Farm side: same 3 villagers, posted to a Legion farm.
+	for u in root.get_tree().get_nodes_in_group("rts_units"):
+		(u as Node).free()
+	for n in root.get_tree().get_nodes_in_group("rts_resources"):
+		(n as Node).free()
+	var farm2 = BuildingScript.new()
+	farm2.set("building_type", "legion_fields")
+	farm2.set("civ", CivDataScript.call("for_class", "warrior"))
+	farm2.set("faction", 0)
+	farm2.set("rts_manager", mgr)
+	holder.add_child(farm2)
+	farm2.call("setup", 0, "legion_fields",
+		CivDataScript.call("for_class", "warrior"))
+	farm2.global_position = Vector3(0, 0, 0)
+	for i in 3:
+		var u2 = UnitScript.new()
+		holder.add_child(u2)
+		u2.setup(0, "villager", null)
+		u2.set("unit_id", 30811 + i)
+		u2.global_position = Vector3(10 + i * 2, 0, 0)
+		u2.call("order_farm", farm2)
+	food0 = int((mgr.call("get_resources", 0) as Dictionary).get("food", 0))
+	for k in 12:
+		farm2.call("_process", 5.0)
+	var food_farm: int = int((mgr.call("get_resources", 0) as Dictionary).get("food", 0)) - food0
+	_assert(food_farm == 1080,
+		"305-F5: farm side yields 3 x 6/s x 60 s = 1080 (ii)")
+	_assert(food_node > 1000 and food_node <= 1440,
+		"305-F5: node side yields near its 3 x 8/s x 60 s peak (ii)")
+	_assert(food_node > food_farm,
+		"305-F5: nodes out-earn the farm — floor, not flood (ii)")
+	_assert(float(food_farm) > 0.5 * float(food_node),
+		"305-F5: the farm floor is real, above half the node rate (ii)")
+	current_scene = prev_scene
+	print("[Playtest] Farming F5 art + balance (issue #305) done.")
 
 
 func _test_proc_items_284() -> void:
