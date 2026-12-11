@@ -336,6 +336,7 @@ func _run() -> void:
 	_test_farming_f0_305()
 	_test_farming_f1_305()
 	_test_farming_f2_305()
+	_test_farming_f3_305()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -9139,6 +9140,221 @@ func _test_farming_f2_305() -> void:
 	current_scene = prev_scene
 	holder.free()
 	print("[Playtest] Farming F2 farm assignment (issue #305) done.")
+
+
+## Issue #305 F3: farm economy — work cycle, yield, ripe-glow,
+## destruction semantics. Fixture helper: a completed farm of
+## the given type with N villagers posted (they walk to their
+## plots first so the distinct-plots assert is meaningful).
+func _f3_make_farm(civ_class: String, farm_type: String,
+		age: int, worker_count: int) -> Dictionary:
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_manager"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS305F3Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.call("register_faction", 0, -1, civ_class)
+	var facs: Dictionary = mgr.get("factions")
+	var f0: Dictionary = facs[0]
+	f0["age"] = age
+	mgr.set("factions", facs)
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var farm = BuildingScript.new()
+	farm.set("building_type", farm_type)
+	farm.set("civ", CivDataScript.call("for_class", civ_class))
+	farm.set("faction", 0)
+	# The spawner path: the building talks to ITS manager
+	# through rts_manager, not the group lookup (which
+	# would find a stale manager from an earlier section).
+	farm.set("rts_manager", mgr)
+	holder.add_child(farm)
+	farm.call("setup", 0, farm_type,
+		CivDataScript.call("for_class", civ_class))
+	farm.global_position = Vector3(0, 0, 0)
+	var units: Array = []
+	for i in worker_count:
+		var u = UnitScript.new()
+		holder.add_child(u)
+		u.setup(0, "villager", null)
+		u.set("unit_id", 30601 + i)
+		u.global_position = Vector3(10 + i * 2, 0, 0)
+		u.call("order_farm", farm)
+		units.append(u)
+	for i in 20:
+		for u in units:
+			u.call("_physics_process", 0.5)
+	return {"mgr": mgr, "farm": farm, "units": units,
+		"holder": holder, "prev_scene": prev_scene}
+
+
+func _f3_food(mgr) -> int:
+	var res: Dictionary = mgr.call("get_resources", 0)
+	return int(res.get("food", 0))
+
+
+func _f3_set_age(mgr, age: int) -> void:
+	var facs: Dictionary = mgr.get("factions")
+	var f0: Dictionary = facs[0]
+	f0["age"] = age
+	mgr.set("factions", facs)
+
+
+func _test_farming_f3_305() -> void:
+	print("[Playtest] Farming F3 farm economy (issue #305)...")
+	# (i) Legion steady 6/s, three workers on distinct plots,
+	# scaled by get_gather_mult (age bonus, truncated to int).
+	var fx := _f3_make_farm("warrior", "legion_fields", 0, 3)
+	var mgr = fx["mgr"]
+	var farm = fx["farm"]
+	var units: Array = fx["units"]
+	var distinct := true
+	for a in units.size():
+		for b in range(a + 1, units.size()):
+			if units[a].global_position.distance_to(
+					units[b].global_position) < 0.5:
+				distinct = false
+	_assert(distinct,
+		"305-F3: three posted workers stand on distinct plots (i)")
+	var food0 := _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 90,
+		"305-F3: Legion yields 6/s/worker — 3 workers, 5 s = 90 (i)")
+	_f3_set_age(mgr, 1)
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 111,
+		"305-F3: Legion at age 1 scales by get_gather_mult 1.25 — 3 x int(6 x 1.25 x 5) = 111 (i)")
+	# (ii) Hollow bursts 2/2/18 (Shadow mult 1.1): 11, 11, 99
+	# per 5 s cycle; the ripe-glow shows on the burst cycle.
+	fx = _f3_make_farm("rogue", "bloodroot_hollow", 0, 1)
+	mgr = fx["mgr"]
+	farm = fx["farm"]
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 11,
+		"305-F3: Hollow cycle 1 pays 2/s x 1.1 mult x 5 s = 11 (ii)")
+	_assert(not bool(farm.get("_farm_ripe")),
+		"305-F3: Hollow not ripe on cycle 1 (ii)")
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 11,
+		"305-F3: Hollow cycle 2 pays 11 again (ii)")
+	_assert(bool(farm.get("_farm_ripe")),
+		"305-F3: Hollow ripe on the burst cycle (ii)")
+	var glow := false
+	for ch in farm.get_node("Body").get_children():
+		if not (ch is MeshInstance3D):
+			continue
+		var mat = (ch as MeshInstance3D).material_override
+		if mat != null and mat is StandardMaterial3D:
+			var sm := mat as StandardMaterial3D
+			if sm.albedo_color.r > 0.6 and sm.albedo_color.g < 0.35 \
+					and sm.emission_enabled:
+				glow = true
+	_assert(glow,
+		"305-F3: Hollow root meshes glow while ripe (ii)")
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 99,
+		"305-F3: Hollow burst cycle pays 18/s x 1.1 x 5 s = 99 (ii)")
+	_assert(not bool(farm.get("_farm_ripe")),
+		"305-F3: Hollow not ripe after the burst (ii)")
+	# (iii) Orchard age table 4/6/9 (base) under get_gather_mult:
+	# age 0: 4 x 1.0 x 5 = 20; age 1: 6 x 1.25 x 5 = 37.5 -> 37;
+	# age 2: 9 x 1.5 x 5 = 67.5 -> 67.
+	fx = _f3_make_farm("mage", "aether_orchard", 0, 1)
+	mgr = fx["mgr"]
+	farm = fx["farm"]
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 20,
+		"305-F3: Orchard at age 0 pays 4/s x 5 s = 20 (iii)")
+	_f3_set_age(mgr, 1)
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 37,
+		"305-F3: Orchard at age 1 pays int(6 x 1.25 x 5) = 37 (iii)")
+	_f3_set_age(mgr, 2)
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 67,
+		"305-F3: Orchard at age 2 pays int(9 x 1.5 x 5) = 67 (iii)")
+	var fruit_glow := 0.0
+	for ch in farm.get_node("Body").get_children():
+		if not (ch is MeshInstance3D):
+			continue
+		var mat2 = (ch as MeshInstance3D).material_override
+		if mat2 != null and mat2 is StandardMaterial3D:
+			var sm2 := mat2 as StandardMaterial3D
+			if sm2.albedo_color.r > 0.4 and sm2.albedo_color.r < 0.7 \
+					and sm2.albedo_color.b > 0.7:
+				fruit_glow = sm2.emission_energy_multiplier
+	_assert(fruit_glow > 0.8,
+		"305-F3: Orchard fruit brightens with age (iii)")
+	# (iv) Engine steady 7/s.
+	fx = _f3_make_farm("engineer", "granary_engine", 0, 1)
+	mgr = fx["mgr"]
+	farm = fx["farm"]
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 70,
+		"305-F3: Engine yields 7/s steady — 2 cycles = 70 (iv)")
+	# (v) Destruction unposts workers; they idle, yield stops,
+	# no auto-repost.
+	fx = _f3_make_farm("warrior", "legion_fields", 0, 2)
+	mgr = fx["mgr"]
+	farm = fx["farm"]
+	units = fx["units"]
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 60,
+		"305-F3: farm yields before destruction (v)")
+	farm.call("_apply_damage", 5000.0)
+	_assert(bool(farm.get("destroyed")),
+		"305-F3: farm destroyed (v)")
+	_assert(units[0].get("_farm_target") == null \
+			and units[1].get("_farm_target") == null,
+		"305-F3: destroyed farm unposts its workers (v)")
+	_assert(bool(units[0].call("_is_idle")) \
+			and bool(units[1].call("_is_idle")),
+		"305-F3: unposted workers idle (v)")
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 0,
+		"305-F3: destroyed farm yields nothing (v)")
+	for i in 10:
+		units[0].call("_physics_process", 0.5)
+	_assert(units[0].get("_farm_target") == null,
+		"305-F3: no auto-repost after destruction (v)")
+	# (vi) An unposted villager yields nothing.
+	fx = _f3_make_farm("warrior", "legion_fields", 0, 0)
+	mgr = fx["mgr"]
+	farm = fx["farm"]
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var idle_u = UnitScript.new()
+	fx["holder"].add_child(idle_u)
+	idle_u.setup(0, "villager", null)
+	idle_u.set("unit_id", 30699)
+	idle_u.global_position = Vector3(10, 0, 0)
+	food0 = _f3_food(mgr)
+	farm.call("_process", 5.0)
+	_assert(_f3_food(mgr) - food0 == 0,
+		"305-F3: unposted villager yields nothing (vi)")
+	var posted: Array = farm.call("_farm_workers")
+	_assert(posted.is_empty(),
+		"305-F3: no farm workers without a posting (vi)")
+	current_scene = fx["prev_scene"]
+	print("[Playtest] Farming F3 farm economy (issue #305) done.")
 
 
 func _test_proc_items_284() -> void:

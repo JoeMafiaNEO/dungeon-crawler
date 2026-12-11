@@ -48,6 +48,38 @@ static func age_req_for(unit_type: String) -> int:
 	return int(AGE_REQ.get(unit_type, 0))
 const MAX_QUEUE := 5
 
+## Issue #305 F3: farm yield — one cycle every 5 s,
+## deposited directly to the faction stockpile (no carry
+## trip, §3.3). Per worker per cycle:
+##   rate(type, age, cycle) * get_gather_mult * 5 s.
+## The Hollow bursts 2/2/18 per cycle (22 over 3 cycles
+## = 7.33/s average — the spec's "8/s" is arithmetic, the
+## explicit cycle numbers govern). The Orchard's 4/6/9 is
+## its BASE table (its mechanic is base scaling with age);
+## get_gather_mult still applies on top (§4.1 unqualified).
+const FARM_YIELD_CYCLE := 5.0
+const FARM_BURST_RATES := [2.0, 2.0, 18.0]
+const FARM_ORCHARD_RATES := [4.0, 6.0, 9.0]
+
+
+## Issue #305 F3: base yield rate (food/s per posted
+## villager, before get_gather_mult) for a farm type at a
+## faction age and burst-cycle index.
+static func farm_cycle_rate(building_type: String, age: int,
+		cycle: int) -> float:
+	match building_type:
+		"legion_fields":
+			return 6.0
+		"bloodroot_hollow":
+			return FARM_BURST_RATES[cycle % FARM_BURST_RATES.size()]
+		"aether_orchard":
+			return FARM_ORCHARD_RATES[clampi(age, 0,
+				FARM_ORCHARD_RATES.size() - 1)]
+		"granary_engine":
+			return 7.0
+	return 0.0
+
+
 # Base HP per building type (town hall gets civ.townhall_hp_mult).
 const BASE_HP := {
 	"town_hall": 15000.0,
@@ -121,6 +153,14 @@ var _select_ring: MeshInstance3D = null
 var _select_t := 0.0
 
 var _train_t := 0.0
+## Issue #305 F3: farm yield tick state. _farm_cycle is
+## the harvest-cycle index (the Hollow's burst lands on
+## cycle % 3 == 2); it advances only on a deposit tick
+## (workers present). _farm_ripe is true while the
+## current cycle is the burst one.
+var _farm_yield_t := 0.0
+var _farm_cycle := 0
+var _farm_ripe := false
 ## Issue #297 (F5): research in progress at this unique building
 ## ("" = idle). The manager owns the faction tech state; this is
 ## the building-local timer (one research at a time per building).
@@ -498,6 +538,14 @@ func _process(delta: float) -> void:
 		if _tower_cd <= 0.0:
 			_tower_cd = _tower_cooldown()
 			_tower_shoot()
+	# Issue #305 F3: farm yield tick (before the queue
+	# early return — farms have empty queues).
+	if CivData.is_farm_type(building_type) \
+			and not under_construction and not destroyed:
+		_farm_yield_t += delta
+		if _farm_yield_t >= FARM_YIELD_CYCLE:
+			_farm_yield_t -= FARM_YIELD_CYCLE
+			_farm_yield_tick()
 	if production_queue.is_empty():
 		_train_t = 0.0
 		return
@@ -541,6 +589,98 @@ func _tower_shoot() -> void:
 	if best != null and best.has_method("take_damage"):
 		best.take_damage(_tower_damage(), self)
 		rpc("tower_fx", best.global_position)
+
+
+## Issue #305 F3: one yield cycle. Each posted worker
+## deposits rate * get_gather_mult * 5 s of food directly
+## (the _do_gather shape: add_resource + match-stat
+## record). The cycle index advances only on a deposit
+## tick; with no workers posted there is no harvest and
+## the cycle waits.
+func _farm_yield_tick() -> void:
+	var workers := _farm_workers()
+	if workers.is_empty():
+		return
+	var mgr := _manager()
+	if mgr == null or not mgr.has_method("get_gather_mult") \
+			or not mgr.has_method("add_resource"):
+		return
+	var mult := float(mgr.call("get_gather_mult", faction))
+	var age := 0
+	if mgr.has_method("get_age"):
+		age = int(mgr.call("get_age", faction))
+	for u in workers:
+		var amount := int(farm_cycle_rate(building_type, age,
+				_farm_cycle) * mult * FARM_YIELD_CYCLE)
+		if amount <= 0:
+			continue
+		mgr.call("add_resource", faction, "food", amount)
+		if multiplayer.is_server() \
+				and mgr.has_method("record_resource_gathered"):
+			mgr.call("record_resource_gathered", faction,
+				"food", amount)
+	_farm_cycle += 1
+	_update_farm_glow()
+
+
+## Issue #305 F3: villagers currently posted to this farm.
+func _farm_workers() -> Array:
+	var out: Array = []
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if str(u.get("unit_type")) != "villager":
+			continue
+		if not bool(u.get("alive")):
+			continue
+		var ft = u.get("_farm_target")
+		if ft == self and is_instance_valid(ft):
+			out.append(u)
+	return out
+
+
+## Issue #305 F3: ripe-glow. The Hollow glows while its
+## current cycle is the burst one (cycle % 3 == 2): the
+## red root meshes gain a red emission and the billboard
+## sprite (when art exists) tints warm. The Orchard's
+## violet fruit brightens with age. No new nodes — the
+## F1 mesh counts are untouched; materials are per-mesh
+## (_mat builds a fresh StandardMaterial3D per mesh).
+func _update_farm_glow() -> void:
+	var ripe := building_type == "bloodroot_hollow" \
+		and _farm_cycle % FARM_BURST_RATES.size() == 2
+	_farm_ripe = ripe
+	var body = get_node_or_null("Body")
+	if body != null:
+		for ch in body.get_children():
+			if not (ch is MeshInstance3D):
+				continue
+			var mat := (ch as MeshInstance3D).material_override
+			if mat == null or not (mat is StandardMaterial3D):
+				continue
+			var sm := mat as StandardMaterial3D
+			var alb := sm.albedo_color
+			if building_type == "bloodroot_hollow" and ripe \
+					and alb.r > 0.6 and alb.g < 0.35:
+				sm.emission_enabled = true
+				sm.emission = Color(1.0, 0.15, 0.1)
+				sm.emission_energy_multiplier = 0.8
+			elif building_type == "aether_orchard" \
+					and alb.r > 0.4 and alb.r < 0.7 \
+					and alb.b > 0.7:
+				# Fruit brightens with age (0.2 / 0.5 / 0.9).
+				var mgr2 := _manager()
+				var age2 := 0
+				if mgr2 != null and mgr2.has_method("get_age"):
+					age2 = int(mgr2.call("get_age", faction))
+				sm.emission_enabled = true
+				sm.emission = Color(0.55, 0.35, 0.85)
+				sm.emission_energy_multiplier = [0.2, 0.5, 0.9][
+					clampi(age2, 0, 2)]
+			elif building_type == "bloodroot_hollow":
+				sm.emission_enabled = false
+	var spr = get_node_or_null("Body/BuildingSprite")
+	if spr != null and spr is Sprite3D:
+		(spr as Sprite3D).modulate = Color(1.0, 0.6, 0.5) \
+			if ripe else Color.WHITE
 
 
 @rpc("any_peer", "call_local")
@@ -708,6 +848,15 @@ func _apply_damage(amount: float) -> void:
 			production_queue.clear()
 			_train_t = 0.0
 			_sync_queue()
+		# Issue #305 F3 (§4.4): a destroyed farm unposts its
+		# workers — they idle where they stand, no auto-repost,
+		# no auto-return to nodes. order_hold clears the farm
+		# slot (and every other order slot) the same way a
+		# manual hold does.
+		if CivData.is_farm_type(building_type):
+			for u in _farm_workers():
+				if u.has_method("order_hold"):
+					u.call("order_hold")
 		rpc("destroy_fx")
 		# Issue #266: record the destruction (server-side) before the
 		# elimination check — the results timeline needs the killer.

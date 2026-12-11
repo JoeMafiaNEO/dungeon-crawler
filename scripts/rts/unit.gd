@@ -2114,12 +2114,24 @@ func _physics_process(delta: float) -> void:
 		# retarget to the nearest same-type node, else idle.
 		_retarget_auto_gather()
 
-	# Issue #305 F2: farm posting — walk to the farm's plot
-	# and stand there (the F3 work cycle yields; F2 only
-	# posts and moves). A freed farm unposts the villager.
+	# Issue #305 F2/F3: farm posting — walk to the farm's
+	# plot and stand there (the F3 work cycle yields).
+	# The plot index is the posting order among the farm's
+	# current workers (smaller unit_id first), so three
+	# workers never stack on one spot even when their
+	# unit_ids share a residue mod 3. A freed farm
+	# unposts the villager.
 	if _farm_target != null and is_instance_valid(_farm_target):
+		var plot_idx := 0
+		for u in get_tree().get_nodes_in_group("rts_units"):
+			if u == self:
+				continue
+			var ft = u.get("_farm_target")
+			if ft == _farm_target and is_instance_valid(ft) \
+					and int(u.get("unit_id")) < unit_id:
+				plot_idx += 1
 		var plot: Vector3 = _farm_target.global_position \
-			+ FARM_PLOT_OFFSETS[unit_id % FARM_PLOT_OFFSETS.size()]
+			+ FARM_PLOT_OFFSETS[plot_idx % FARM_PLOT_OFFSETS.size()]
 		var fdist := global_position.distance_to(plot)
 		if fdist <= 2.5:
 			velocity = Vector3.ZERO
