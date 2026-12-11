@@ -4,6 +4,9 @@ extends Camera3D
 ## Left-click/drag to select, right-click to order.
 
 var active := false
+## Issue #302: standalone Warlord matches have no FPS player
+## to toggle from — Tab centers the camera instead.
+var standalone_mode := false
 var faction_id := 0
 var _manager: RTSManager = null
 var _selected: Array = []
@@ -209,6 +212,21 @@ func _input(event: InputEvent) -> void:
 
 
 func toggle() -> void:
+	if standalone_mode:
+		# Issue #302: no FPS view to toggle to — Tab centers
+		# the command camera on the player's town hall and
+		# command view stays active. No town hall falls back
+		# to map centre (the standalone start position).
+		active = true
+		current = true
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		var th := _find_my_townhall()
+		if th:
+			position = th.global_position + Vector3(0, _zoom, 0)
+		else:
+			position = Vector3(0, _zoom, 0)
+		rotation = Vector3(-PI / 2, 0, 0)
+		return
 	active = not active
 	current = active
 	# Jesse 2026-10-11: units reorient their sprites for the active view

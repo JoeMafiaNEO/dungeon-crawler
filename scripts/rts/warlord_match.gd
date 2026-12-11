@@ -282,6 +282,9 @@ func _setup_local_presentation(local_faction: int) -> void:
 	_camera.add_to_group("rts_camera")
 	add_child(_camera)
 	_camera.setup(_rts_manager, local_faction)
+	# Issue #302: standalone has no FPS player — Tab centers
+	# the camera instead of toggling the view.
+	_camera.standalone_mode = true
 	_camera.active = true
 	_camera.current = true
 	_camera.position = Vector3(0, 40.0, 0)
@@ -289,6 +292,9 @@ func _setup_local_presentation(local_faction: int) -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	_hud = RTSHUD.new()
 	_hud.name = "RTSHUD"
+	# Issue #302: standalone guide card must not tell the
+	# player to toggle views with Tab.
+	_hud.set_standalone(true)
 	# rts_army_sandbox precedent: the RTS HUD joins group "hud" so the
 	# camera's drag box has a parent (there is no player HUD here).
 	_hud.add_to_group("hud")

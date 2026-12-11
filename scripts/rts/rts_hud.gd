@@ -26,9 +26,27 @@ var _guide_timer := 0.0
 var _guide_rows: Array = []
 var _guide_dismiss: Label = null
 var _in_command_view := false
+## Issue #302: standalone has no FPS view to toggle to —
+## the guide card's Tab line says "Center on your town hall".
+var _standalone := false
 
 const GUIDE_LINES := [
 	"[TAB]  Toggle top-down command view",
+	"[{build_menu}]  Build menu (in command view)",
+	"[{attack_phrase}]  Select units · {attack} building to train · {attack} resource to gather",
+	"[{alt_attack}]  Order selected units (move / attack / gather)",
+	"[Drag]  Select multiple units",
+]
+
+## Issue #302: standalone guide card — current RTS controls
+## (dungeon card keeps GUIDE_LINES unchanged).
+const STANDALONE_GUIDE_LINES := [
+	"[TAB]  Center on your town hall",
+	"[F / Middle-click]  Radial orders menu",
+	"[Shift + order]  Queue orders (max 10)",
+	"[T] Attack · [M] Move · [A] Attack-move · [H] Hold",
+	"[G] Gather · [R] Repair · [C] Convert · [Y] Rally",
+	"[Ctrl+1-9]  Assign control group · [1-9]  Recall group",
 	"[{build_menu}]  Build menu (in command view)",
 	"[{attack_phrase}]  Select units · {attack} building to train · {attack} resource to gather",
 	"[{alt_attack}]  Order selected units (move / attack / gather)",
@@ -581,7 +599,19 @@ func _refresh_age_button() -> void:
 
 
 ## Command guide card: shows on Warlord entry, dismisses on Tab/click/timeout.
+func _guide_lines() -> Array:
+	return STANDALONE_GUIDE_LINES if _standalone else GUIDE_LINES
+
+
 func _build_guide() -> void:
+	# Issue #302: rebuild-safe — set_standalone re-builds
+	# the card when the mode flips after _ready.
+	var was_visible := false
+	if _guide_panel != null:
+		was_visible = _guide_panel.visible
+		_guide_panel.queue_free()
+		_guide_panel = null
+		_guide_rows.clear()
 	_guide_panel = PanelContainer.new()
 	_guide_panel.set_anchors_preset(Control.PRESET_CENTER)
 	_guide_panel.custom_minimum_size = Vector2(460, 0)
@@ -610,7 +640,7 @@ func _build_guide() -> void:
 	sub.add_theme_font_size_override("font_size", 14)
 	sub.add_theme_color_override("font_color", Color(0.75, 0.78, 0.82))
 	vb.add_child(sub)
-	for line in GUIDE_LINES:
+	for line in _guide_lines():
 		var row := RichTextLabel.new()
 		row.bbcode_enabled = true
 		row.fit_content = true
@@ -627,22 +657,41 @@ func _build_guide() -> void:
 	_render_guide()
 	_guide_panel.visible = false
 	add_child(_guide_panel)
+	if was_visible:
+		_guide_panel.visible = true
 
 
 ## (Re)render the guide card from its templates: tokens
 ## resolve against the CURRENT binding picture, then the
 ## "[KEY]" split + colorizing runs as it always has.
 func _render_guide() -> void:
+	if _guide_panel == null:
+		return
 	for entry in _guide_rows:
 		var row := entry[0] as RichTextLabel
 		var line := PromptText.resolve(str(entry[1]))
 		# Split "[KEY]" (gold) from the description (white).
 		var brk: int = line.find("]  ")
+		if brk < 0:
+			row.text = "[color=#e8e8e8]%s[/color]" % line
+			continue
 		var key_part: String = line.substr(0, brk + 1)
 		var desc_part: String = line.substr(brk + 3)
 		row.text = "[color=#ffd966]%s[/color]  [color=#e8e8e8]%s[/color]" % [key_part, desc_part]
 	if _guide_dismiss != null:
-		_guide_dismiss.text = "Press TAB to start commanding — this card will fade."
+		# Issue #302: standalone is already commanding —
+		# Tab centers, it does not start commanding.
+		_guide_dismiss.text = "This card will fade — press TAB to center on your town hall." \
+			if _standalone else "Press TAB to start commanding — this card will fade."
+
+
+## Issue #302: standalone guide card.
+func set_standalone(standalone: bool) -> void:
+	if _standalone == standalone:
+		return
+	_standalone = standalone
+	if _guide_panel != null:
+		_build_guide()
 
 
 func show_guide() -> void:

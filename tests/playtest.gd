@@ -331,6 +331,7 @@ func _run() -> void:
 	_test_building_group_296()
 	_test_production_queue_299()
 	_test_queue_scroll_303()
+	_test_standalone_tab_302()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -8512,6 +8513,117 @@ func _test_queue_scroll_303() -> void:
 ## Issue #284 (procedural items P1): record round-trip,
 ## deterministic generation, server-rolled drops, profile
 ## weighting, boss theme pools, luck, reroll odds, stacking.
+## Issue #302: standalone Tab centers the command camera
+## on the town hall instead of toggling the view off.
+func _test_standalone_tab_302() -> void:
+	print("[Playtest] Standalone Tab (issue #302)...")
+	var probe = load("res://scripts/rts/rts_camera.gd").new()
+	var has_surface: bool = probe.has_method("toggle")
+	probe.free()
+	_assert(has_surface, "302: camera toggle exists (1)")
+	if not has_surface:
+		print("[Playtest] Standalone Tab (issue #302) done.")
+		return
+	for g in ["rts_units", "rts_buildings"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS302Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	# (1) Standalone: Tab keeps command view active and the
+	# camera ends up above the town hall.
+	var cam = load("res://scripts/rts/rts_camera.gd").new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.set("standalone_mode", true)
+	cam.set("active", true)
+	cam.set("current", true)
+	cam.global_position = Vector3(0, 40.0, 0)
+	var th = load("res://scripts/rts/building.gd").new()
+	th.name = "RTSBuilding_302_TH"
+	holder.add_child(th)
+	th.setup(0, "town_hall", load("res://scripts/rts/civ_data.gd").new())
+	th.global_position = Vector3(120, 0, -60)
+	th.set("rts_manager", mgr)
+	th.set_process(false)
+	cam.call("toggle")
+	var above: bool = cam.global_position.distance_to(
+		th.global_position + Vector3(0,
+			float(cam.get("_zoom")), 0)) < 0.01
+	_assert(bool(cam.get("active")) and above,
+		"302: standalone Tab centers on town hall, stays active (1)")
+	# No town hall falls back to map centre.
+	th.free()
+	cam.call("toggle")
+	_assert(bool(cam.get("active"))
+		and cam.global_position.distance_to(Vector3(0,
+			float(cam.get("_zoom")), 0)) < 0.01,
+		"302: standalone Tab with no town hall falls back to map centre")
+	# (2) The radial still opens after Tab in standalone.
+	var radial := load("res://scripts/rts/radial_menu.gd")
+	var slices: Array = radial.call("derive_slices",
+		["villager", "spearman"], "villager")
+	_assert(slices.size() == 2
+		and cam.get("active") == true,
+		"302: radial derivation live after standalone Tab (2)")
+	# (3) Dungeon: Tab toggle behavior unchanged.
+	cam.set("standalone_mode", false)
+	cam.call("toggle")
+	_assert(bool(cam.get("active")) == false,
+		"302: dungeon Tab toggles command view off (3)")
+	cam.call("toggle")
+	_assert(bool(cam.get("active")) == true,
+		"302: dungeon Tab toggles command view back on (3)")
+	# Addendum: guide card Tab line — standalone says center
+	# on the town hall, dungeon keeps the toggle line.
+	var hud = load("res://scripts/rts/rts_hud.gd").new()
+	root.add_child(hud)
+	hud.call("set_standalone", true)
+	hud.call("show_guide")
+	var rows: Array = hud.get("_guide_rows")
+	var first_row: Node = rows[0][0]
+	var first_text := (first_row as RichTextLabel).text
+	_assert(first_text.contains("Center on your town hall")
+		and not first_text.contains("Toggle"),
+		"302: standalone guide Tab line centers on town hall")
+	# Full standalone card: radial, queue, order hotkeys,
+	# control groups, build menu, drag/right-click lines.
+	var card_text := ""
+	for entry in rows:
+		card_text += ((entry[0] as RichTextLabel).text + "\n")
+	_assert(card_text.contains("Radial orders menu")
+		and card_text.contains("Queue orders (max 10)")
+		and card_text.contains("Attack-move")
+		and card_text.contains("Assign control group")
+		and card_text.contains("Build menu")
+		and card_text.contains("Select multiple units")
+		and card_text.contains("Order selected units"),
+		"302: standalone guide card lists current RTS controls")
+	hud.call("set_standalone", false)
+	rows = hud.get("_guide_rows")
+	first_text = ((rows[0][0] as RichTextLabel).text)
+	_assert(first_text.contains("Toggle top-down command view"),
+		"302: dungeon guide Tab line unchanged")
+	var dungeon_text := ""
+	for entry in rows:
+		dungeon_text += ((entry[0] as RichTextLabel).text + "\n")
+	_assert(not dungeon_text.contains("Center on your town hall")
+		and not dungeon_text.contains("Radial orders menu"),
+		"302: dungeon guide card unchanged")
+	hud.free()
+	current_scene = prev_scene
+	holder.free()
+	print("[Playtest] Standalone Tab (issue #302) done.")
+
+
 func _test_proc_items_284() -> void:
 	print("[Playtest] Procedural item core (issue #284)...")
 	var P = load("res://scripts/items/proc_items.gd")
