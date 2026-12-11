@@ -64,6 +64,11 @@ const BASE_HP := {
 	"hideout": 4000.0,
 	"spire": 7000.0,
 	"guild_hall": 8000.0,
+	# Issue #305 F1: civ farms (soft targets, raidable).
+	"legion_fields": 4000.0,
+	"bloodroot_hollow": 4000.0,
+	"aether_orchard": 4000.0,
+	"granary_engine": 4000.0,
 }
 # Which unit types each building may train.
 const PRODUCTION := {
@@ -1127,6 +1132,108 @@ func _build_visuals() -> void:
 				_box(_body_root, Vector3(1.0, 1.5, 0.1), Vector3(0, 0.75, 1.52), Color(0.2, 0.13, 0.08))
 			shape.size = Vector3(4.2, 2.6, 3.0)
 			col.position = Vector3(0, 1.3, 0)
+		"legion_fields":
+			# Issue #305 F1: cut-sprite billboard replaces the
+			# primitives when the texture exists; the primitives
+			# below are the fallback. Fenced plot, straight
+			# furrows, granary hut, wheat sheaves.
+			if not _build_unique_billboard():
+				_box(_body_root, Vector3(4.4, 0.25, 3.4), Vector3(0, 0.12, 0), Color(0.35, 0.25, 0.12))
+				for fz in [-1.2, -0.4, 0.4, 1.2]:
+					_box(_body_root, Vector3(4.0, 0.12, 0.3), Vector3(0, 0.3, fz), Color(0.75, 0.6, 0.25))
+				_box(_body_root, Vector3(1.0, 1.0, 1.0), Vector3(1.8, 0.75, -1.2), wood)
+				_box(_body_root, Vector3(1.2, 0.2, 1.2), Vector3(1.8, 1.35, -1.2), roof_c)
+				_box(_body_root, Vector3(0.5, 0.5, 0.5), Vector3(-1.8, 0.5, 1.2), Color(0.85, 0.7, 0.3))
+				_box(_body_root, Vector3(4.6, 0.3, 0.12), Vector3(0, 0.4, 1.75), Color(0.45, 0.45, 0.48))
+				_box(_body_root, Vector3(4.6, 0.3, 0.12), Vector3(0, 0.4, -1.75), Color(0.45, 0.45, 0.48))
+			shape.size = Vector3(4.4, 1.6, 3.4)
+			col.position = Vector3(0, 0.8, 0)
+		"bloodroot_hollow":
+			# Issue #305 F1: billboard + fallback. Shadowed
+			# hollow: dark soil mounds, pale mushrooms,
+			# blood-red root clusters, crooked totem.
+			if not _build_unique_billboard():
+				_box(_body_root, Vector3(4.0, 0.3, 3.2), Vector3(0, 0.15, 0), Color(0.12, 0.08, 0.14))
+				for mx in [-1.4, 0.0, 1.4]:
+					var mound := MeshInstance3D.new()
+					var mm := SphereMesh.new()
+					mm.radius = 0.7
+					mm.height = 0.8
+					mound.mesh = mm
+					mound.material_override = _mat(Color(0.2, 0.12, 0.1))
+					mound.position = Vector3(mx, 0.4, 0.6)
+					_body_root.add_child(mound)
+				_box(_body_root, Vector3(0.5, 0.6, 0.5), Vector3(-0.8, 0.6, -1.0), Color(0.75, 0.1, 0.12))
+				_box(_body_root, Vector3(0.5, 0.6, 0.5), Vector3(0.9, 0.6, -1.0), Color(0.75, 0.1, 0.12))
+				var mush := MeshInstance3D.new()
+				var msm := SphereMesh.new()
+				msm.radius = 0.35
+				msm.height = 0.3
+				mush.mesh = msm
+				mush.material_override = _mat(Color(0.9, 0.88, 0.8))
+				mush.position = Vector3(0.2, 0.9, 0.2)
+				_body_root.add_child(mush)
+				_box(_body_root, Vector3(0.25, 1.6, 0.25), Vector3(-1.8, 0.8, -1.2), Color(0.15, 0.1, 0.08))
+			shape.size = Vector3(4.0, 1.8, 3.2)
+			col.position = Vector3(0, 0.9, 0)
+		"aether_orchard":
+			# Issue #305 F1: billboard + fallback. Slender
+			# mana-fruit trees with glowing fruit, stone circle.
+			if not _build_unique_billboard():
+				var ring := MeshInstance3D.new()
+				var rm := CylinderMesh.new()
+				rm.top_radius = 2.0
+				rm.bottom_radius = 2.0
+				rm.height = 0.15
+				rm.radial_segments = 12
+				ring.mesh = rm
+				ring.material_override = _mat(stone)
+				ring.position = Vector3(0, 0.08, 0)
+				_body_root.add_child(ring)
+				for tx in [-1.2, 0.0, 1.2]:
+					var trunk := MeshInstance3D.new()
+					var tm2 := CylinderMesh.new()
+					tm2.top_radius = 0.12
+					tm2.bottom_radius = 0.18
+					tm2.height = 1.6
+					tm2.radial_segments = 6
+					trunk.mesh = tm2
+					trunk.material_override = _mat(Color(0.3, 0.2, 0.12))
+					trunk.position = Vector3(tx, 0.8, 0.0)
+					_body_root.add_child(trunk)
+					var fruit := MeshInstance3D.new()
+					var fm := SphereMesh.new()
+					fm.radius = 0.7
+					fm.height = 0.9
+					fruit.mesh = fm
+					fruit.material_override = _mat(Color(0.55, 0.35, 0.85))
+					fruit.position = Vector3(tx, 2.0, 0.0)
+					_body_root.add_child(fruit)
+			shape.size = Vector3(4.0, 2.6, 3.0)
+			col.position = Vector3(0, 1.3, 0)
+		"granary_engine":
+			# Issue #305 F1: billboard + fallback. Stone
+			# granary, timber mill frame, brass wheel,
+			# irrigation channels.
+			if not _build_unique_billboard():
+				_box(_body_root, Vector3(3.2, 2.0, 2.6), Vector3(0, 1.0, 0), stone)
+				_box(_body_root, Vector3(3.6, 0.25, 3.0), Vector3(0, 2.1, 0), Color(0.55, 0.38, 0.14))
+				_box(_body_root, Vector3(0.2, 2.2, 2.8), Vector3(1.7, 1.1, 0), wood.lightened(0.1))
+				var wheel := MeshInstance3D.new()
+				var wm := CylinderMesh.new()
+				wm.top_radius = 0.8
+				wm.bottom_radius = 0.8
+				wm.height = 0.2
+				wm.radial_segments = 8
+				wheel.mesh = wm
+				wheel.material_override = _mat(Color(0.85, 0.65, 0.25))
+				wheel.rotation.x = PI / 2.0
+				wheel.position = Vector3(-1.7, 1.0, 0)
+				_body_root.add_child(wheel)
+				for cz in [-1.0, 1.0]:
+					_box(_body_root, Vector3(4.4, 0.1, 0.3), Vector3(0, 0.15, cz), Color(0.4, 0.55, 0.65))
+			shape.size = Vector3(3.6, 2.4, 3.0)
+			col.position = Vector3(0, 1.2, 0)
 	add_child(col)
 	# Faction flag on top of every building.
 	_build_flag(accent)

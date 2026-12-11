@@ -92,6 +92,11 @@ const BUILDING_COSTS := {
 	"hideout": {"wood": 100, "food": 0, "gold": 0, "stone": 0},
 	"spire": {"wood": 100, "food": 0, "gold": 150, "stone": 100},
 	"guild_hall": {"wood": 200, "food": 0, "gold": 50, "stone": 100},
+	# Issue #305 F1: civ farms (civ-gated construction).
+	"legion_fields": {"wood": 150, "food": 0, "gold": 0, "stone": 0},
+	"bloodroot_hollow": {"wood": 100, "food": 0, "gold": 50, "stone": 0},
+	"aether_orchard": {"wood": 100, "food": 0, "gold": 100, "stone": 0},
+	"granary_engine": {"wood": 150, "food": 0, "gold": 0, "stone": 100},
 }
 
 # faction_id -> {resources: {wood, food, gold}, age: int, civ: CivData, alive: bool}

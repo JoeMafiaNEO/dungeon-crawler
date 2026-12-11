@@ -334,6 +334,7 @@ func _run() -> void:
 	_test_standalone_tab_302()
 	_test_villager_auto_stay_304()
 	_test_farming_f0_305()
+	_test_farming_f1_305()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -8790,6 +8791,169 @@ func _test_farming_f0_305() -> void:
 	current_scene = prev_scene
 	holder.free()
 	print("[Playtest] Farming F0 auto-stay prerequisite (issue #305) done.")
+
+
+## Issue #305 F1: farm core — four civ farms, billboard hook,
+## construction, build-menu entry.
+## FLAG (stated in the pre-push report): no farm sprites exist
+## in assets/sprites/rts/ yet — the billboard hook is wired
+## and the pin proves it, but pin (ii) renders the distinct
+## per-farm fallback primitives until the Art Director's art
+## lands (F5 polish leg). No sprite is faked here.
+func _test_farming_f1_305() -> void:
+	print("[Playtest] Farming F1 farm core (issue #305)...")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS305F1Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	# (i) Civ gate: each civ builds only its own farm.
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var farm_of := {"iron_vanguard": "legion_fields",
+		"shadow_covenant": "bloodroot_hollow",
+		"arcane_dominion": "aether_orchard",
+		"architect": "granary_engine"}
+	var class_of := {"iron_vanguard": "warrior",
+		"shadow_covenant": "rogue",
+		"arcane_dominion": "mage",
+		"architect": "engineer"}
+	var gate_ok := true
+	var fid := 0
+	for civ_id in farm_of:
+		mgr.call("register_faction", fid, -1, class_of[civ_id])
+		for other_farm in farm_of.values():
+			var can: bool = mgr.call("can_construct", fid, other_farm)
+			if can != (other_farm == farm_of[civ_id]):
+				gate_ok = false
+		fid += 1
+	_assert(gate_ok, "305-F1: each civ builds only its own farm (i)")
+	# Static map + costs + HP (the FARM_BUILDINGS / BUILDING_COSTS /
+	# BASE_HP entries the gate and the HUD read).
+	var map_ok := true
+	for civ_id in farm_of:
+		if str(CivDataScript.call("farm_building_for", civ_id)) != farm_of[civ_id]:
+			map_ok = false
+		if str(CivDataScript.call("unique_owner", farm_of[civ_id])) != civ_id:
+			map_ok = false
+	var costs := {"legion_fields": {"wood": 150, "gold": 0, "stone": 0},
+		"bloodroot_hollow": {"wood": 100, "gold": 50, "stone": 0},
+		"aether_orchard": {"wood": 100, "gold": 100, "stone": 0},
+		"granary_engine": {"wood": 150, "gold": 0, "stone": 100}}
+	for farm in costs:
+		var c: Dictionary = mgr.call("building_cost_for", 0, farm)
+		for k in costs[farm]:
+			if int(c.get(k, 0)) != int(costs[farm][k]):
+				map_ok = false
+	_assert(map_ok, "305-F1: FARM_BUILDINGS map, owner gate, costs (i)")
+	# (ii) Each farm renders its OWN visuals: the billboard hook
+	# path is live (returns false with no art on disk — the art
+	# gap is the flag, not a silent fallback), and the fallback
+	# primitives are distinct per farm (mesh counts 12/10/9/8,
+	# each including the shared faction flag's 2 meshes).
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var expect_counts := {"legion_fields": 12, "bloodroot_hollow": 10,
+		"aether_orchard": 9, "granary_engine": 8}
+	var visuals_ok := true
+	var bidx := 0
+	for civ_id in farm_of:
+		var farm: String = farm_of[civ_id]
+		var b = BuildingScript.new()
+		b.name = "RTSFarm305F1_%d" % bidx
+		bidx += 1
+		# Type + civ BEFORE add_child: _ready builds the
+		# visuals once, with the right type (a second
+		# _build_visuals would add a duplicate "Body").
+		b.set("building_type", farm)
+		b.set("civ", CivDataScript.call("for_class", class_of[civ_id]))
+		b.set("faction", 0)
+		holder.add_child(b)
+		b.call("setup", 0, farm, CivDataScript.call("for_class", class_of[civ_id]))
+		var body = b.get_node_or_null("Body")
+		var mesh_count := 0
+		var has_sprite := false
+		if body != null:
+			for ch in body.get_children():
+				if ch is MeshInstance3D:
+					mesh_count += 1
+				if ch is Sprite3D:
+					has_sprite = true
+		if mesh_count != expect_counts[farm] or has_sprite:
+			visuals_ok = false
+		if ResourceLoader.exists("res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]):
+			visuals_ok = false
+		if not is_equal_approx(float(b.get("max_hp")), 4000.0):
+			visuals_ok = false
+	_assert(visuals_ok, "305-F1: each farm has distinct fallback visuals, no billboard art yet (ii)")
+	# (iii) Construction channels, completes, farm has its HP.
+	var farm0 = BuildingScript.new()
+	farm0.name = "RTSFarm305F1_build"
+	farm0.set("building_type", "legion_fields")
+	farm0.set("civ", CivDataScript.call("for_class", "warrior"))
+	farm0.set("faction", 0)
+	holder.add_child(farm0)
+	farm0.call("setup", 0, "legion_fields", CivDataScript.call("for_class", "warrior"))
+	farm0.call("start_construction")
+	var under: bool = bool(farm0.get("under_construction"))
+	farm0.call("add_build_work", 20.0)
+	_assert(under and not bool(farm0.get("under_construction"))
+		and is_equal_approx(float(farm0.get("build_progress")), 1.0)
+		and is_equal_approx(float(farm0.get("hp")), 4000.0),
+		"305-F1: construction channels, completes at 4000 HP (iii)")
+	# (iv) Placement obeys the 5 m / no-water rule (bare Dungeon
+	# carries _is_valid_build_spot; precedent: #165 a8).
+	var dgn = load("res://scripts/dungeon/dungeon.gd").new()
+	dgn.name = "Dungeon305F1"
+	holder.add_child(dgn)
+	var spot_ok := true
+	# A farm already stands at the origin (farm0 at 0,0,0).
+	if bool(dgn.call("_is_valid_build_spot", Vector3(3, 0, 0))):
+		spot_ok = false
+	if not bool(dgn.call("_is_valid_build_spot", Vector3(10, 0, 0))):
+		spot_ok = false
+	if bool(dgn.call("_is_valid_build_spot", Vector3(0, 0, 10))):
+		spot_ok = false
+	_assert(spot_ok, "305-F1: 5 m spacing and no-water placement rule (iv)")
+	# (v) The other 13 building types are unchanged.
+	var base_hp := {"town_hall": 15000.0, "house": 3000.0,
+		"barracks": 6000.0, "archery_range": 6000.0,
+		"market": 5000.0, "siege_workshop": 7000.0,
+		"monastery": 7000.0, "dock": 5000.0, "tower": 8000.0,
+		"bastion": 12000.0, "hideout": 4000.0, "spire": 7000.0,
+		"guild_hall": 8000.0}
+	var unchanged_ok := true
+	for btype in base_hp:
+		var bb = BuildingScript.new()
+		bb.name = "RTSBase305F1_%s" % btype
+		bb.set("building_type", btype)
+		bb.set("civ", CivDataScript.call("for_class", "warrior"))
+		bb.set("faction", 0)
+		holder.add_child(bb)
+		bb.call("setup", 0, btype, CivDataScript.call("for_class", "warrior"))
+		# Town hall carries the Iron Vanguard 1.5x townhall mult.
+		var want: float = base_hp[btype] * (1.5 if btype == "town_hall" else 1.0)
+		if not is_equal_approx(float(bb.get("max_hp")), want):
+			unchanged_ok = false
+		# Unique buildings are civ-gated: check constructibility
+		# against their owning faction (bastion 0, hideout 1,
+		# spire 2, guild_hall 3), base types against faction 0.
+		var owner_fid := 0
+		if btype == "hideout":
+			owner_fid = 1
+		elif btype == "spire":
+			owner_fid = 2
+		elif btype == "guild_hall":
+			owner_fid = 3
+		if not bool(mgr.call("can_construct", owner_fid, btype)):
+			unchanged_ok = false
+	_assert(unchanged_ok, "305-F1: other 13 building types unchanged (v)")
+	current_scene = prev_scene
+	holder.free()
+	print("[Playtest] Farming F1 farm core (issue #305) done.")
 
 
 func _test_proc_items_284() -> void:

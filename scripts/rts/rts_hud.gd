@@ -209,7 +209,9 @@ func _build_panels() -> void:
 	vb.add_child(grid)
 	# Issue #297: the four unique buildings ride the menu too;
 	# _refresh_build_buttons shows only the faction civ's own.
-	for btype in ["town_hall", "house", "barracks", "archery_range", "market", "siege_workshop", "monastery", "dock", "tower", "bastion", "hideout", "spire", "guild_hall"]:
+	# Issue #305 F1: the four farms ride the menu too;
+	# _refresh_build_buttons shows only the faction civ's own.
+	for btype in ["town_hall", "house", "barracks", "archery_range", "market", "siege_workshop", "monastery", "dock", "tower", "bastion", "hideout", "spire", "guild_hall", "legion_fields", "bloodroot_hollow", "aether_orchard", "granary_engine"]:
 		var btn := Button.new()
 		btn.text = _building_button_text(btype)
 		btn.pressed.connect(_on_build_button.bind(btype))

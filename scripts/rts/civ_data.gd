@@ -81,6 +81,14 @@ const UNIQUE_BUILDINGS := {
 	"arcane_dominion": "spire",
 	"architect": "guild_hall",
 }
+## Issue #305 F1: one farm type per civ (civ-gated build-menu
+## entry; the farm is the second per-civ building identity).
+const FARM_BUILDINGS := {
+	"iron_vanguard": "legion_fields",
+	"shadow_covenant": "bloodroot_hollow",
+	"arcane_dominion": "aether_orchard",
+	"architect": "granary_engine",
+}
 ## Issue #297: the minimal research vocabulary — 2 techs per civ,
 ## one-time faction purchases researched in the unique building.
 ## Costs/times are tuning data (Jesse's to reshape).
@@ -128,6 +136,11 @@ static func unique_building_for(civ_id: String) -> String:
 	return str(UNIQUE_BUILDINGS.get(civ_id, ""))
 
 
+## Issue #305 F1: the farm type for a civ ("" when unknown).
+static func farm_building_for(civ_id: String) -> String:
+	return str(FARM_BUILDINGS.get(civ_id, ""))
+
+
 static func replaced_slot_for(civ_id: String) -> String:
 	return str(REPLACED_SLOTS.get(civ_id, ""))
 
@@ -141,6 +154,9 @@ static func unique_owner(type_id: String) -> String:
 			return civ_id
 	for civ_id in UNIQUE_BUILDINGS:
 		if UNIQUE_BUILDINGS[civ_id] == type_id:
+			return civ_id
+	for civ_id in FARM_BUILDINGS:
+		if FARM_BUILDINGS[civ_id] == type_id:
 			return civ_id
 	if DOUBLED_UNITS.has(type_id):
 		return str(DOUBLED_UNITS[type_id])
@@ -178,6 +194,14 @@ static func type_display_name(type_id: String) -> String:
 			return "Spire"
 		"guild_hall":
 			return "Guild Hall"
+		"legion_fields":
+			return "Legion Fields"
+		"bloodroot_hollow":
+			return "Bloodroot Hollow"
+		"aether_orchard":
+			return "Aether Orchard"
+		"granary_engine":
+			return "Granary Engine"
 		"javelin_thrower":
 			return "Javelin Thrower"
 		"scout_cavalry":
