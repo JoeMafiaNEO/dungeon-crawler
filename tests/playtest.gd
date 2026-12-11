@@ -335,6 +335,7 @@ func _run() -> void:
 	_test_villager_auto_stay_304()
 	_test_farming_f0_305()
 	_test_farming_f1_305()
+	_test_farming_f2_305()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -8954,6 +8955,190 @@ func _test_farming_f1_305() -> void:
 	current_scene = prev_scene
 	holder.free()
 	print("[Playtest] Farming F1 farm core (issue #305) done.")
+
+
+## Issue #305 F2: farm assignment — order_farm + slot +
+## RPC, right-click posting, farm panel +/-, gear popup
+## Farms row, farm bucket, 3-cap with toast, manual break.
+func _test_farming_f2_305() -> void:
+	print("[Playtest] Farming F2 farm assignment (issue #305)...")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS305F2Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var farm = BuildingScript.new()
+	farm.name = "RTSFarm305F2"
+	farm.set("building_type", "legion_fields")
+	farm.set("civ", CivDataScript.call("for_class", "warrior"))
+	farm.set("faction", 0)
+	holder.add_child(farm)
+	farm.call("setup", 0, "legion_fields",
+		CivDataScript.call("for_class", "warrior"))
+	farm.global_position = Vector3(0, 0, 0)
+	var mk_vil := func(pos: Vector3, uid: int) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_305F2_%d" % uid
+		holder.add_child(u)
+		u.setup(0, "villager", null)
+		u.set("unit_id", uid)
+		u.global_position = pos
+		return u
+	var mk_node := func(rtype: String, amount: int,
+			pos: Vector3) -> Node3D:
+		var node = load("res://scripts/rts/resource_node.gd").new()
+		node.name = "RTSNode305F2_%s_%d" % [rtype, int(pos.x)]
+		holder.add_child(node)
+		node.add_to_group("rts_resources")
+		node.setup(rtype, amount)
+		node.global_position = pos
+		return node
+	var wood = mk_node.call("wood", 500, Vector3(40, 0, 0))
+	var v1 = mk_vil.call(Vector3(10, 0, 0), 30501)
+	var v2 = mk_vil.call(Vector3(10, 0, 2), 30502)
+	var v3 = mk_vil.call(Vector3(20, 0, 0), 30503)
+	var v4 = mk_vil.call(Vector3(40, 0, 2), 30504)
+	var v5 = mk_vil.call(Vector3(40, 0, -2), 30505)
+	var v6 = mk_vil.call(Vector3(24, 0, 0), 30506)
+	v4.call("order_gather", wood)
+	v4.set("_gather_since", 100.0)
+	v5.call("order_gather", wood)
+	v5.set("_gather_since", 200.0)
+	# (i) Right-click posts villagers to the farm (the camera
+	# path: pick + order), and they walk to their plots.
+	var cam = load("res://scripts/rts/rts_camera.gd").new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.current = true
+	cam.global_position = Vector3(0, 25, 12)
+	cam.look_at(Vector3(0, 0, 0), Vector3.UP)
+	cam.set("_selected", [v1, v2])
+	var screen: Vector2 = cam.unproject_position(farm.global_position)
+	cam.call("_issue_order", screen)
+	_assert(v1.get("_farm_target") == farm
+		and v2.get("_farm_target") == farm,
+		"305-F2: right-click posts villagers to a farm (i)")
+	for i in 20:
+		v1.call("_physics_process", 0.5)
+		v2.call("_physics_process", 0.5)
+	_assert(v1.global_position.distance_to(farm.global_position) < 4.0
+		and v2.global_position.distance_to(farm.global_position) < 4.0,
+		"305-F2: posted villagers walk to the farm plot (i)")
+	# (ii) The farm panel posts/pulls: idle-first, then
+	# longest-gathering; - pulls the newest-posted.
+	var hud = load("res://scripts/rts/rts_hud.gd").new()
+	root.add_child(hud)
+	hud.set("_manager", mgr)
+	hud.set("_faction_id", 0)
+	hud.call("show_train_menu", farm)
+	_assert(bool(hud.get("_farm_panel").visible)
+		and str(hud.get("_farm_count_label").text) == "Posted: 2 / 3",
+		"305-F2: farm panel shows for a farm, posted count (ii)")
+	hud.call("_on_farm_allocate", 1)
+	_assert(v3.get("_farm_target") == farm
+		and int(mgr.call("farm_workers", 0, farm)) == 3,
+		"305-F2: panel + posts idle-first (ii)")
+	hud.call("_on_farm_allocate", -1)
+	_assert(v3.get("_farm_target") == null
+		and int(mgr.call("farm_workers", 0, farm)) == 2,
+		"305-F2: panel - pulls the newest-posted (ii)")
+	# Hold v3 and v6 out of the idle pool so the next +
+	# must take a gatherer (longest-gathering first).
+	v3.call("order_move", Vector3(30, 0, 30))
+	v6.call("order_move", Vector3(30, 0, 30))
+	hud.call("_on_farm_allocate", 1)
+	_assert(v4.get("_farm_target") == farm
+		and v5.get("_farm_target") == null,
+		"305-F2: panel + then takes longest-gathering (ii)")
+	hud.call("_on_farm_allocate", -1)
+	_assert(v4.get("_farm_target") == null
+		and v1.get("_farm_target") == farm,
+		"305-F2: panel - pulls newest, older posting stays (ii)")
+	# (iii) The gear popup Farms row shows the posted count
+	# and posts/pulls (nearest farm with a free slot).
+	hud.set("_train_group", [farm])
+	hud.call("_refresh_queue_popup")
+	var farms_label := ""
+	for row in (hud.get("_queue_rows") as Node).get_children():
+		for ch in (row as Node).get_children():
+			if ch is Label and str((ch as Label).text).begins_with("Farms: "):
+				farms_label = str((ch as Label).text)
+	_assert(farms_label == "Farms: 2",
+		"305-F2: gear popup Farms row shows posted count (iii)")
+	hud.call("_on_allocate_farm", 1)
+	_assert(v4.get("_farm_target") == farm
+		and int(mgr.call("farm_workers", 0, farm)) == 3,
+		"305-F2: gear Farms + posts (iii)")
+	hud.call("_on_allocate_farm", -1)
+	_assert(v4.get("_farm_target") == null
+		and int(mgr.call("farm_workers", 0, farm)) == 2,
+		"305-F2: gear Farms - pulls newest-posted (iii)")
+	# (iv) A posted villager is not idle, is not pulled by
+	# the AI's _assign_gatherers or the F4 idle-first sweep,
+	# and counts in the farm bucket (not the idle bucket).
+	var counts: Dictionary = mgr.call("villager_counts", 0)
+	_assert(int(counts.get("farm", -1)) == 2
+		and int(counts.get("idle", -1)) == 1,
+		"305-F2: villager_counts gains a farm bucket (iv)")
+	_assert(not bool(v1.call("_is_idle"))
+		and not bool(v2.call("_is_idle")),
+		"305-F2: posted villagers are not idle (iv)")
+	var ai = load("res://scripts/rts/ai_warlord.gd").new()
+	holder.add_child(ai)
+	ai.set("faction_id", 0)
+	ai.set("manager", mgr)
+	ai.call("_assign_gatherers")
+	_assert(v1.get("_farm_target") == farm
+		and v2.get("_farm_target") == farm,
+		"305-F2: AI _assign_gatherers leaves posted villagers (iv)")
+	var moved: int = mgr.call("allocate_villagers", 0, "wood", 1)
+	_assert(v1.get("_farm_target") == farm
+		and v2.get("_farm_target") == farm,
+		"305-F2: F4 idle-first sweep leaves posted villagers (iv)")
+	# (v) A manual order breaks the posting; the villager
+	# idles after completing it.
+	v1.call("order_move", Vector3(30, 0, 30))
+	_assert(v1.get("_farm_target") == null,
+		"305-F2: manual order breaks the farm posting (v)")
+	# ~30 m at villager pace needs more than the 10 s the
+	# plot walk used.
+	for i in 40:
+		v1.call("_physics_process", 0.5)
+	_assert(v1.get("_gather_node") == null
+		and bool(v1.call("_slots_idle")),
+		"305-F2: villager idles after manual task (v)")
+	# (vi) The 3-cap refuses a fourth posting with a toast.
+	_assert(bool(v3.call("order_farm", farm))
+		and bool(v4.call("order_farm", farm))
+		and int(mgr.call("farm_workers", 0, farm)) == 3,
+		"305-F2: farm fills to 3 (vi)")
+	_assert(not bool(v5.call("order_farm", farm))
+		and int(mgr.call("farm_workers", 0, farm)) == 3,
+		"305-F2: fourth order_farm refused at the cap (vi)")
+	hud.call("_on_farm_allocate", 1)
+	_assert(str(hud.get("_toast_label").text) == "Farm is full"
+		and int(mgr.call("farm_workers", 0, farm)) == 3,
+		"305-F2: panel + on a full farm toasts (vi)")
+	cam.set("_selected", [v6])
+	cam.call("_issue_order", screen)
+	_assert(v6.get("_farm_target") == null,
+		"305-F2: right-click on a full farm posts nothing (vi)")
+	hud.free()
+	current_scene = prev_scene
+	holder.free()
+	print("[Playtest] Farming F2 farm assignment (issue #305) done.")
 
 
 func _test_proc_items_284() -> void:

@@ -1064,11 +1064,18 @@ func rpc_queue_unit_group(building_ids: Array,
 ## derived from live order state (zero new state).
 func villager_counts(faction_id: int) -> Dictionary:
 	var counts := {"wood": 0, "food": 0, "gold": 0, "stone": 0,
-		"idle": 0}
+		"farm": 0, "idle": 0}
 	for u in get_tree().get_nodes_in_group("rts_units"):
 		if int(u.get("faction")) != faction_id \
 				or str(u.get("unit_type")) != "villager" \
 				or not bool(u.get("alive")):
+			continue
+		# Issue #305 F2: a farm-posted villager holds a
+		# non-idle slot and no _gather_node — without this
+		# bucket it fell in no bucket at all.
+		var farm = u.get("_farm_target")
+		if farm != null and is_instance_valid(farm):
+			counts["farm"] = int(counts["farm"]) + 1
 			continue
 		var node = u.get("_gather_node")
 		if node != null and is_instance_valid(node):
@@ -1077,6 +1084,121 @@ func villager_counts(faction_id: int) -> Dictionary:
 		elif u.has_method("_is_idle") and bool(u.call("_is_idle")):
 			counts["idle"] = int(counts["idle"]) + 1
 	return counts
+
+
+## Issue #305 F2: villagers posted to one farm.
+func farm_workers(faction_id: int, farm: Node3D) -> int:
+	var n := 0
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if int(u.get("faction")) != faction_id \
+				or str(u.get("unit_type")) != "villager" \
+				or not bool(u.get("alive")):
+			continue
+		var ft = u.get("_farm_target")
+		if ft == farm and is_instance_valid(ft):
+			n += 1
+	return n
+
+
+## Issue #305 F2: completed farms of a faction.
+func faction_farms(faction_id: int) -> Array:
+	var farms: Array = []
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) != faction_id:
+			continue
+		if not CivData.is_farm_type(str(b.get("building_type"))):
+			continue
+		if bool(b.get("under_construction")) \
+				or bool(b.get("destroyed")):
+			continue
+		farms.append(b)
+	return farms
+
+
+## Issue #305 F2: farm allocation (the F4 ordering, farm
+## flavor). delta > 0 posts villagers to a farm: idle
+## first, then longest-gathering of other resources
+## (sorted _gather_since ascending); the target farm is the
+## given one, or the nearest farm with a free slot when the
+## path is empty (gear popup Farms row). delta < 0 pulls
+## the newest-posted villagers (sorted _farm_since
+## descending) back via order_hold. Returns moved count.
+func allocate_farm(faction_id: int, farm_path: NodePath,
+		delta: int) -> int:
+	var moved := 0
+	if delta > 0:
+		var farms: Array = []
+		if farm_path != NodePath(""):
+			var only := get_node_or_null(farm_path) as Node3D
+			if only != null and only.is_in_group("rts_buildings") \
+					and int(only.get("faction")) == faction_id \
+					and CivData.is_farm_type(
+						str(only.get("building_type"))) \
+					and not bool(only.get("under_construction")) \
+					and not bool(only.get("destroyed")):
+				farms.append(only)
+		else:
+			farms = faction_farms(faction_id)
+		if farms.is_empty():
+			return 0
+		var idle: Array = []
+		var gatherers: Array = []
+		for u in get_tree().get_nodes_in_group("rts_units"):
+			if int(u.get("faction")) != faction_id \
+					or str(u.get("unit_type")) != "villager" \
+					or not bool(u.get("alive")):
+				continue
+			if u.get("_farm_target") != null:
+				continue
+			var node = u.get("_gather_node")
+			if node != null and is_instance_valid(node):
+				gatherers.append(u)
+			elif u.has_method("_is_idle") \
+					and bool(u.call("_is_idle")):
+				idle.append(u)
+		gatherers.sort_custom(func(a, b):
+			return float(a.get("_gather_since")) \
+				< float(b.get("_gather_since")))
+		for u in idle + gatherers:
+			if moved >= delta:
+				break
+			var best: Node3D = null
+			var best_d := INF
+			for f in farms:
+				if farm_workers(faction_id, f) >= 3:
+					continue
+				var d: float = u.global_position.distance_to(
+					f.global_position)
+				if d < best_d:
+					best_d = d
+					best = f
+			if best == null:
+				break
+			if u.has_method("order_farm"):
+				if bool(u.call("order_farm", best)):
+					moved += 1
+	elif delta < 0:
+		var posted: Array = []
+		for u in get_tree().get_nodes_in_group("rts_units"):
+			if int(u.get("faction")) != faction_id \
+					or str(u.get("unit_type")) != "villager":
+				continue
+			var ft = u.get("_farm_target")
+			if ft == null or not is_instance_valid(ft):
+				continue
+			if farm_path != NodePath("") \
+					and get_node_or_null(farm_path) != ft:
+				continue
+			posted.append(u)
+		posted.sort_custom(func(a, b):
+			return float(a.get("_farm_since")) \
+				> float(b.get("_farm_since")))
+		for u in posted:
+			if moved >= -delta:
+				break
+			u.call("order_hold")
+			moved += 1
+	return moved
 
 
 ## Issue #299 (ruled §9.5): allocation commands idle
@@ -1156,6 +1278,22 @@ func rpc_allocate_villagers(faction_id: int, resource: String,
 		if owner != sender and owner != -1:
 			return
 	allocate_villagers(faction_id, resource, delta)
+
+
+## Issue #305 F2: farm allocation RPC (same shape as
+## rpc_allocate_villagers; empty path = nearest farm with
+## a free slot, for the gear popup Farms row).
+@rpc("any_peer", "call_local")
+func rpc_allocate_farm(faction_id: int, farm_path: NodePath,
+		delta: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0:
+		var owner := int(faction_peers.get(faction_id, -2))
+		if owner != sender and owner != -1:
+			return
+	allocate_farm(faction_id, farm_path, delta)
 
 
 ## Server-side unit production. The cost was already paid when queued.

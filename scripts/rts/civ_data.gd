@@ -141,6 +141,11 @@ static func farm_building_for(civ_id: String) -> String:
 	return str(FARM_BUILDINGS.get(civ_id, ""))
 
 
+## Issue #305 F2: true when the type is one of the four farms.
+static func is_farm_type(type_id: String) -> bool:
+	return FARM_BUILDINGS.values().has(type_id)
+
+
 static func replaced_slot_for(civ_id: String) -> String:
 	return str(REPLACED_SLOTS.get(civ_id, ""))
 

@@ -474,11 +474,12 @@ func _issue_order(screen_pos: Vector2) -> void:
 	var target_construction := _pick_construction_at(ground)
 	var target_friendly := _pick_friendly_at(ground)
 	var target_repair := _pick_repair_at(ground)
+	var target_farm := _pick_farm_at(ground)
 	# Jesse 2026-10-11: adaptive squads — large move orders go through
 	# the manager's batch path, which partitions into squads.
 	if target_unit == null and target_node == null and target_market == null \
 			and target_construction == null and target_friendly == null \
-			and target_repair == null:
+			and target_repair == null and target_farm == null:
 		var unit_ids: Array = []
 		for n in _selected:
 			if is_instance_valid(n) and not n.is_in_group("rts_buildings"):
@@ -499,6 +500,24 @@ func _issue_order(screen_pos: Vector2) -> void:
 					mgr.rpc_order_move_squad(unit_ids, ground)
 				else:
 					mgr.rpc_id(_server_id(), "rpc_order_move_squad", unit_ids, ground)
+				return
+	# Issue #305 F2: a full farm refuses the whole posting
+	# with one toast (the per-unit branch below would
+	# otherwise fail silently, one villager at a time).
+	if target_farm != null:
+		var has_villager := false
+		for n in _selected:
+			if is_instance_valid(n) \
+					and str(n.get("unit_type")) == "villager":
+				has_villager = true
+				break
+		if has_villager:
+			var mgr := get_tree().get_first_node_in_group("rts_manager") as RTSManager
+			if mgr != null and mgr.has_method("farm_workers") \
+					and mgr.farm_workers(faction_id, target_farm) >= 3:
+				var rhud0 := _find_rts_hud()
+				if rhud0 != null and rhud0.has_method("show_toast"):
+					rhud0.show_toast("Farm is full")
 				return
 	for n in _selected:
 		if not is_instance_valid(n):
@@ -558,6 +577,13 @@ func _issue_order(screen_pos: Vector2) -> void:
 			else:
 				_send_unit(n, "rpc_order_board",
 					[target_friendly.get_path()])
+		elif target_farm and str(n.get("unit_type")) == "villager":
+			# Issue #305 F2: right-click a friendly farm with
+			# villagers selected posts them (the fast path).
+			# The cap is enforced in order_farm too; this
+			# pre-check is what toasts the refusal once.
+			_send_unit(n, "rpc_order_farm",
+				[target_farm.get_path()])
 		elif target_node and str(n.get("unit_type")) == "villager":
 			if queued:
 				if multiplayer.is_server():
@@ -717,6 +743,27 @@ func _pick_market_at(ground: Vector3) -> Node3D:
 		if d < best_d:
 			best_d = d
 			best = n
+	return best
+
+
+## Issue #305 F2: nearest friendly completed farm under
+## the click (farm footprints are ~4 m, so the pick
+## radius is wider than the 2 m resource pick).
+func _pick_farm_at(ground: Vector3) -> Node3D:
+	var best: Node3D = null
+	var best_d := 3.0
+	for b in get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) != faction_id:
+			continue
+		if bool(b.get("under_construction")) \
+				or bool(b.get("destroyed")):
+			continue
+		if not CivData.is_farm_type(str(b.get("building_type"))):
+			continue
+		var d := ground.distance_to(b.global_position)
+		if d < best_d:
+			best_d = d
+			best = b
 	return best
 
 

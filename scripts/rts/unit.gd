@@ -621,6 +621,7 @@ func order_move(pos: Vector3) -> void:
 	_move_target = pos
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_repair_target = null
 	_clear_trade()
@@ -664,6 +665,7 @@ func order_attack_move(pos: Vector3) -> void:
 	_move_target = pos
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_repair_target = null
 	_clear_trade()
@@ -690,6 +692,7 @@ func order_hold() -> void:
 	_attack_move_dest = Vector3.INF
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_repair_target = null
 	_clear_trade()
@@ -722,6 +725,7 @@ func order_repair(target: Node3D) -> void:
 	_repair_target = target
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_move_target = Vector3.INF
 	_attack_move_dest = Vector3.INF
@@ -782,6 +786,23 @@ func _retarget_auto_gather() -> bool:
 	return true
 
 
+## Issue #305 F2: farm posting — the building the villager
+## is posted to. Holds a NON-IDLE order slot (see
+## _slots_idle): neither the AI's _assign_gatherers nor the
+## F4 idle-first sweep pulls a posted villager off.
+## _farm_since stamps the posting for the newest-first
+## pull-back (panel/popup delta < 0).
+var _farm_target: Node3D = null
+var _farm_since := 0.0
+## Plot offsets (F3 assigns them on posting; F2 spreads
+## walkers deterministically by unit_id so three workers
+## don't stack on one spot).
+const FARM_PLOT_OFFSETS := [Vector3(1.5, 0, 1.0),
+	Vector3(-1.5, 0, 1.0), Vector3(0, 0, -1.8)]
+## Issue #305 F2: villagers per farm.
+const FARM_CAP := 3
+
+
 ## Issue #304: a manual order breaks the auto-stay loop.
 func _break_auto_gather() -> void:
 	_auto_gather_resource = ""
@@ -793,6 +814,7 @@ func order_gather(node: RTSResourceNode) -> void:
 	_replace_queue()
 	_wake()
 	_gather_node = node
+	_farm_target = null
 	_auto_gather_resource = str(node.resource_type)
 	_gather_since = Time.get_ticks_msec() / 1000.0
 	_attack_target = null
@@ -815,6 +837,63 @@ func rpc_order_gather(target_path: NodePath) -> void:
 		order_gather(node)
 
 
+## Issue #305 F2: post a villager to a farm. The posting
+## holds a non-idle slot (spec §1.5 hard requirement) so
+## neither the AI's _assign_gatherers nor the F4 idle-first
+## sweep pulls the villager off. Returns false on refusal
+## (not a villager, not a farm, wrong faction, under
+## construction / destroyed, or the 3-cap reached) — the
+## issuing UI toasts the cap refusal; the server-side
+## refusal stays silent (a forged/racing order is not a
+## user-facing event).
+func order_farm(building: Node3D) -> bool:
+	if unit_type != "villager" or building == null:
+		return false
+	if not CivData.is_farm_type(str(building.get("building_type"))):
+		return false
+	if int(building.get("faction")) != faction:
+		return false
+	if bool(building.get("under_construction")) \
+			or bool(building.get("destroyed")):
+		return false
+	var posted := 0
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if str(u.get("unit_type")) != "villager":
+			continue
+		var ft = u.get("_farm_target")
+		if ft == building and is_instance_valid(ft):
+			posted += 1
+	if posted >= FARM_CAP:
+		return false
+	_break_auto_gather()
+	_replace_queue()
+	_wake()
+	_farm_target = building
+	_farm_since = Time.get_ticks_msec() / 1000.0
+	_gather_node = null
+	_auto_gather_resource = ""
+	_attack_target = null
+	_build_target = null
+	_repair_target = null
+	_move_target = Vector3.INF
+	_attack_move_dest = Vector3.INF
+	_clear_trade()
+	_cancel_convert()
+	return true
+
+
+## RPC version for the RTS camera / HUD allocation paths.
+@rpc("any_peer", "call_local")
+func rpc_order_farm(target_path: NodePath) -> void:
+	if not multiplayer.is_server():
+		return
+	if not _owns_me():
+		return
+	var target := get_node_or_null(target_path) as Node3D
+	if target != null and target.is_in_group("rts_buildings"):
+		order_farm(target)
+
+
 func order_attack(target: Node3D) -> void:
 	_break_auto_gather()
 	_replace_queue()
@@ -822,6 +901,7 @@ func order_attack(target: Node3D) -> void:
 	_attack_target = target
 	_move_target = Vector3.INF
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_repair_target = null
 	_clear_trade()
@@ -886,6 +966,7 @@ func order_convert(target_path: NodePath) -> void:
 	_cancel_convert()
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_move_target = Vector3.INF
 	_clear_trade()
 	_convert_target = target
@@ -910,6 +991,7 @@ func order_heal(target: Node3D) -> void:
 	_heal_target = target
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_move_target = Vector3.INF
 	_attack_move_dest = Vector3.INF
@@ -958,6 +1040,7 @@ func order_board(carrier: Node3D) -> void:
 	_board_target = carrier
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_move_target = Vector3.INF
 	_attack_move_dest = Vector3.INF
@@ -1069,6 +1152,7 @@ func _apply_convert(new_faction: int, new_civ_id: String) -> void:
 	_cancel_convert()
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_move_target = Vector3.INF
 	_clear_trade()
 	faction = new_faction
@@ -1103,6 +1187,7 @@ func order_trade(target_market: Node3D) -> void:
 	_trade_heading_out = true
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_build_target = null
 	_repair_target = null
 	_move_target = Vector3.INF
@@ -1130,6 +1215,7 @@ func order_build(building: Node3D) -> void:
 	_build_target = building
 	_attack_target = null
 	_gather_node = null
+	_farm_target = null
 	_move_target = Vector3.INF
 	_repair_target = null
 	_clear_trade()
@@ -1235,7 +1321,8 @@ func _slots_idle() -> bool:
 		and _trade_target == null and _convert_target == null \
 		and _repair_target == null and _heal_target == null \
 		and _board_target == null and not _carried \
-		and _attack_move_dest == Vector3.INF
+		and _attack_move_dest == Vector3.INF \
+		and _farm_target == null
 
 
 ## True while the queue head is a squad move still waiting
@@ -1294,6 +1381,7 @@ func _execute_queued(entry: Dictionary) -> bool:
 			_attack_move_dest = Vector3.INF
 			_attack_target = null
 			_gather_node = null
+			_farm_target = null
 			_build_target = null
 			_repair_target = null
 			_held = true
@@ -1353,6 +1441,7 @@ func _execute_queued(entry: Dictionary) -> bool:
 				_cancel_convert()
 				_attack_target = null
 				_gather_node = null
+				_farm_target = null
 				_move_target = Vector3.INF
 				_clear_trade()
 				_convert_target = target
@@ -2024,6 +2113,22 @@ func _physics_process(delta: float) -> void:
 		# Issue #304 (Ruling 1): node freed while en route —
 		# retarget to the nearest same-type node, else idle.
 		_retarget_auto_gather()
+
+	# Issue #305 F2: farm posting — walk to the farm's plot
+	# and stand there (the F3 work cycle yields; F2 only
+	# posts and moves). A freed farm unposts the villager.
+	if _farm_target != null and is_instance_valid(_farm_target):
+		var plot: Vector3 = _farm_target.global_position \
+			+ FARM_PLOT_OFFSETS[unit_id % FARM_PLOT_OFFSETS.size()]
+		var fdist := global_position.distance_to(plot)
+		if fdist <= 2.5:
+			velocity = Vector3.ZERO
+		else:
+			_move_toward(plot, delta, _farm_target)
+		_apply_movement(delta)
+		return
+	elif _farm_target != null:
+		_farm_target = null
 
 	# Move behavior.
 	if _move_target != Vector3.INF:

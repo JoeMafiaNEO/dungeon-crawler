@@ -103,6 +103,13 @@ var _tech_buttons: Dictionary = {}
 # Issue #296 (RTS F3): the selected building group behind
 # the train panel (size 1 = the classic single menu).
 var _train_group: Array = []
+# Issue #305 F2: the farm panel — the farm behind it and
+# its posted-count label. A farm has no production types,
+# so show_train_menu would hide the panel (spec §1.5a);
+# the farm gets this panel instead of the train panel.
+var _farm_panel: PanelContainer = null
+var _farm_building: Node3D = null
+var _farm_count_label: Label = null
 
 
 func _ready() -> void:
@@ -256,6 +263,7 @@ func _build_panels() -> void:
 	call_deferred("_cap_train_grid")
 	add_child(_train_panel)
 	_build_queue_popup()
+	_build_farm_panel()
 
 
 func _building_button_text(btype: String) -> String:
@@ -354,6 +362,20 @@ func _on_build_button(btype: String) -> void:
 ## Show trainable units for a selected production building.
 func show_train_menu(building: Node3D) -> void:
 	var btype := str(building.get("building_type"))
+	# Issue #305 F2: a farm has no production types, so the
+	# train panel would hide (spec §1.5a) — it gets the
+	# farm panel instead.
+	if CivData.is_farm_type(btype):
+		_train_panel.visible = false
+		_train_building = null
+		_train_group = []
+		_farm_building = building
+		_farm_panel.visible = true
+		_refresh_farm_panel()
+		return
+	if _farm_panel != null:
+		_farm_panel.visible = false
+		_farm_building = null
 	# Issue #297: civ-filtered production (unique replaces slot).
 	var allowed: Array = building.call("production_types") \
 		if building.has_method("production_types") \
@@ -401,6 +423,9 @@ func hide_train_menu() -> void:
 	_train_panel.visible = false
 	_train_building = null
 	_train_group = []
+	if _farm_panel != null:
+		_farm_panel.visible = false
+		_farm_building = null
 
 
 ## Issue #296 (RTS F3): train panel for a building group.
@@ -815,6 +840,81 @@ func _build_queue_popup() -> void:
 	add_child(_queue_popup)
 
 
+## Issue #305 F2: the farm panel — posted count with
+## -/+ posting buttons (idle-first, then longest-gathering,
+## via allocate_farm). Plain methods so pins drive them
+## directly.
+func _build_farm_panel() -> void:
+	_farm_panel = PanelContainer.new()
+	_farm_panel.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	_farm_panel.position = Vector2(-230, -220)
+	_farm_panel.custom_minimum_size = Vector2(460, 0)
+	_farm_panel.visible = false
+	var vb := VBoxContainer.new()
+	vb.name = "VBoxContainer"
+	vb.add_theme_constant_override("separation", 4)
+	_farm_panel.add_child(vb)
+	var title := Label.new()
+	title.name = "FarmTitle"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(title)
+	_farm_count_label = Label.new()
+	_farm_count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(_farm_count_label)
+	var row := HBoxContainer.new()
+	var minus := Button.new()
+	minus.text = "\u2212"
+	minus.pressed.connect(_on_farm_allocate.bind(-1))
+	row.add_child(minus)
+	var plus := Button.new()
+	plus.text = "+"
+	plus.pressed.connect(_on_farm_allocate.bind(1))
+	row.add_child(plus)
+	vb.add_child(row)
+	var close := Button.new()
+	close.text = "Close"
+	close.pressed.connect(func() -> void:
+		_farm_panel.visible = false
+		_farm_building = null)
+	vb.add_child(close)
+	add_child(_farm_panel)
+
+
+func _refresh_farm_panel() -> void:
+	if _farm_panel == null or _farm_building == null:
+		return
+	if not is_instance_valid(_farm_building):
+		_farm_panel.visible = false
+		_farm_building = null
+		return
+	var title := _farm_panel.get_node("VBoxContainer/FarmTitle") as Label
+	if title != null:
+		title.text = "%s — farm" % CivData.type_display_name(
+			str(_farm_building.get("building_type")))
+	var posted := 0
+	if _manager != null and _manager.has_method("farm_workers"):
+		posted = _manager.farm_workers(_faction_id, _farm_building)
+	_farm_count_label.text = "Posted: %d / 3" % posted
+
+
+func _on_farm_allocate(delta: int) -> void:
+	if _manager == null or _farm_building == null:
+		return
+	if not is_instance_valid(_farm_building):
+		return
+	if delta > 0 and _manager.has_method("farm_workers") \
+			and _manager.farm_workers(_faction_id, _farm_building) >= 3:
+		show_toast("Farm is full")
+		return
+	if multiplayer.is_server():
+		_manager.rpc_allocate_farm(_faction_id,
+			_farm_building.get_path(), delta)
+	else:
+		_manager.rpc_id(1, "rpc_allocate_farm", _faction_id,
+			_farm_building.get_path(), delta)
+	_refresh_farm_panel()
+
+
 ## Issue #303: cap the queue popup's visible height at
 ## QUEUE_POPUP_MAX_H; short queues show at natural
 ## height. Plain method so pins drive it directly.
@@ -917,6 +1017,22 @@ func _refresh_queue_popup() -> void:
 		plus.pressed.connect(_on_allocate.bind(res, 1))
 		row.add_child(plus)
 		_queue_rows.add_child(row)
+	# Issue #305 F2: Farms row — total farm-posted count
+	# with -/+ (nearest farm with a free slot on +).
+	var farm_row := HBoxContainer.new()
+	var farm_lbl := Label.new()
+	farm_lbl.text = "Farms: %d" % int(counts.get("farm", 0))
+	farm_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	farm_row.add_child(farm_lbl)
+	var farm_minus := Button.new()
+	farm_minus.text = "\u2212"
+	farm_minus.pressed.connect(_on_allocate_farm.bind(-1))
+	farm_row.add_child(farm_minus)
+	var farm_plus := Button.new()
+	farm_plus.text = "+"
+	farm_plus.pressed.connect(_on_allocate_farm.bind(1))
+	farm_row.add_child(farm_plus)
+	_queue_rows.add_child(farm_row)
 	var idle := Label.new()
 	idle.text = "Idle: %d" % int(counts.get("idle", 0))
 	_queue_rows.add_child(idle)
@@ -981,4 +1097,27 @@ func _on_allocate(resource: String, delta: int) -> void:
 	else:
 		_manager.rpc_id(1, "rpc_allocate_villagers", _faction_id,
 			resource, delta)
+	_refresh_queue_popup()
+
+
+## Issue #305 F2: gear popup Farms row — empty path means
+## the nearest farm with a free slot (delta > 0) or the
+## newest-posted across all farms (delta < 0).
+func _on_allocate_farm(delta: int) -> void:
+	if _manager == null:
+		return
+	if delta > 0 and _manager.has_method("faction_farms"):
+		var room := false
+		for f in _manager.faction_farms(_faction_id):
+			if _manager.farm_workers(_faction_id, f) < 3:
+				room = true
+				break
+		if not room:
+			show_toast("Farm is full")
+			return
+	if multiplayer.is_server():
+		_manager.rpc_allocate_farm(_faction_id, NodePath(""), delta)
+	else:
+		_manager.rpc_id(1, "rpc_allocate_farm", _faction_id,
+			NodePath(""), delta)
 	_refresh_queue_popup()
