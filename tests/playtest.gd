@@ -333,6 +333,7 @@ func _run() -> void:
 	_test_queue_scroll_303()
 	_test_standalone_tab_302()
 	_test_villager_auto_stay_304()
+	_test_farming_f0_305()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -8703,6 +8704,92 @@ func _test_villager_auto_stay_304() -> void:
 	current_scene = prev_scene
 	holder.free()
 	print("[Playtest] Villager auto-stay (issue #304) done.")
+
+
+## Issue #305 F0: auto-stay prerequisite — NO-OP pin.
+## #304 landed and gate-verified at 20fd974d, so this
+## section only verifies the behavior at the tip; it
+## builds nothing. A failure here is a finding, not a
+## silent pass (and red-before on (i) was recorded at
+## df266058, where the villager idled on depletion).
+func _test_farming_f0_305() -> void:
+	print("[Playtest] Farming F0 auto-stay prerequisite (issue #305)...")
+	var probe = load("res://scripts/rts/unit.gd").new()
+	var has_surface: bool = probe.has_method("_retarget_auto_gather")
+	probe.free()
+	_assert(has_surface, "305-F0: auto-stay retarget exists (i)")
+	if not has_surface:
+		print("[Playtest] Farming F0 auto-stay prerequisite (issue #305) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS305F0Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var mk_node := func(rtype: String, amount: int,
+			pos: Vector3) -> Node3D:
+		var node = load("res://scripts/rts/resource_node.gd").new()
+		node.name = "RTSNode305F0_%s_%d" % [rtype, int(pos.x)]
+		holder.add_child(node)
+		node.add_to_group("rts_resources")
+		node.setup(rtype, amount)
+		node.global_position = pos
+		return node
+	var mk_vil := func(pos: Vector3) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_305F0_%d" % int(pos.x)
+		holder.add_child(u)
+		u.setup(0, "villager", null)
+		u.set("unit_id", 30500 + int(pos.x))
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	# (i) Food node depletes -> next food node, no new order.
+	var food1 = mk_node.call("food", 5, Vector3(0, 0, 0))
+	var food2 = mk_node.call("food", 500, Vector3(20, 0, 0))
+	var vil = mk_vil.call(Vector3(0, 0, 0))
+	vil.call("order_gather", food1)
+	vil.call("_do_gather")
+	_assert(vil.get("_gather_node") == food2
+		and str(vil.get("_auto_gather_resource")) == "food",
+		"305-F0: food depletion retargets to next food node (i)")
+	# (ii) Manual order breaks the loop; villager idles after.
+	vil.call("order_move", Vector3(2, 0, 10))
+	_assert(str(vil.get("_auto_gather_resource")) == "",
+		"305-F0: manual order breaks the auto-stay loop (ii)")
+	for i in 10:
+		vil.call("_physics_process", 0.5)
+	_assert(vil.get("_gather_node") == null
+		and bool(vil.call("_slots_idle")),
+		"305-F0: villager idles after manual task (ii)")
+	# (iii) AI _assign_gatherers takes idle villagers but
+	# leaves a staying (non-idle) villager on its node.
+	var ai = load("res://scripts/rts/ai_warlord.gd").new()
+	holder.add_child(ai)
+	ai.set("faction_id", 0)
+	ai.set("manager", mgr)
+	var wood1 = mk_node.call("wood", 500, Vector3(40, 0, 0))
+	var stayer = mk_vil.call(Vector3(40, 0, 0))
+	stayer.call("order_gather", wood1)
+	var idler = mk_vil.call(Vector3(44, 0, 0))
+	ai.call("_assign_gatherers")
+	_assert(idler.get("_gather_node") == wood1
+		and stayer.get("_gather_node") == wood1
+		and not bool(stayer.call("_is_idle")),
+		"305-F0: AI assigns idle villagers, staying villager untouched (iii)")
+	current_scene = prev_scene
+	holder.free()
+	print("[Playtest] Farming F0 auto-stay prerequisite (issue #305) done.")
 
 
 func _test_proc_items_284() -> void:
