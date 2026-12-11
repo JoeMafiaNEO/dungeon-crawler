@@ -55,6 +55,10 @@ func _think() -> void:
 
 	# 0. Assign idle villagers to gather.
 	_assign_gatherers()
+	# Issue #305 F4: staff completed farms when
+	# food-constrained (the food floor — see
+	# _assign_farm_workers).
+	_assign_farm_workers()
 	# Issue #298 (F6): idle Engineers repair damaged buildings.
 	_assign_engineers()
 
@@ -193,6 +197,86 @@ func _assign_gatherers() -> void:
 			u.order_gather(best)
 
 
+## Issue #305 F4: farm staffing. When the AI is
+## food-constrained (no villager gathering a food node),
+## post villagers to each completed farm up to the 3-cap,
+## through the same order_farm primitive players use:
+## idle villagers first, then longest-gathering NON-FOOD
+## gatherers (a wood/gold/stone gatherer contributes zero
+## food; the farm is the food floor, not a replacement for
+## a food node). Runs after _assign_gatherers, so the idle
+## pool is whatever gathering left — usually the pull path.
+## Posted workers hold a non-idle slot, so _assign_gatherers
+## never pulls them back off; the 3-cap bounds the pull, so
+## the step is stable think-to-think.
+func _assign_farm_workers() -> void:
+	if manager == null or not _food_constrained():
+		return
+	if not manager.has_method("faction_farms") \
+			or not manager.has_method("farm_workers"):
+		return
+	var farms: Array = manager.call("faction_farms", faction_id)
+	for farm in farms:
+		var room := 3 - int(manager.call(
+			"farm_workers", faction_id, farm))
+		if room <= 0:
+			continue
+		for u in get_tree().get_nodes_in_group("rts_units"):
+			if room <= 0:
+				break
+			if int(u.get("faction")) != faction_id \
+					or str(u.get("unit_type")) != "villager":
+				continue
+			if u.has_method("_is_idle") \
+					and bool(u.call("_is_idle")) \
+					and u.has_method("order_farm"):
+				if bool(u.call("order_farm", farm)):
+					room -= 1
+		if room <= 0:
+			continue
+		var gatherers: Array = []
+		for u in get_tree().get_nodes_in_group("rts_units"):
+			if int(u.get("faction")) != faction_id \
+					or str(u.get("unit_type")) != "villager":
+				continue
+			if not bool(u.get("alive")):
+				continue
+			var node = u.get("_gather_node")
+			if node == null or not is_instance_valid(node):
+				continue
+			if str(node.get("resource_type")) == "food":
+				continue
+			gatherers.append(u)
+		var by_since := func(a, b): return float(
+			a.get("_gather_since")) < float(b.get("_gather_since"))
+		gatherers.sort_custom(by_since)
+		for u in gatherers:
+			if room <= 0:
+				break
+			if u.has_method("order_farm") \
+					and bool(u.call("order_farm", farm)):
+				room -= 1
+
+
+## Issue #305 F4: food-constrained = no living faction
+## villager is gathering a food node (food income from
+## nodes is zero). Farm yield is not node income, so a
+## staffed farm does not clear the constraint — the farm
+## stays staffed as the floor.
+func _food_constrained() -> bool:
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if int(u.get("faction")) != faction_id \
+				or str(u.get("unit_type")) != "villager":
+			continue
+		if not bool(u.get("alive")):
+			continue
+		var node = u.get("_gather_node")
+		if node != null and is_instance_valid(node) \
+				and str(node.get("resource_type")) == "food":
+			return false
+	return true
+
+
 ## Issue #298 (F6): AI Engineers fast-repair the most
 ## damaged friendly building (same order players issue).
 func _assign_engineers() -> void:
@@ -274,19 +358,23 @@ func _try_train(unit_type: String) -> void:
 ## Dominion wants monastery early; Architect rushes the Guild Hall.
 func _building_plan(civ_id: String) -> Array:
 	var unique := CivData.unique_building_for(civ_id)
+	# Issue #305 F4: the civ farm is 3rd in every plan
+	# (index 2). The farm type comes from CivData, so each
+	# civ plans its own farm.
+	var farm := CivData.farm_building_for(civ_id)
 	match civ_id:
 		"shadow_covenant":
-			return ["archery_range", "barracks", "tower", unique,
-				"monastery", "siege_workshop", "dock"]
+			return ["archery_range", "barracks", farm, "tower",
+				unique, "monastery", "siege_workshop", "dock"]
 		"arcane_dominion":
-			return ["barracks", "archery_range", "tower", "monastery",
-				unique, "siege_workshop", "dock"]
+			return ["barracks", "archery_range", farm, "tower",
+				"monastery", unique, "siege_workshop", "dock"]
 		"architect":
-			return ["barracks", unique, "archery_range", "tower",
-				"siege_workshop", "monastery", "dock"]
+			return ["barracks", unique, farm, "archery_range",
+				"tower", "siege_workshop", "monastery", "dock"]
 		_:
-			return ["barracks", "archery_range", "tower", unique,
-				"siege_workshop", "monastery", "dock"]
+			return ["barracks", "archery_range", farm, "tower",
+				unique, "siege_workshop", "monastery", "dock"]
 
 
 func _ensure_buildings(civ_id: String) -> void:

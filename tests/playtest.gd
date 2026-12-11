@@ -337,6 +337,7 @@ func _run() -> void:
 	_test_farming_f1_305()
 	_test_farming_f2_305()
 	_test_farming_f3_305()
+	_test_farming_f4_305()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -9355,6 +9356,224 @@ func _test_farming_f3_305() -> void:
 		"305-F3: no farm workers without a posting (vi)")
 	current_scene = fx["prev_scene"]
 	print("[Playtest] Farming F3 farm economy (issue #305) done.")
+
+
+## Issue #305 F4: AI builds and staffs farms. Fixture helper:
+## a faction-1 AI (the warlord seat) with a town hall; the
+## caller adds the farm, villagers, nodes, and (for the build
+## leg) a Dungeon host carrying the fixture manager.
+func _f4_make_ai(civ_class: String, with_dungeon: bool) -> Dictionary:
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_manager", "dungeon"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS305F4Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.call("register_faction", 1, -1, civ_class)
+	var facs: Dictionary = mgr.get("factions")
+	var f1: Dictionary = facs[1]
+	f1["resources"] = {"wood": 500, "food": 500,
+		"gold": 0, "stone": 500}
+	f1["age"] = 0
+	mgr.set("factions", facs)
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var th = BuildingScript.new()
+	th.set("building_type", "town_hall")
+	th.set("civ", CivDataScript.call("for_class", civ_class))
+	th.set("faction", 1)
+	th.set("rts_manager", mgr)
+	holder.add_child(th)
+	th.call("setup", 1, "town_hall",
+		CivDataScript.call("for_class", civ_class))
+	th.global_position = Vector3(20, 0, 0)
+	var ai = load("res://scripts/rts/ai_warlord.gd").new()
+	holder.add_child(ai)
+	ai.set("manager", mgr)
+	ai.set("faction_id", 1)
+	var dgn = null
+	if with_dungeon:
+		dgn = load("res://scripts/dungeon/dungeon.gd").new()
+		dgn.name = "Dungeon305F4"
+		holder.add_child(dgn)
+		dgn.set("_rts_manager", mgr)
+	return {"mgr": mgr, "ai": ai, "th": th, "holder": holder,
+		"dgn": dgn, "prev_scene": prev_scene}
+
+
+func _f4_add_building(holder, mgr, btype: String, civ_class: String,
+		pos: Vector3):
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var b = BuildingScript.new()
+	b.set("building_type", btype)
+	b.set("civ", CivDataScript.call("for_class", civ_class))
+	b.set("faction", 1)
+	b.set("rts_manager", mgr)
+	holder.add_child(b)
+	b.call("setup", 1, btype,
+		CivDataScript.call("for_class", civ_class))
+	b.global_position = pos
+	return b
+
+
+func _f4_add_villager(holder, uid: int, pos: Vector3):
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var u = UnitScript.new()
+	holder.add_child(u)
+	u.setup(1, "villager", null)
+	u.set("unit_id", uid)
+	u.global_position = pos
+	return u
+
+
+func _f4_add_node(holder, rtype: String, pos: Vector3):
+	var node = load("res://scripts/rts/resource_node.gd").new()
+	node.name = "RTSNode305F4_%s_%d" % [rtype, int(pos.x)]
+	holder.add_child(node)
+	node.add_to_group("rts_resources")
+	node.setup(rtype, 500)
+	node.global_position = pos
+	return node
+
+
+func _test_farming_f4_305() -> void:
+	print("[Playtest] Farming F4 AI build + staff (issue #305)...")
+	# (i) The farm is 3rd in the plan for every civ, and the
+	# AI orders its build (real construction channel).
+	var fx := _f4_make_ai("warrior", true)
+	var ai = fx["ai"]
+	var plan_v: Array = ai.call("_building_plan", "iron_vanguard")
+	_assert(str(plan_v[2]) == "legion_fields",
+		"305-F4: Legion Fields is 3rd in the Vanguard plan (i)")
+	var plan_s: Array = ai.call("_building_plan", "shadow_covenant")
+	_assert(str(plan_s[2]) == "bloodroot_hollow",
+		"305-F4: Bloodroot Hollow is 3rd in the Covenant plan (i)")
+	var plan_a: Array = ai.call("_building_plan", "arcane_dominion")
+	_assert(str(plan_a[2]) == "aether_orchard",
+		"305-F4: Aether Orchard is 3rd in the Dominion plan (i)")
+	var plan_g: Array = ai.call("_building_plan", "architect")
+	_assert(str(plan_g[2]) == "granary_engine",
+		"305-F4: Granary Engine is 3rd in the Guild plan (i)")
+	var holder = fx["holder"]
+	var mgr = fx["mgr"]
+	_f4_add_building(holder, mgr, "barracks", "warrior",
+		Vector3(-20, 0, 0))
+	_f4_add_building(holder, mgr, "archery_range", "warrior",
+		Vector3(-20, 0, 20))
+	for i in 3:
+		_f4_add_villager(holder, 30701 + i, Vector3(20 + i * 2, 0, 5))
+	ai.call("_think")
+	var built := false
+	for b in root.get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) == 1 \
+				and str(b.get("building_type")) == "legion_fields" \
+				and bool(b.get("under_construction")):
+			built = true
+	_assert(built,
+		"305-F4: AI orders its farm built after barracks + archery range (i)")
+	var res: Dictionary = mgr.call("get_resources", 1)
+	_assert(int(res.get("wood", 0)) == 350,
+		"305-F4: farm build spends its 150 wood (i)")
+	# (ii) The AI staffs a completed farm when food-constrained.
+	# Leg A: no nodes — idle villagers post directly.
+	fx = _f4_make_ai("rogue", false)
+	ai = fx["ai"]
+	holder = fx["holder"]
+	mgr = fx["mgr"]
+	var farm = _f4_add_building(holder, mgr, "bloodroot_hollow",
+		"rogue", Vector3(0, 0, 0))
+	for i in 3:
+		_f4_add_villager(holder, 30711 + i, Vector3(10 + i * 2, 0, 0))
+	ai.call("_think")
+	_assert(int(mgr.call("farm_workers", 1, farm)) == 3,
+		"305-F4: AI posts 3 idle villagers to its farm (ii)")
+	# Leg B: wood nodes only — _assign_gatherers claims the
+	# idle first, then the farm step pulls the
+	# longest-gathering wood gatherers (idle-first, then
+	# longest-gathering, the F4 allocation ordering).
+	fx = _f4_make_ai("rogue", false)
+	ai = fx["ai"]
+	holder = fx["holder"]
+	mgr = fx["mgr"]
+	farm = _f4_add_building(holder, mgr, "bloodroot_hollow",
+		"rogue", Vector3(0, 0, 0))
+	var wood = _f4_add_node(holder, "wood", Vector3(30, 0, 0))
+	var old_gatherers: Array = []
+	for i in 3:
+		var g = _f4_add_villager(holder, 30721 + i,
+			Vector3(28 + i * 2, 0, 2))
+		g.call("order_gather", wood)
+		g.set("_gather_since", 100.0 * float(i + 1))
+		old_gatherers.append(g)
+	for i in 3:
+		_f4_add_villager(holder, 30731 + i, Vector3(10 + i * 2, 0, 0))
+	ai.call("_think")
+	_assert(int(mgr.call("farm_workers", 1, farm)) == 3,
+		"305-F4: AI posts 3 to its farm with wood nodes present (ii)")
+	var pulled_old := true
+	for g in old_gatherers:
+		if g.get("_farm_target") != farm:
+			pulled_old = false
+	_assert(pulled_old,
+		"305-F4: AI pulls the longest-gathering wood gatherers (ii)")
+	# (iii) The AI does not pull its own farm workers off.
+	ai.call("_assign_gatherers")
+	_assert(int(mgr.call("farm_workers", 1, farm)) == 3,
+		"305-F4: _assign_gatherers leaves farm workers posted (iii)")
+	ai.call("_think")
+	_assert(int(mgr.call("farm_workers", 1, farm)) == 3,
+		"305-F4: a second think leaves farm workers posted (iii)")
+	_assert(old_gatherers[0].get("_farm_target") == farm,
+		"305-F4: the same villagers stay posted (iii)")
+	# (iv) Farm workers count toward the 12-villager target
+	# (Shadow target is 12; Vanguard 10, Dominion 14).
+	fx = _f4_make_ai("rogue", false)
+	ai = fx["ai"]
+	holder = fx["holder"]
+	mgr = fx["mgr"]
+	farm = _f4_add_building(holder, mgr, "bloodroot_hollow",
+		"rogue", Vector3(0, 0, 0))
+	_f4_add_node(holder, "wood", Vector3(30, 0, 0))
+	var th = fx["th"]
+	for i in 3:
+		var pv = _f4_add_villager(holder, 30741 + i,
+			Vector3(10 + i * 2, 0, 0))
+		pv.call("order_farm", farm)
+	for i in 9:
+		_f4_add_villager(holder, 30751 + i, Vector3(24 + i * 2, 0, 0))
+	ai.call("_think")
+	var queue: Array = th.get("production_queue")
+	_assert(not queue.has("villager"),
+		"305-F4: 12 villagers (3 farm-posted) train no more (iv)")
+	_assert(int(ai.call("_count_units", "villager")) == 12,
+		"305-F4: farm workers count in the villager total (iv)")
+	# Control: 11 villagers (3 posted) trains one more.
+	fx = _f4_make_ai("rogue", false)
+	ai = fx["ai"]
+	holder = fx["holder"]
+	mgr = fx["mgr"]
+	farm = _f4_add_building(holder, mgr, "bloodroot_hollow",
+		"rogue", Vector3(0, 0, 0))
+	_f4_add_node(holder, "wood", Vector3(30, 0, 0))
+	th = fx["th"]
+	for i in 3:
+		var pv2 = _f4_add_villager(holder, 30761 + i,
+			Vector3(10 + i * 2, 0, 0))
+		pv2.call("order_farm", farm)
+	for i in 8:
+		_f4_add_villager(holder, 30771 + i, Vector3(24 + i * 2, 0, 0))
+	ai.call("_think")
+	queue = th.get("production_queue")
+	_assert(queue.has("villager"),
+		"305-F4: 11 villagers (3 farm-posted) train one more (iv)")
+	current_scene = fx["prev_scene"]
+	print("[Playtest] Farming F4 AI build + staff (issue #305) done.")
 
 
 func _test_proc_items_284() -> void:
