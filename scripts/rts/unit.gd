@@ -613,6 +613,7 @@ func _update_hp_bar() -> void:
 
 
 func order_move(pos: Vector3) -> void:
+	_break_auto_gather()
 	if _carried:
 		return  # Issue #298: cargo unloads via the carrier.
 	_replace_queue()
@@ -652,6 +653,7 @@ func rpc_order_move(pos: Vector3) -> void:
 ## auto-acquire finds en route, resume to the destination
 ## when the fight ends. Combat types only.
 func order_attack_move(pos: Vector3) -> void:
+	_break_auto_gather()
 	if unit_type in NO_AUTO_ATTACK:
 		order_move(pos)
 		return
@@ -680,6 +682,7 @@ func rpc_order_attack_move(pos: Vector3) -> void:
 ## Issue #295 (spec §2.2): hold position — stop, clear the
 ## queue, return-fire only (the F1 _held state, ordered).
 func order_hold() -> void:
+	_break_auto_gather()
 	_order_queue.clear()
 	_refresh_queue_markers()
 	_wake()
@@ -710,6 +713,7 @@ const REPAIR_RATE := 25.0  # hp/sec, placeholder tuning
 
 
 func order_repair(target: Node3D) -> void:
+	_break_auto_gather()
 	# Issue #298 (F6): Engineer fast repair, villager-style order.
 	if not unit_type in ["villager", "engineer"] or target == null:
 		return
@@ -740,6 +744,48 @@ func rpc_order_repair(target_path: NodePath) -> void:
 ## Issue #299: gather start stamp (allocation ordering only).
 var _gather_since := 0.0
 
+## Issue #304: auto-stay resource — the resource type the
+## villager was assigned to. While set, depletion retargets
+## to the nearest node of the same type; any manual order
+## clears it (Ruling 2) so the villager idles instead.
+var _auto_gather_resource := ""
+
+
+## Issue #304: nearest available node of the same resource
+## type, or null. Server-side only (clients must not diverge).
+func _retarget_auto_gather() -> bool:
+	if _auto_gather_resource == "" or not multiplayer.is_server():
+		_gather_node = null
+		_auto_gather_resource = ""
+		return false
+	var best: RTSResourceNode = null
+	var best_d := INF
+	for n in get_tree().get_nodes_in_group("rts_resources"):
+		if n == _gather_node:
+			continue
+		if not is_instance_valid(n):
+			continue
+		if str(n.get("resource_type")) != _auto_gather_resource:
+			continue
+		if int(n.get("amount")) <= 0:
+			continue
+		var d := global_position.distance_to(n.global_position)
+		if d < best_d:
+			best_d = d
+			best = n
+	if best == null:
+		_gather_node = null
+		_auto_gather_resource = ""
+		return false
+	_gather_node = best
+	_gather_since = Time.get_ticks_msec() / 1000.0
+	return true
+
+
+## Issue #304: a manual order breaks the auto-stay loop.
+func _break_auto_gather() -> void:
+	_auto_gather_resource = ""
+
 
 func order_gather(node: RTSResourceNode) -> void:
 	if unit_type != "villager":
@@ -747,6 +793,7 @@ func order_gather(node: RTSResourceNode) -> void:
 	_replace_queue()
 	_wake()
 	_gather_node = node
+	_auto_gather_resource = str(node.resource_type)
 	_gather_since = Time.get_ticks_msec() / 1000.0
 	_attack_target = null
 	_build_target = null
@@ -769,6 +816,7 @@ func rpc_order_gather(target_path: NodePath) -> void:
 
 
 func order_attack(target: Node3D) -> void:
+	_break_auto_gather()
 	_replace_queue()
 	_wake()
 	_attack_target = target
@@ -814,6 +862,7 @@ func rpc_order_attack(target_path: NodePath) -> void:
 ## Monks cannot convert buildings, other monks, or trade carts.
 @rpc("any_peer", "call_local")
 func order_convert(target_path: NodePath) -> void:
+	_break_auto_gather()
 	if not multiplayer.is_server():
 		return
 	if not _owns_me():
@@ -851,6 +900,7 @@ const HEAL_RANGE := 4.5
 
 
 func order_heal(target: Node3D) -> void:
+	_break_auto_gather()
 	if unit_type != "medic" or target == null or _carried:
 		return
 	if int(target.get("faction")) != faction:
@@ -893,6 +943,7 @@ func is_carrier() -> bool:
 
 
 func order_board(carrier: Node3D) -> void:
+	_break_auto_gather()
 	if _carried or carrier == null or carrier == self:
 		return
 	if unit_class(unit_type) != "infantry":
@@ -1035,6 +1086,7 @@ func convert_fx() -> void:
 
 ## Trade cart: shuttle between home market and target market, generating gold.
 func order_trade(target_market: Node3D) -> void:
+	_break_auto_gather()
 	if unit_type != "trade_cart":
 		return
 	if target_market == null or not is_instance_valid(target_market):
@@ -1070,6 +1122,7 @@ func rpc_order_trade(target_path: NodePath) -> void:
 
 ## Villager: walk to a building under construction and build it.
 func order_build(building: Node3D) -> void:
+	_break_auto_gather()
 	if not unit_type in ["villager", "engineer"]:
 		return
 	_replace_queue()
@@ -1968,7 +2021,9 @@ func _physics_process(delta: float) -> void:
 		_apply_movement(delta)
 		return
 	elif _gather_node != null:
-		_gather_node = null
+		# Issue #304 (Ruling 1): node freed while en route —
+		# retarget to the nearest same-type node, else idle.
+		_retarget_auto_gather()
 
 	# Move behavior.
 	if _move_target != Vector3.INF:
@@ -2128,6 +2183,11 @@ func _do_gather() -> void:
 		# Issue #266: gather completions feed match stats (server-side).
 		if multiplayer.is_server():
 			mgr.record_resource_gathered(faction, _gather_node.resource_type, gathered)
+	# Issue #304 (Ruling 1): node depleted — whether the
+	# last gather returned resources or not, stay on the
+	# assigned resource at the nearest node, else idle.
+	if int(_gather_node.get("amount")) <= 0:
+		_retarget_auto_gather()
 
 
 ## Trade loop: head to target market, earn gold by distance, return home, repeat.
@@ -2304,6 +2364,8 @@ func _compute_separation() -> Vector3:
 	for other in neighbors:
 		if other == self:
 			continue
+		if not is_instance_valid(other):
+			continue  # Issue #304: stale group entry (freed unit).
 		# Jesse 2026-10-12: typed access (see _find_nearest_enemy).
 		var onode := other as RTSUnit
 		if onode == null or onode._carried:
@@ -2375,6 +2437,8 @@ func _find_nearest_enemy(max_dist: float) -> Node3D:
 	for n in candidates:
 		if n == self:
 			continue
+		if not is_instance_valid(n):
+			continue  # Issue #304: stale group entry (freed unit).
 		# Jesse 2026-10-12: typed access — .get("faction") on 270+ dense
 		# neighbors every frame was a major cost; direct member access is
 		# far cheaper. The spatial hash only holds RTSUnits.

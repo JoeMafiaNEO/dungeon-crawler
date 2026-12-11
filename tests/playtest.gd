@@ -332,6 +332,7 @@ func _run() -> void:
 	_test_production_queue_299()
 	_test_queue_scroll_303()
 	_test_standalone_tab_302()
+	_test_villager_auto_stay_304()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -8622,6 +8623,86 @@ func _test_standalone_tab_302() -> void:
 	current_scene = prev_scene
 	holder.free()
 	print("[Playtest] Standalone Tab (issue #302) done.")
+
+
+## Issue #304: villagers auto-stay on their assigned
+## resource; a manual order breaks the loop.
+func _test_villager_auto_stay_304() -> void:
+	print("[Playtest] Villager auto-stay (issue #304)...")
+	var probe = load("res://scripts/rts/unit.gd").new()
+	var has_surface: bool = probe.has_method("_retarget_auto_gather")
+	probe.free()
+	_assert(has_surface, "304: auto-stay retarget exists (a)")
+	if not has_surface:
+		print("[Playtest] Villager auto-stay (issue #304) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS304Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var mk_node := func(rtype: String, amount: int,
+			pos: Vector3) -> Node3D:
+		var node = load("res://scripts/rts/resource_node.gd").new()
+		node.name = "RTSNode304_%s_%d" % [rtype, int(pos.x)]
+		holder.add_child(node)
+		node.add_to_group("rts_resources")
+		node.setup(rtype, amount)
+		node.global_position = pos
+		return node
+	var mk_vil := func(pos: Vector3) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_304_%d" % int(pos.x)
+		holder.add_child(u)
+		u.setup(0, "villager", null)
+		u.set("unit_id", 30400 + int(pos.x))
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	# (a) Depletion retargets to the nearest same-type node.
+	var wood1 = mk_node.call("wood", 5, Vector3(0, 0, 0))
+	var wood2 = mk_node.call("wood", 500, Vector3(20, 0, 0))
+	var gold1 = mk_node.call("gold", 500, Vector3(5, 0, 0))
+	var vil = mk_vil.call(Vector3(0, 0, 0))
+	vil.call("order_gather", wood1)
+	vil.call("_do_gather")
+	_assert(vil.get("_gather_node") == wood2
+		and str(vil.get("_auto_gather_resource")) == "wood",
+		"304: depleted node retargets to nearest same-type node (a)")
+	# (b) A manual order breaks the loop; the villager idles
+	# after the manual task instead of resuming gathering.
+	# Target clear of the resource nodes (their avoidance
+	# steering can stall a 2 m hop); ~10 m at villager speed.
+	vil.call("order_move", Vector3(2, 0, 10))
+	_assert(str(vil.get("_auto_gather_resource")) == "",
+		"304: manual order breaks the auto-stay loop (b)")
+	for i in 10:
+		vil.call("_physics_process", 0.5)
+	_assert(vil.get("_gather_node") == null
+		and bool(vil.call("_slots_idle")),
+		"304: villager idles after manual task (b)")
+	# (c) No node of that type left means idle.
+	var vil2 = mk_vil.call(Vector3(30, 0, 0))
+	var stone1 = mk_node.call("stone", 5, Vector3(30, 0, 0))
+	vil2.call("order_gather", stone1)
+	vil2.call("_do_gather")
+	_assert(vil2.get("_gather_node") == null
+		and str(vil2.get("_auto_gather_resource")) == ""
+		and bool(vil2.call("_slots_idle")),
+		"304: no same-type node left means idle (c)")
+	current_scene = prev_scene
+	holder.free()
+	print("[Playtest] Villager auto-stay (issue #304) done.")
 
 
 func _test_proc_items_284() -> void:
