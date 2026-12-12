@@ -795,9 +795,39 @@ func _tower_shoot() -> void:
 			best_d = d
 			best = u
 	if best != null and best.has_method("take_damage"):
-		best.take_damage(_tower_damage(), self)
-		# Issue #307 P1 (§2.5): the old tower effect is retired —
-		# the generic receiver FX fires from the victim's take_damage.
+		# Issue #307 P2 (§3.1): tower shots travel — REPLACE
+		# instant-hit; damage lands on projectile arrival and
+		# the generic receiver FX fires from take_damage (P1).
+		rpc("rpc_spawn_rts_projectile", "tower_shot",
+			global_position + Vector3(0, 1.5, 0),
+			best.get_path(),
+			RTSProjectile.speed_for_kind("tower_shot"),
+			_tower_damage())
+
+
+## Issue #307 P2: spawn this tower's projectile on every peer
+## (§3.5). Sender-checked like sync_hp: only the server (or
+## the trusted local path) spawns.
+@rpc("any_peer", "call_local")
+func rpc_spawn_rts_projectile(kind: String, from_pos: Vector3,
+		target_path: NodePath, speed: float,
+		damage_snapshot: float) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != NetworkManager.server_peer_id:
+		return
+	var target := get_node_or_null(target_path) as Node3D
+	if target == null or get_parent() == null:
+		return
+	RTSProjectile.launch(get_parent(), kind, from_pos, target,
+		self, speed, damage_snapshot)
+
+
+## Issue #307 P2 (§3.4): tower projectile arrival, server-side.
+func _projectile_arrive(target: Node3D,
+		_damage_snapshot: float) -> void:
+	if target == null or not is_instance_valid(target):
+		return
+	target.take_damage(_tower_damage(), self)
 
 
 ## Issue #305 F3: one yield cycle. Each posted worker

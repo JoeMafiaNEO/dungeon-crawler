@@ -2311,73 +2311,134 @@ func _attack_tick(delta: float, target: Node3D) -> void:
 	_attack_cd -= delta
 	if _attack_cd > 0.0:
 		return
+	# Cooldown runs from the fire moment (§3.6): the unit may
+	# fire again while a previous projectile is still flying.
 	_attack_cd = RTSTuning.get_float("units", "attack_cooldown", 1.0)
-	if target.has_method("take_damage"):
-		var dmg := damage
-		var is_bldg := target.is_in_group("rts_buildings")
-		# Siege bonuses vs buildings.
-		if unit_type == "catapult" and is_bldg:
-			dmg *= RTSTuning.get_float("siege", "catapult_vs_building", 3.0)
-		elif unit_type == "ram":
-			if is_bldg:
-				dmg *= RTSTuning.get_float("siege", "ram_vs_building", 4.0)
-			else:
-				dmg *= RTSTuning.get_float("siege", "ram_vs_unit", 0.25)
-		# Issue #298 (F6): counter identity + Standard aura.
-		dmg *= _counter_mult(target)
-		dmg *= _standard_aura_mult()
-		if unit_type == "trebuchet":
-			dmg *= 4.0 if is_bldg else 0.25
-		elif unit_type == "ballista" and is_bldg:
-			dmg *= 1.5
-		elif unit_type == "fire_ship" and is_bldg:
-			dmg *= 2.0
-		# Issue #297 (F5): unique-unit mechanics + tech surfaces.
-		_stealth_break_t = 3.0
-		stealthed = false
-		if unit_type == "ranger" and target.is_in_group("rts_units") \
-				and str(target.get("unit_type")) == "villager":
-			dmg *= 1.5
-		if unit_type == "golem_engineer" and is_bldg:
-			dmg *= 2.0
-		if is_bldg and unit_type in ["catapult", "ram", "golem_engineer",
-				"trebuchet", "ballista"]:
-			if civ != null:
-				dmg *= civ.siege_dmg_mult
-			var mgr := _manager()
-			if mgr != null and mgr.has_method("has_tech") \
-					and mgr.has_tech(faction, "siegeworks"):
-				dmg *= 1.3
-		# Jesse 2026-10-11: RTS units can be ordered to attack players.
-		# Player.take_damage expects (float, String); units/buildings take (float, Node3D).
-		if target.is_in_group("players"):
-			target.take_damage(dmg, "RTS " + unit_type)
-		else:
-			target.take_damage(dmg, self)
-		# Issue #297: Poisoned Tips DoT (archer/ranger hits).
-		if unit_type in ["archer", "ranger"] \
-				and target.is_in_group("rts_units"):
-			var mgr2 := _manager()
-			if mgr2 != null and mgr2.has_method("has_tech") \
-					and mgr2.has_tech(faction, "poisoned_tips"):
-				target.set("_poison_t", 4.0)
-				target.set("_poison_dps", 2.0)
-		# Issue #298 (F6): Fire ship burn (DoT channel).
-		if unit_type == "fire_ship" and target.is_in_group("rts_units"):
-			target.set("_poison_t", 4.0)
-			target.set("_poison_dps", 3.0)
-		# Issue #297/#298: Spellblade + Battle mage magic burst.
-		if unit_type in ["spellblade", "battle_mage"] and _burst_cd <= 0.0:
-			_burst_cd = 5.0
-			for n in get_tree().get_nodes_in_group("rts_units"):
-				if n == target or int(n.get("faction")) == faction:
-					continue
-				if not bool(n.get("alive")):
-					continue
-				if target.global_position.distance_to(
-						n.global_position) <= 2.5:
-					n.take_damage(damage * 0.5, self)
+	if not target.has_method("take_damage"):
+		return
+	# Issue #297 (F5): attacking breaks Ranger stealth.
+	_stealth_break_t = 3.0
+	stealthed = false
+	# Issue #307 P2 (§3.1-3.2): REPLACE instant-hit for the 10
+	# ranged types — the tick spawns a projectile and damage
+	# lands on arrival. Melee stays instant.
+	var kind := RTSProjectile.kind_for_unit(unit_type)
+	if kind != "":
+		rpc("rpc_spawn_rts_projectile", kind,
+			global_position + Vector3(0, 0.5, 0),
+			target.get_path(),
+			RTSProjectile.speed_for_kind(kind),
+			_attack_damage_for(target))
+	else:
+		_apply_attack_hit(target, _attack_damage_for(target))
 
+
+## Issue #307 P2: spawn this unit's projectile on every peer
+## (§3.5 — kind/from/target/speed; each peer simulates the
+## flight, the server resolves). Sender-checked like the HP
+## sync: only the server (or the trusted local path) spawns.
+@rpc("any_peer", "call_local")
+func rpc_spawn_rts_projectile(kind: String, from_pos: Vector3,
+		target_path: NodePath, speed: float,
+		damage_snapshot: float) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0:
+		var nm := _network_manager()
+		var server_peer := int(nm.get("server_peer_id")) \
+			if nm != null else 1
+		if sender != server_peer:
+			return
+	var target := get_node_or_null(target_path) as Node3D
+	if target == null or get_parent() == null:
+		return
+	RTSProjectile.launch(get_parent(), kind, from_pos, target,
+		self, speed, damage_snapshot)
+
+
+## Issue #307 P2 (§3.4): projectile arrival, server-side.
+## Multipliers recompute from the attacker's live state; the
+## fire-moment snapshot is only the dead-attacker fallback
+## (handled in RTSProjectile._arrive).
+func _projectile_arrive(target: Node3D,
+		_damage_snapshot: float) -> void:
+	if target == null or not is_instance_valid(target):
+		return
+	_apply_attack_hit(target, _attack_damage_for(target))
+
+
+## The attack tick's damage math (§1.1 multipliers), shared by
+## the melee instant path and projectile arrival.
+func _attack_damage_for(target: Node3D) -> float:
+	var dmg := damage
+	var is_bldg := target.is_in_group("rts_buildings")
+	# Siege bonuses vs buildings.
+	if unit_type == "catapult" and is_bldg:
+		dmg *= RTSTuning.get_float("siege", "catapult_vs_building", 3.0)
+	elif unit_type == "ram":
+		if is_bldg:
+			dmg *= RTSTuning.get_float("siege", "ram_vs_building", 4.0)
+		else:
+			dmg *= RTSTuning.get_float("siege", "ram_vs_unit", 0.25)
+	# Issue #298 (F6): counter identity + Standard aura.
+	dmg *= _counter_mult(target)
+	dmg *= _standard_aura_mult()
+	if unit_type == "trebuchet":
+		dmg *= 4.0 if is_bldg else 0.25
+	elif unit_type == "ballista" and is_bldg:
+		dmg *= 1.5
+	elif unit_type == "fire_ship" and is_bldg:
+		dmg *= 2.0
+	# Issue #297 (F5): unique-unit mechanics + tech surfaces.
+	if unit_type == "ranger" and target.is_in_group("rts_units") \
+			and str(target.get("unit_type")) == "villager":
+		dmg *= 1.5
+	if unit_type == "golem_engineer" and is_bldg:
+		dmg *= 2.0
+	if is_bldg and unit_type in ["catapult", "ram", "golem_engineer",
+			"trebuchet", "ballista"]:
+		if civ != null:
+			dmg *= civ.siege_dmg_mult
+		var mgr := _manager()
+		if mgr != null and mgr.has_method("has_tech") \
+				and mgr.has_tech(faction, "siegeworks"):
+			dmg *= 1.3
+	return dmg
+
+
+## Apply one landed hit: damage + on-hit riders (poison, burn,
+## magic burst). Melee calls this at the tick; ranged calls it
+## at projectile arrival, so riders land with the shot.
+func _apply_attack_hit(target: Node3D, dmg: float) -> void:
+	# Jesse 2026-10-11: RTS units can be ordered to attack players.
+	# Player.take_damage expects (float, String); units/buildings take (float, Node3D).
+	if target.is_in_group("players"):
+		target.take_damage(dmg, "RTS " + unit_type)
+	else:
+		target.take_damage(dmg, self)
+	# Issue #297: Poisoned Tips DoT (archer/ranger hits).
+	if unit_type in ["archer", "ranger"] \
+			and target.is_in_group("rts_units"):
+		var mgr2 := _manager()
+		if mgr2 != null and mgr2.has_method("has_tech") \
+				and mgr2.has_tech(faction, "poisoned_tips"):
+			target.set("_poison_t", 4.0)
+			target.set("_poison_dps", 2.0)
+	# Issue #298 (F6): Fire ship burn (DoT channel).
+	if unit_type == "fire_ship" and target.is_in_group("rts_units"):
+		target.set("_poison_t", 4.0)
+		target.set("_poison_dps", 3.0)
+	# Issue #297/#298: Spellblade + Battle mage magic burst.
+	if unit_type in ["spellblade", "battle_mage"] and _burst_cd <= 0.0 \
+			and is_instance_valid(target):
+		_burst_cd = 5.0
+		for n in get_tree().get_nodes_in_group("rts_units"):
+			if n == target or int(n.get("faction")) == faction:
+				continue
+			if not bool(n.get("alive")):
+				continue
+			if target.global_position.distance_to(
+					n.global_position) <= 2.5:
+				n.take_damage(damage * 0.5, self)
 
 func _do_gather() -> void:
 	if _gather_node == null or not is_instance_valid(_gather_node):

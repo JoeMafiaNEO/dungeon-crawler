@@ -329,6 +329,7 @@ func _run() -> void:
 	_test_rts_troop_expansion_298()
 	_test_rts_civ_unique_sprites_301()
 	_test_rts_hit_effects_307()
+	_test_rts_projectiles_307p2()
 	_test_building_group_296()
 	_test_production_queue_299()
 	_test_queue_scroll_303()
@@ -7358,6 +7359,7 @@ func _test_rts_civ_identity_297() -> void:
 	var foe_hp := float(foe.get("hp"))
 	bastion.set("_tower_cd", 0.0)
 	bastion.call("_process", 0.1)
+	_drive_rts_projectiles_307()
 	_assert(float(foe.get("hp")) < foe_hp - 8.0,
 		"297(iii): bastion shoots harder than a tower")
 	var leg = mk_unit.call(0, "legionary", Vector3(-38, 0, 4))
@@ -7396,6 +7398,7 @@ func _test_rts_civ_identity_297() -> void:
 	var vil_hp := float(vil.get("hp"))
 	ranger.set("_attack_cd", 0.0)
 	ranger.call("_attack_tick", 0.1, vil)
+	_drive_rts_projectiles_307()
 	_assert(vil_hp - float(vil.get("hp")) > float(ranger.get("damage")),
 		"297(i): ranger bonus damage vs villagers")
 	var blade = mk_unit.call(2, "spellblade", Vector3(20, 0, -60))
@@ -7463,6 +7466,7 @@ func _test_rts_civ_identity_297() -> void:
 	var poison_vil = mk_unit.call(0, "villager", Vector3(39, 0, -45))
 	ranger2.set("_attack_cd", 0.0)
 	ranger2.call("_attack_tick", 0.1, poison_vil)
+	_drive_rts_projectiles_307()
 	_assert(float(poison_vil.get("_poison_t")) > 0.0,
 		"297(ii): Poisoned Tips applies a DoT")
 	_assert(float(mgr.call("get_gather_mult", 2)) > gather_before,
@@ -7718,6 +7722,7 @@ func _test_rts_troop_expansion_298() -> void:
 	var leg_hp := float(leg.get("hp"))
 	cross.set("_attack_cd", 0.0)
 	cross.call("_attack_tick", 0.1, leg)
+	_drive_rts_projectiles_307()
 	_assert(leg_hp - float(leg.get("hp"))
 		> float(cross.get("damage")) * 0.75,
 		"298(i): Crossbowman pierces frontal reduction")
@@ -7739,6 +7744,7 @@ func _test_rts_troop_expansion_298() -> void:
 	var wall_hp := float(wall.get("hp"))
 	treb.set("_attack_cd", 0.0)
 	treb.call("_attack_tick", 0.1, wall)
+	_drive_rts_projectiles_307()
 	_assert(wall_hp - float(wall.get("hp"))
 		> float(treb.get("damage")) * 3.0
 		and float(treb.get("attack_range")) >= 20.0,
@@ -7759,6 +7765,7 @@ func _test_rts_troop_expansion_298() -> void:
 	mage.set("_attack_cd", 0.0)
 	mage.set("_burst_cd", 0.0)
 	mage.call("_attack_tick", 0.1, mtgt)
+	_drive_rts_projectiles_307()
 	_assert(float(mby.get("hp")) < mby_hp,
 		"298(i): Battle mage burst splashes")
 	# (iii) Support mechanics.
@@ -7842,6 +7849,7 @@ func _test_rts_troop_expansion_298() -> void:
 	var eg_hp := float(enemy_galley.get("hp"))
 	galley.set("_attack_cd", 0.0)
 	galley.call("_attack_tick", 0.1, enemy_galley)
+	_drive_rts_projectiles_307()
 	_assert(eg_hp - float(enemy_galley.get("hp"))
 		> float(galley.get("damage")) * 1.8
 		and float(enemy_galley.get("_poison_t")) > 0.0,
@@ -8087,6 +8095,40 @@ func _test_rts_civ_unique_sprites_301() -> void:
 	print("[Playtest] RTS civ unique sprites (issue #301) done.")
 
 
+## Issue #307 P2: drive every live RTS projectile by hand (the
+## -s suite runs synchronously; physics frames do not tick on
+## their own). Steps at 60 Hz until none are live or the step
+## budget runs out; returns the steps actually driven.
+func _drive_rts_projectiles_307(max_steps: int = 600) -> int:
+	var steps := 0
+	while steps < max_steps:
+		var live: Array = []
+		for n in root.get_tree().get_nodes_in_group("rts_projectiles"):
+			if is_instance_valid(n) and not bool(n.get("_dead")):
+				live.append(n)
+		if live.is_empty():
+			break
+		for n in live:
+			n.call("_physics_process", 1.0 / 60.0)
+		steps += 1
+	return steps
+
+
+func _rts_projectile_count_307() -> int:
+	var n := 0
+	for p in root.get_tree().get_nodes_in_group("rts_projectiles"):
+		if is_instance_valid(p) and not bool(p.get("_dead")):
+			n += 1
+	return n
+
+
+func _first_rts_projectile_307() -> Node:
+	for p in root.get_tree().get_nodes_in_group("rts_projectiles"):
+		if is_instance_valid(p) and not bool(p.get("_dead")):
+			return p
+	return null
+
+
 func _test_rts_hit_effects_307() -> void:
 	print("[Playtest] RTS hit effects (issue #307 P1)...")
 	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
@@ -8255,6 +8297,7 @@ func _test_rts_hit_effects_307() -> void:
 	n0 = count_numbers.call()
 	archer.set("_attack_cd", 0.0)
 	archer.call("_attack_tick", 0.1, vic2)
+	_drive_rts_projectiles_307()
 	_assert(float(vic2.get("hp")) < vic2_hp,
 		"307(ii): ranged hit lands damage")
 	_assert(flash_t.call(vic2) > 0.0,
@@ -8314,6 +8357,7 @@ func _test_rts_hit_effects_307() -> void:
 	n0 = count_numbers.call()
 	cata.set("_attack_cd", 0.0)
 	cata.call("_attack_tick", 0.1, vic5)
+	_drive_rts_projectiles_307()
 	_assert(float(vic5.get("hp")) < vic5_hp,
 		"307(v): siege hit lands damage")
 	_assert(flash_t.call(vic5) > 0.0,
@@ -8391,6 +8435,7 @@ func _test_rts_hit_effects_307() -> void:
 	b0 = count_bursts.call()
 	n0 = count_numbers.call()
 	tower.call("_tower_shoot")
+	_drive_rts_projectiles_307()
 	_assert(float(vic8.get("hp")) < vic8_hp,
 		"307(viii): tower shot lands damage")
 	_assert(count_bursts.call() == b0 + 1,
@@ -8434,6 +8479,7 @@ func _test_rts_hit_effects_307() -> void:
 			var a2 = archers[v * 5 + j]
 			a2.set("_attack_cd", 0.0)
 			a2.call("_attack_tick", 0.1, targets[v * 5 + j])
+		_drive_rts_projectiles_307()
 		OS.delay_msec(25)
 	var all_hurt := true
 	for k in 40:
@@ -8467,6 +8513,300 @@ func _test_rts_hit_effects_307() -> void:
 			(n as Node).add_to_group("rts_manager")
 	current_scene = prev_scene
 	print("[Playtest] RTS hit effects (issue #307 P1) done.")
+
+
+## Issue #307 P2: projectiles (sender side) — REPLACE instant-hit
+## for the 10 ranged types + towers; homing resolution, straight
+## vs arcing appearances; fizzle + life cap; MAX_PROJECTILES cap;
+## no per-projectile group scan. Pins (i)-(viii) per spec §7 P2.
+func _test_rts_projectiles_307p2() -> void:
+	print("[Playtest] RTS projectiles (issue #307 P2)...")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	# The projectile script is P2-new; the red-before run
+	# (unmodified tree) must fail asserts, not abort on load.
+	var ProjScript: GDScript = null
+	if ResourceLoader.exists("res://scripts/rts/rts_projectile.gd"):
+		ProjScript = load("res://scripts/rts/rts_projectile.gd")
+	var has_proj := ProjScript != null
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_projectiles"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS307P2Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	var civ_ids: Array = ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	var classes: Array = ["warrior", "rogue", "mage", "architect"]
+	for i in 4:
+		mgr.call("register_faction", i, -1, classes[i], civ_ids[i])
+		var f: Dictionary = mgr.factions[i]
+		f["resources"] = {"wood": 100000, "food": 100000,
+			"gold": 100000, "stone": 100000}
+	var next_id := [11700]
+	var mk_bldg := func(faction: int, btype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var b = BldScript.new()
+		b.call("setup", faction, btype, mgr.call("get_civ", faction))
+		b.name = "RTSBuilding_%d" % next_id[0]
+		b.set("building_id", next_id[0])
+		holder.add_child(b)
+		b.set("rts_manager", mgr)
+		b.global_position = pos
+		b.set_process(false)
+		return b
+	var mk_unit := func(faction: int, utype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.call("setup", faction, utype, mgr.call("get_civ", faction))
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var count_bursts := func() -> int:
+		var n := 0
+		for c in holder.get_children():
+			if c is GPUParticles3D:
+				n += 1
+		return n
+	var count_numbers := func() -> int:
+		var n := 0
+		for c in holder.get_children():
+			if c is Label3D:
+				n += 1
+		return n
+	var last_burst_amount := func() -> int:
+		var found: GPUParticles3D = null
+		for c in holder.get_children():
+			if c is GPUParticles3D:
+				found = c
+		return found.amount if found != null else -1
+	# Kind census: the 10 ranged types map to a projectile kind,
+	# melee types map to none (§3.1).
+	var kinds_ok := has_proj
+	if has_proj:
+		for t in ["archer", "ranger", "crossbowman",
+				"javelin_thrower", "ballista", "catapult",
+				"trebuchet", "war_galley", "fire_ship",
+				"battle_mage"]:
+			if str(ProjScript.call("kind_for_unit", t)) == "":
+				kinds_ok = false
+		for t in ["spearman", "knight", "spellblade", "villager"]:
+			if str(ProjScript.call("kind_for_unit", t)) != "":
+				kinds_ok = false
+	_assert(kinds_ok,
+		"307P2: 10 ranged types have projectile kinds, melee none")
+	# (i) An archer's shot visibly travels; damage lands on
+	# arrival, not at the fire tick (measured).
+	var archer = mk_unit.call(0, "archer", Vector3(-80, 0, -80))
+	var vic1 = mk_unit.call(1, "spearman", Vector3(-72, 0, -80))
+	var vic1_hp := float(vic1.get("hp"))
+	archer.set("_attack_cd", 0.0)
+	archer.call("_attack_tick", 0.1, vic1)
+	_assert(_rts_projectile_count_307() == 1,
+		"307P2(i): archer shot spawns a traveling projectile")
+	_assert(float(vic1.get("hp")) == vic1_hp,
+		"307P2(i): no damage at the fire tick")
+	var steps1 := 0
+	while float(vic1.get("hp")) == vic1_hp and steps1 < 300:
+		_drive_rts_projectiles_307(1)
+		steps1 += 1
+	var travel1 := steps1 / 60.0
+	print("[Playtest] 307P2(i): archer flight measured %.2f s over 8 m" % travel1)
+	_assert(travel1 > 0.3 and travel1 < 1.2,
+		"307P2(i): damage lands after the flight, measured")
+	_assert(float(vic1.get("hp")) < vic1_hp,
+		"307P2(i): arrival lands the damage")
+	_assert(_rts_projectile_count_307() == 0,
+		"307P2(i): projectile is gone after arrival")
+	# (ii) A trebuchet shell arcs and lands on its target.
+	var treb = mk_unit.call(0, "trebuchet", Vector3(-60, 0, -80))
+	var vic2 = mk_unit.call(1, "spearman", Vector3(-40, 0, -80))
+	var vic2_hp := float(vic2.get("hp"))
+	treb.set("_attack_cd", 0.0)
+	treb.call("_attack_tick", 0.1, vic2)
+	var shell = _first_rts_projectile_307()
+	_assert(shell != null
+		and str(shell.get("kind")) == "siege_shell",
+		"307P2(ii): trebuchet fires a siege shell")
+	var peak_y := 0.0
+	var steps2 := 0
+	while float(vic2.get("hp")) == vic2_hp and steps2 < 300:
+		_drive_rts_projectiles_307(1)
+		steps2 += 1
+		var live_shell = _first_rts_projectile_307()
+		if live_shell != null:
+			peak_y = maxf(peak_y, live_shell.global_position.y)
+	print("[Playtest] 307P2(ii): trebuchet flight %.2f s, arc peak %.1f m" % [steps2 / 60.0, peak_y])
+	_assert(peak_y > 2.5,
+		"307P2(ii): siege shell arcs high over the flight")
+	_assert(steps2 / 60.0 > 1.0,
+		"307P2(ii): siege flight is slow (travel time is real)")
+	_assert(float(vic2.get("hp")) < vic2_hp,
+		"307P2(ii): shell lands on its target")
+	# (iii) A projectile whose target dies mid-flight fizzles
+	# with a puff and no damage.
+	var archer3 = mk_unit.call(0, "archer", Vector3(-20, 0, -80))
+	var vic3 = mk_unit.call(1, "spearman", Vector3(-12, 0, -80))
+	var by3 = mk_unit.call(1, "spearman", Vector3(-11, 0, -79))
+	var by3_hp := float(by3.get("hp"))
+	var killer3 = mk_unit.call(0, "spearman", Vector3(-13, 0, -80))
+	archer3.set("_attack_cd", 0.0)
+	archer3.call("_attack_tick", 0.1, vic3)
+	_drive_rts_projectiles_307(3)
+	vic3.call("take_damage", 999.0, killer3)
+	var b3: int = count_bursts.call()
+	var n3: int = count_numbers.call()
+	OS.delay_msec(20)
+	_drive_rts_projectiles_307()
+	_assert(count_bursts.call() == b3 + 1,
+		"307P2(iii): orphaned projectile fizzles with a puff")
+	_assert(last_burst_amount.call() == 4,
+		"307P2(iii): fizzle puff is the 4-particle recipe")
+	_assert(count_numbers.call() == n3,
+		"307P2(iii): fizzle shows no damage number")
+	_assert(float(by3.get("hp")) == by3_hp,
+		"307P2(iii): fizzle deals no damage to bystanders")
+	_assert(_rts_projectile_count_307() == 0,
+		"307P2(iii): fizzled projectile is gone")
+	# (iv) An ordered archer whose target dies to its in-flight
+	# arrow goes idle at the arrow's arrival (§3.6), not at
+	# the shot.
+	var archer4 = mk_unit.call(0, "archer", Vector3(0, 0, -80))
+	var vic4 = mk_unit.call(1, "spearman", Vector3(8, 0, -80))
+	vic4.set("hp", 5.0)
+	archer4.call("order_attack", vic4)
+	archer4.set("_target_ordered", true)
+	archer4.set("_dormant", false)
+	archer4.set("_attack_cd", 0.0)
+	archer4.call("_attack_tick", 0.1, vic4)
+	_drive_rts_projectiles_307(5)
+	_assert(not bool(archer4.get("_held"))
+		and bool(vic4.get("alive")),
+		"307P2(iv): ordered archer stays committed while arrow flies")
+	_drive_rts_projectiles_307()
+	_assert(not bool(vic4.get("alive")),
+		"307P2(iv): in-flight arrow kills the ordered target")
+	if is_instance_valid(vic4):
+		vic4.free()
+	archer4.call("_physics_process", 0.1)
+	_assert(bool(archer4.get("_held")),
+		"307P2(iv): ordered kill goes idle at arrow arrival")
+	_assert(archer4.get("_attack_target") == null,
+		"307P2(iv): ordered target slot clears on the idle")
+	# (v) A melee unit's hit is still instant.
+	var spear5 = mk_unit.call(0, "spearman", Vector3(20, 0, -80))
+	var vic5 = mk_unit.call(1, "spearman", Vector3(21.5, 0, -80))
+	var vic5_hp := float(vic5.get("hp"))
+	spear5.set("_attack_cd", 0.0)
+	spear5.call("_attack_tick", 0.1, vic5)
+	_assert(float(vic5.get("hp")) < vic5_hp,
+		"307P2(v): melee hit lands instantly")
+	_assert(_rts_projectile_count_307() == 0,
+		"307P2(v): melee spawns no projectile")
+	# (vi) A tower shot travels (no longer instant), one burst.
+	var tower6 = mk_bldg.call(0, "tower", Vector3(40, 0, -80))
+	var vic6 = mk_unit.call(1, "spearman", Vector3(44, 0, -80))
+	var vic6_hp := float(vic6.get("hp"))
+	tower6.call("_tower_shoot")
+	_assert(float(vic6.get("hp")) == vic6_hp,
+		"307P2(vi): tower shot deals no instant damage")
+	var shot6 = _first_rts_projectile_307()
+	_assert(shot6 != null
+		and str(shot6.get("kind")) == "tower_shot",
+		"307P2(vi): tower shot travels as a projectile")
+	var b6: int = count_bursts.call()
+	OS.delay_msec(20)
+	_drive_rts_projectiles_307()
+	_assert(float(vic6.get("hp")) < vic6_hp,
+		"307P2(vi): tower projectile lands its damage")
+	_assert(count_bursts.call() == b6 + 1,
+		"307P2(vi): tower arrival shows exactly one burst")
+	# (vii) No group scan from the projectile path (code read).
+	var proj_src := ""
+	if has_proj:
+		proj_src = str(ProjScript.source_code)
+	_assert(has_proj
+		and not proj_src.contains("get_nodes_in_group(\"rts_units\")"),
+		"307P2(vii): projectile path never scans rts_units")
+	_assert(has_proj and not proj_src.contains("get_nodes_in_group"),
+		"307P2(vii): projectile resolves against its target only")
+	# (viii) The 128 cap never binds in a driven massed-ranged
+	# fight; past the cap the oldest fizzles silently (§4.1).
+	var stats0: Dictionary = {}
+	if has_proj:
+		stats0 = ProjScript.call("stats")
+	var archers: Array = []
+	var targets: Array = []
+	var tgts_hp: Array = []
+	for k in 40:
+		var a: Node3D = mk_unit.call(0, "archer",
+			Vector3(-80 + k * 4, 0, 40))
+		var t: Node3D = mk_unit.call(1, "spearman",
+			Vector3(-80 + k * 4, 0, 50))
+		archers.append(a)
+		targets.append(t)
+		tgts_hp.append(float(t.get("hp")))
+	for k in 40:
+		archers[k].set("_attack_cd", 0.0)
+		archers[k].call("_attack_tick", 0.1, targets[k])
+	_assert(_rts_projectile_count_307() == 40,
+		"307P2(viii): massed volley puts 40 projectiles in flight")
+	_drive_rts_projectiles_307()
+	var all_hurt := true
+	for k in 40:
+		if float(targets[k].get("hp")) >= float(tgts_hp[k]):
+			all_hurt = false
+	_assert(all_hurt,
+		"307P2(viii): every massed shot lands its damage")
+	var stats1: Dictionary = {}
+	if has_proj:
+		stats1 = ProjScript.call("stats")
+	print("[Playtest] 307P2(viii): massed fight peak %d live, cap-fizzled %d" % [int(stats1.get("peak_live", -1)), int(stats1.get("cap_fizzled", -1)) - int(stats0.get("cap_fizzled", 0))])
+	_assert(has_proj
+		and int(stats1.get("cap_fizzled", -1))
+			== int(stats0.get("cap_fizzled", 0)),
+		"307P2(viii): 128 cap never binds in the massed fight")
+	_assert(has_proj
+		and int(stats1.get("peak_live", 999)) <= 128
+		and int(stats1.get("peak_live", 0)) >= 40,
+		"307P2(viii): peak live count measured within the cap")
+	# Cap enforcement: overflow launch fizzles the oldest.
+	var dummy = mk_unit.call(1, "spearman", Vector3(0, 0, 90))
+	dummy.set("max_hp", 100000.0)
+	dummy.set("hp", 100000.0)
+	if has_proj:
+		for k in 140:
+			ProjScript.call("launch", holder, "arrow",
+				Vector3(-70, 0.5, 90), dummy, archers[0],
+				14.0, 1.0)
+	_assert(_rts_projectile_count_307() == 128,
+		"307P2(viii): live projectiles stop at the 128 cap")
+	_drive_rts_projectiles_307(900)
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_projectiles"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	mgr.free()
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	current_scene = prev_scene
+	print("[Playtest] RTS projectiles (issue #307 P2) done.")
 
 
 func _test_radial_menu_295() -> void:
