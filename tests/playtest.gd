@@ -330,6 +330,7 @@ func _run() -> void:
 	_test_rts_civ_unique_sprites_301()
 	_test_rts_hit_effects_307()
 	_test_rts_projectiles_307p2()
+	_test_rts_balance_307p3()
 	_test_building_group_296()
 	_test_production_queue_299()
 	_test_queue_scroll_303()
@@ -8808,6 +8809,293 @@ func _test_rts_projectiles_307p2() -> void:
 	current_scene = prev_scene
 	print("[Playtest] RTS projectiles (issue #307 P2) done.")
 
+
+
+## Issue #307 P3: balance + polish measurement (spec §7 P3).
+## Driven-match DPS shift per ranged type + towers at short and
+## max range (pin (i), measured + reported); 128 cap + 24/frame
+## effect budget never bind in a driven massed fight (pin (ii));
+## projectile + effect frame cost in the same fight (pin (iii));
+## AI parity (§5 — same _attack_tick both sides). Measurement
+## only: no production change unless a number demands cfg.
+func _test_rts_balance_307p3() -> void:
+	print("[Playtest] RTS balance measurement (issue #307 P3)...")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var ProjScript: GDScript = load(
+		"res://scripts/rts/rts_projectile.gd")
+	var EffectsScript: GDScript = load("res://scripts/effects/effects.gd")
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_projectiles"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS307P3Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	# Same civ both sides: the measurement isolates the
+	# projectile layer, not civ multipliers.
+	for i in 2:
+		mgr.call("register_faction", i, -1, "warrior",
+			"iron_vanguard")
+		var f: Dictionary = mgr.factions[i]
+		f["resources"] = {"wood": 100000, "food": 100000,
+			"gold": 100000, "stone": 100000}
+	var next_id := [12700]
+	var mk_bldg := func(faction: int, btype: String,
+			pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var b = BldScript.new()
+		b.call("setup", faction, btype, mgr.call("get_civ", faction))
+		b.name = "RTSBuilding_%d" % next_id[0]
+		b.set("building_id", next_id[0])
+		holder.add_child(b)
+		b.set("rts_manager", mgr)
+		b.global_position = pos
+		b.set_process(false)
+		return b
+	var mk_unit := func(faction: int, utype: String,
+			pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.call("setup", faction, utype, mgr.call("get_civ", faction))
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var free_effects := func() -> void:
+		for c in holder.get_children():
+			if c is GPUParticles3D or c is Label3D:
+				(c as Node).free()
+	var step_projectiles := func(dt: float) -> void:
+		var live: Array = []
+		for n in root.get_tree().get_nodes_in_group(
+				"rts_projectiles"):
+			if is_instance_valid(n) and not bool(n.get("_dead")):
+				live.append(n)
+		for n in live:
+			n.call("_physics_process", dt)
+	# (i) DPS shift per type, short vs max range. Cooldown runs
+	# from the fire moment (§3.6), so steady-state DPS is
+	# cooldown-gated: the shift is the first-hit delay plus any
+	# shot still in flight when the window closes. Driven 60 s
+	# of sim time against a stationary huge-HP target; baseline
+	# is the pre-P2 instant math (per-hit / cooldown).
+	var dt := 1.0 / 60.0
+	var window := 60.0
+	var rows: Array = []
+	for utype in ["archer", "ranger", "crossbowman",
+			"javelin_thrower", "ballista", "catapult",
+			"trebuchet", "war_galley", "fire_ship",
+			"battle_mage"]:
+		rows.append({"kind": "unit", "type": utype})
+	rows.append({"kind": "building", "type": "tower"})
+	rows.append({"kind": "building", "type": "bastion"})
+	for row in rows:
+		var rtype := str(row["type"])
+		for range_kind in ["short", "max"]:
+			var atk: Node3D = null
+			var max_range := 0.0
+			var per_hit := 0.0
+			var cooldown := 1.0
+			var tgt = mk_unit.call(1, "spearman",
+				Vector3(0, 0, 0))
+			tgt.set("max_hp", 10000000.0)
+			tgt.set("hp", 10000000.0)
+			if str(row["kind"]) == "unit":
+				atk = mk_unit.call(0, rtype, Vector3(0, 0, 0))
+				max_range = float(atk.get("attack_range"))
+				per_hit = float(atk.call(
+					"_attack_damage_for", tgt))
+				cooldown = 1.0
+			else:
+				atk = mk_bldg.call(0, rtype, Vector3(0, 0, 0))
+				max_range = float(atk.call("_tower_range"))
+				per_hit = float(atk.call("_tower_damage"))
+				cooldown = float(atk.call("_tower_cooldown"))
+			var dist := max_range - 0.5
+			if range_kind == "short":
+				dist = maxf(2.0, max_range * 0.25)
+			atk.global_position = Vector3(-dist, 0, 0)
+			var hp0 := float(tgt.get("hp"))
+			var first_hit_t := -1.0
+			var dmg_at_10 := 0.0
+			var tower_t := 0.0
+			if str(row["kind"]) == "unit":
+				atk.set("_attack_cd", 0.0)
+			var steps := int(window / dt)
+			for s in steps:
+				if str(row["kind"]) == "unit":
+					atk.call("_attack_tick", dt, tgt)
+				else:
+					tower_t -= dt
+					if tower_t <= 0.0:
+						tower_t = cooldown
+						atk.call("_tower_shoot")
+				step_projectiles.call(dt)
+				var dealt := hp0 - float(tgt.get("hp"))
+				if first_hit_t < 0.0 and dealt > 0.0:
+					first_hit_t = (s + 1) * dt
+				if s + 1 == int(10.0 / dt):
+					dmg_at_10 = dealt
+			var dealt_total := hp0 - float(tgt.get("hp"))
+			var baseline_dps := per_hit / cooldown
+			var driven_dps := dealt_total / window
+			var ratio := driven_dps / baseline_dps
+			var ratio10 := (dmg_at_10 / 10.0) / baseline_dps
+			print("[Playtest] 307P3(i): %s %s range %.1f m: per-hit %.1f, baseline %.2f dps, driven %.2f dps, ratio %.3f (first 10 s %.3f), first hit %.2f s" % [
+				rtype, range_kind, dist, per_hit, baseline_dps,
+				driven_dps, ratio, ratio10, first_hit_t])
+			_assert(ratio >= 0.85 and first_hit_t > 0.0,
+				"307P3(i): %s %s-range DPS ratio >= 0.85" % [
+					rtype, range_kind])
+			atk.free()
+			tgt.free()
+			free_effects.call()
+	# AI parity (§5): AI ranged army vs player ranged army, same
+	# driven shape, same civ — both sides ride _attack_tick, so
+	# the travel-time shift must land identically.
+	var parity := {}
+	for side in 2:
+		var atk_faction := side
+		var tgt_faction := 1 - side
+		var archers: Array = []
+		var targets: Array = []
+		var hp_sum0 := 0.0
+		for k in 20:
+			var a = mk_unit.call(atk_faction, "archer",
+				Vector3(-38 + k * 4, 0, -40))
+			a.set("_attack_cd", float(k) / 20.0)
+			archers.append(a)
+			var t = mk_unit.call(tgt_faction, "spearman",
+				Vector3(-38 + k * 4, 0, -32))
+			t.set("max_hp", 1000000.0)
+			t.set("hp", 1000000.0)
+			targets.append(t)
+			hp_sum0 += float(t.get("hp"))
+		for s in int(20.0 / dt):
+			for k in 20:
+				archers[k].call("_attack_tick", dt, targets[k])
+			step_projectiles.call(dt)
+			if s % 120 == 119:
+				free_effects.call()
+		var hp_sum1 := 0.0
+		for t in targets:
+			hp_sum1 += float(t.get("hp"))
+		parity[side] = hp_sum0 - hp_sum1
+		for u in archers:
+			u.free()
+		for u in targets:
+			u.free()
+		free_effects.call()
+	print("[Playtest] 307P3 parity: player-side dealt %.1f, AI-side dealt %.1f over 20 s (20 archers each)" % [
+		float(parity[0]), float(parity[1])])
+	_assert(float(parity[0]) > 0.0 and float(parity[1]) > 0.0,
+		"307P3 parity: both armies dealt damage")
+	_assert(absf(float(parity[0]) - float(parity[1])) <= 10.0,
+		"307P3 parity: AI/player damage within one shot")
+	# (ii)+(iii) Massed fight: 40 archers vs 40 archers (double
+	# §4.1's 40-attacker worst case), max range, staggered
+	# cooldowns, 10 s sustained. Cap/budget headroom + frame
+	# cost of the projectile + effect layers in the same fight.
+	var m_archers: Array = []
+	var m_targets: Array = []
+	var m_hp0 := 0.0
+	for side in 2:
+		for k in 40:
+			var a = mk_unit.call(side, "archer",
+				Vector3(-39 + k * 2, 0, side * 24))
+			a.set("_attack_cd", float(k) / 40.0)
+			m_archers.append(a)
+			var t = mk_unit.call(1 - side, "spearman",
+				Vector3(-39 + k * 2, 0, 8 + side * 8))
+			t.set("max_hp", 1000000.0)
+			t.set("hp", 1000000.0)
+			m_targets.append(t)
+			m_hp0 += float(t.get("hp"))
+	OS.delay_msec(20)
+	var pstats0: Dictionary = ProjScript.call("stats")
+	var bstats0: Dictionary = EffectsScript.call("budget_stats")
+	var archer_per_hit := float(m_archers[0].call(
+		"_attack_damage_for", m_targets[0]))
+	var peak_live := 0
+	var peak_arrivals := 0
+	var step_usec_total := 0
+	var step_usec_max := 0
+	var m_steps := int(10.0 / dt)
+	for s in m_steps:
+		var hp_before := 0.0
+		for t in m_targets:
+			hp_before += float(t.get("hp"))
+		var t0 := Time.get_ticks_usec()
+		for k in m_archers.size():
+			m_archers[k].call("_attack_tick", dt, m_targets[k])
+		step_projectiles.call(dt)
+		var usec := Time.get_ticks_usec() - t0
+		step_usec_total += usec
+		step_usec_max = maxi(step_usec_max, usec)
+		var live_now := _rts_projectile_count_307()
+		peak_live = maxi(peak_live, live_now)
+		var hp_after := 0.0
+		for t in m_targets:
+			hp_after += float(t.get("hp"))
+		var arrivals := int(round(
+			(hp_before - hp_after) / archer_per_hit))
+		peak_arrivals = maxi(peak_arrivals, arrivals)
+		if s % 4 == 3:
+			# Pace wall-clock budget windows (~1 frame each):
+			# 4 sim frames per 16 ms window still spawns far
+			# under the 24/frame budget if the layer is sane.
+			OS.delay_msec(17)
+		if s % 120 == 119:
+			free_effects.call()
+	var m_hp1 := 0.0
+	for t in m_targets:
+		m_hp1 += float(t.get("hp"))
+	var pstats1: Dictionary = ProjScript.call("stats")
+	var bstats1: Dictionary = EffectsScript.call("budget_stats")
+	var cap_delta := int(pstats1.get("cap_fizzled", 0)) \
+		- int(pstats0.get("cap_fizzled", 0))
+	var drop_delta := int(bstats1.get("dropped", 0)) \
+		- int(bstats0.get("dropped", 0))
+	var avg_ms := float(step_usec_total) / float(m_steps) / 1000.0
+	print("[Playtest] 307P3(ii): massed 80 archers 10 s: dealt %.1f, peak live %d, cap-fizzled %d, budget dropped %d, peak arrivals/frame %d (spawns %d)" % [
+		m_hp0 - m_hp1, peak_live, cap_delta, drop_delta,
+		peak_arrivals, peak_arrivals * 2])
+	print("[Playtest] 307P3(iii): frame cost avg %.3f ms, max %.3f ms per sim frame (80 attackers, peak %d live projectiles)" % [
+		avg_ms, float(step_usec_max) / 1000.0, peak_live])
+	_assert(cap_delta == 0,
+		"307P3(ii): 128 projectile cap never binds (massed)")
+	_assert(peak_live <= 128 and peak_live >= 30,
+		"307P3(ii): peak live measured within the cap")
+	_assert(drop_delta == 0,
+		"307P3(ii): 24/frame effect budget never binds (massed)")
+	_assert(peak_arrivals * 2 <= 24,
+		"307P3(ii): peak effect spawns/frame within budget")
+	_assert(avg_ms < 8.0,
+		"307P3(iii): projectile+effect frame cost far under bound")
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_projectiles"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	mgr.free()
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	current_scene = prev_scene
+	print("[Playtest] RTS balance measurement (issue #307 P3) done.")
 
 func _test_radial_menu_295() -> void:
 	print("[Playtest] Radial menu (issue #295)...")
