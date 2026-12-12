@@ -186,6 +186,16 @@ func setup(p_faction: int, p_type: String, p_civ: CivData) -> void:
 		base *= civ.townhall_hp_mult
 	max_hp = base
 	hp = max_hp
+	if p_type == "monastery":
+		# Issue #306 P2: the add-then-setup order ran _ready with
+		# the default town_hall type, so build the ring here and
+		# re-enable _process on clients for the ring animation.
+		# Guarded on is_inside_tree: setup-before-add fixtures
+		# have no multiplayer yet, and _ready covers that order.
+		if is_inside_tree():
+			_build_sanctuary_ring()
+			if not multiplayer.is_server():
+				set_process(true)
 
 
 func _ready() -> void:
@@ -211,7 +221,11 @@ func _ready() -> void:
 	_build_visuals()
 	_build_hp_bar()
 	_build_select_ring()
-	if not multiplayer.is_server():
+	_build_sanctuary_ring()
+	# Issue #306 P2: monasteries keep _process on clients for the
+	# sanctuary ring animation; every other building keeps the
+	# server-only gate (the ring block runs before it in _process).
+	if not multiplayer.is_server() and building_type != "monastery":
 		set_process(false)
 
 
@@ -547,6 +561,116 @@ func _sanctuary_heal(delta: float) -> void:
 			u.call("heal", amount)
 
 
+## Issue #306 P2: sanctuary ring (trigger-only visual, §2.3).
+## TorusMesh at the aura radius, same green as the select ring,
+## built at _ready (and from setup() for the add-then-setup order —
+## _ready runs before setup assigns building_type there).
+## Visible only while a friendly unit is inside; gentle
+## emission-energy pulse while occupied; fades out when empty.
+## Presentation only: the ring never gates gameplay, and its
+## occupancy is derived locally on every peer (zero wire cost).
+var _sanctuary_ring: MeshInstance3D = null
+var _sanctuary_ring_t := 0.0
+var _sanctuary_occupied := false
+var _sanctuary_ring_alpha := 0.0
+
+
+func _build_sanctuary_ring() -> void:
+	if _sanctuary_ring != null or building_type != "monastery":
+		return
+	var r := sanctuary_aura_radius()
+	var ring := MeshInstance3D.new()
+	ring.name = "SanctuaryRing"
+	var tm := TorusMesh.new()
+	tm.inner_radius = r - 0.2
+	tm.outer_radius = r + 0.2
+	ring.mesh = tm
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.25, 1.0, 0.35, 0.0)
+	mat.emission_enabled = true
+	mat.emission = Color(0.25, 1.0, 0.35)
+	mat.emission_energy_multiplier = 1.5
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	ring.material_override = mat
+	ring.position = Vector3(0, 0.12, 0)
+	ring.visible = false
+	_sanctuary_ring = ring
+	add_child(ring)
+
+
+## Light local occupancy scan (same distance rule as the heal
+## scan, same staggered cadence, but no claim logic and no
+## plague gate — the ring shows whenever a friendly unit is
+## inside, plague or not). Plain method so pins drive it
+## without a frame wait.
+func _sanctuary_ring_scan() -> void:
+	_sanctuary_occupied = false
+	if not is_inside_tree():
+		return
+	if building_type != "monastery" or under_construction or destroyed:
+		return
+	var radius := sanctuary_aura_radius()
+	for u in get_tree().get_nodes_in_group("rts_units"):
+		if u == null or not is_instance_valid(u):
+			continue
+		if int(u.get("faction")) != faction or not bool(u.get("alive")):
+			continue
+		if global_position.distance_to((u as Node3D).global_position) <= radius:
+			_sanctuary_occupied = true
+			return
+
+
+## Per-frame ring animation: staggered occupancy scan, fade
+## toward the occupied/empty target at 2.0/s (0.5 s fade-out,
+## not a snap), and a gentle emission-energy pulse while
+## occupied — the Gravewarden's sin shape (t * 4.0) as a
+## material property (§2.4), not a mesh rebuild.
+## now_sec < 0 reads the clock; pins pass explicit times.
+func _sanctuary_ring_update(delta: float, now_sec: float = -1.0) -> void:
+	if _sanctuary_ring == null:
+		_build_sanctuary_ring()
+	if _sanctuary_ring == null:
+		return
+	_sanctuary_ring_t += delta
+	var stagger := 0.5 + float(get_instance_id() % 10) * 0.05
+	if _sanctuary_ring_t >= stagger:
+		_sanctuary_ring_t = 0.0
+		_sanctuary_ring_scan()
+	var target := 1.0 if _sanctuary_occupied else 0.0
+	_sanctuary_ring_alpha = move_toward(_sanctuary_ring_alpha, target, 2.0 * delta)
+	var mat := _sanctuary_ring.material_override as StandardMaterial3D
+	if mat != null:
+		var col := mat.albedo_color
+		col.a = _sanctuary_ring_alpha
+		mat.albedo_color = col
+		var t := now_sec
+		if t < 0.0:
+			t = Time.get_ticks_msec() / 1000.0
+		if _sanctuary_occupied:
+			mat.emission_energy_multiplier = 1.5 + 0.3 * sin(t * 4.0)
+		else:
+			mat.emission_energy_multiplier = 1.5
+	_sanctuary_ring.visible = _sanctuary_ring_alpha > 0.01
+
+
+func sanctuary_ring_visible() -> bool:
+	return _sanctuary_ring != null and _sanctuary_ring.visible
+
+
+func sanctuary_ring_alpha() -> float:
+	return _sanctuary_ring_alpha
+
+
+func sanctuary_ring_energy() -> float:
+	if _sanctuary_ring == null:
+		return 0.0
+	var mat := _sanctuary_ring.material_override as StandardMaterial3D
+	if mat == null:
+		return 0.0
+	return mat.emission_energy_multiplier
+
+
 func _tower_range() -> float:
 	var r := RTSTuning.get_float("buildings", "tower_range", TOWER_RANGE)
 	# Issue #297: the Bastion out-ranges a tower.
@@ -575,6 +699,10 @@ func _tower_cooldown() -> float:
 
 
 func _process(delta: float) -> void:
+	# Issue #306 P2: the sanctuary ring is presentation, rendered
+	# locally on every peer — it runs before the server gate.
+	if building_type == "monastery":
+		_sanctuary_ring_update(delta)
 	# Server-only: production timer.
 	if not multiplayer.is_server():
 		return

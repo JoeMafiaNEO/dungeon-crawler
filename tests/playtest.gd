@@ -332,6 +332,7 @@ func _run() -> void:
 	_test_production_queue_299()
 	_test_queue_scroll_303()
 	_test_monastery_sanctuary_306()
+	_test_monastery_sanctuary_ring_306()
 	_test_standalone_tab_302()
 	_test_villager_auto_stay_304()
 	_test_farming_f0_305()
@@ -8676,6 +8677,138 @@ func _test_monastery_sanctuary_306() -> void:
 		if is_instance_valid(n):
 			(n as Node).add_to_group("rts_manager")
 	print("[Playtest] Monastery sanctuary (issue #306 P1) done.")
+
+
+func _test_monastery_sanctuary_ring_306() -> void:
+	print("[Playtest] Monastery sanctuary ring (issue #306 P2)...")
+	var probe = load("res://scripts/rts/building.gd").new()
+	var has_surface: bool = probe.has_method("_build_sanctuary_ring") \
+		and probe.has_method("_sanctuary_ring_scan") \
+		and probe.has_method("_sanctuary_ring_update") \
+		and probe.has_method("sanctuary_ring_visible")
+	probe.free()
+	_assert(has_surface, "306 P2: sanctuary ring surface exists (i)")
+	if not has_surface:
+		print("[Playtest] Monastery sanctuary ring (issue #306 P2) done.")
+		return
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS306P2Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true},
+		1: {"resources": {"wood": 500, "food": 500,
+		"gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1, 1: -1})
+	var mk_building := func(btype: String, fac: int, pos: Vector3):
+		var b = load("res://scripts/rts/building.gd").new()
+		holder.add_child(b)
+		b.setup(fac, btype, load("res://scripts/rts/civ_data.gd").new())
+		b.global_position = pos
+		b.set("rts_manager", mgr)
+		b.set_process(false)
+		return b
+	var mk_unit := func(utype: String, fac: int, pos: Vector3):
+		var u = load("res://scripts/rts/unit.gd").new()
+		holder.add_child(u)
+		u.setup(fac, utype, load("res://scripts/rts/civ_data.gd").new())
+		u.global_position = pos
+		u.set("hp", float(u.get("max_hp")))
+		u.set_process(false)
+		return u
+	var mon = mk_building.call("monastery", 0, Vector3(0, 0, 0))
+	# (iv) The ring's geometry matches the aura radius exactly.
+	var ring = mon.get_node_or_null("SanctuaryRing")
+	_assert(ring != null, "306 P2: monastery builds a SanctuaryRing (iv)")
+	var tm = ring.get("mesh") as TorusMesh
+	_assert(tm != null and is_equal_approx(float(tm.inner_radius), 8.8) \
+		and is_equal_approx(float(tm.outer_radius), 9.2),
+		"306 P2: ring torus spans aura radius 9.0 (iv)")
+	# (i) Empty: no ring.
+	mon.call("_sanctuary_ring_scan")
+	mon.call("_sanctuary_ring_update", 0.3, 0.0)
+	_assert(not bool(mon.call("sanctuary_ring_visible")),
+		"306 P2: ring hidden with nobody inside (i)")
+	# (i) Friendly enters: ring appears and pulses.
+	var friendly = mk_unit.call("villager", 0, Vector3(2, 0, 0))
+	mon.call("_sanctuary_ring_scan")
+	mon.call("_sanctuary_ring_update", 0.3, 0.0)
+	_assert(bool(mon.call("sanctuary_ring_visible")) \
+		and float(mon.call("sanctuary_ring_alpha")) > 0.0,
+		"306 P2: ring appears when a friendly unit enters (i)")
+	var e0 := float(mon.call("sanctuary_ring_energy"))
+	mon.call("_sanctuary_ring_update", 0.0, 0.4)
+	var e1 := float(mon.call("sanctuary_ring_energy"))
+	_assert(e1 > e0 and e0 >= 1.49 and e0 <= 1.51 and e1 <= 1.81,
+		"306 P2: ring pulses while occupied (i)")
+	# Drive the ring to full brightness while occupied.
+	mon.call("_sanctuary_ring_update", 0.5, 1.2)
+	_assert(is_equal_approx(float(mon.call("sanctuary_ring_alpha")), 1.0),
+		"306 P2: ring reaches full brightness while occupied (i)")
+	# (ii) Last friendly leaves: the ring fades out, not a snap.
+	friendly.global_position = Vector3(30, 0, 0)
+	mon.call("_sanctuary_ring_scan")
+	mon.call("_sanctuary_ring_update", 0.1, 1.6)
+	var a_mid := float(mon.call("sanctuary_ring_alpha"))
+	_assert(a_mid < 1.0 and a_mid > 0.0 and bool(mon.call("sanctuary_ring_visible")),
+		"306 P2: ring dims gradually, not a snap (ii)")
+	mon.call("_sanctuary_ring_update", 0.5, 1.6)
+	_assert(not bool(mon.call("sanctuary_ring_visible")) \
+		and is_equal_approx(float(mon.call("sanctuary_ring_alpha")), 0.0),
+		"306 P2: ring fades to invisible when empty (ii)")
+	# (iii) Enemy units do not trigger the ring.
+	var enemy = mk_unit.call("villager", 1, Vector3(2, 0, 0))
+	mon.call("_sanctuary_ring_scan")
+	mon.call("_sanctuary_ring_update", 0.3, 2.0)
+	_assert(not bool(mon.call("sanctuary_ring_visible")),
+		"306 P2: enemy units do not trigger the ring (iii)")
+	# (iv) Boundary: a unit exactly at the ring's edge is inside;
+	# one step outside is out.
+	friendly.global_position = Vector3(9.0, 0, 0)
+	mon.call("_sanctuary_ring_scan")
+	_assert(bool(mon.get("_sanctuary_occupied")),
+		"306 P2: unit exactly at the ring edge is inside (iv)")
+	friendly.global_position = Vector3(9.1, 0, 0)
+	mon.call("_sanctuary_ring_scan")
+	_assert(not bool(mon.get("_sanctuary_occupied")),
+		"306 P2: unit just outside the ring edge is out (iv)")
+	# Under construction: no ring, even occupied.
+	mon.set("under_construction", true)
+	friendly.global_position = Vector3(2, 0, 0)
+	mon.call("_sanctuary_ring_scan")
+	mon.call("_sanctuary_ring_update", 0.5, 2.4)
+	_assert(not bool(mon.call("sanctuary_ring_visible")),
+		"306 P2: under-construction monastery shows no ring")
+	# AI (§4): no plan change — every civ still plans a monastery;
+	# the P1 pins (same suite run) prove its units benefit.
+	var AIScript: GDScript = load("res://scripts/rts/ai_warlord.gd")
+	var ai = AIScript.new()
+	holder.add_child(ai)
+	var civ_ids: Array = ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	for civ_id in civ_ids:
+		var plan: Array = ai.call("_building_plan", civ_id)
+		_assert(plan.has("monastery"),
+			"306 P2: AI %s plan still builds a monastery" % civ_id)
+	current_scene = prev_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] Monastery sanctuary ring (issue #306 P2) done.")
 
 
 ## Issue #284 (procedural items P1): record round-trip,
