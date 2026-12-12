@@ -328,6 +328,7 @@ func _run() -> void:
 	_test_radial_menu_295()
 	_test_rts_troop_expansion_298()
 	_test_rts_civ_unique_sprites_301()
+	_test_rts_hit_effects_307()
 	_test_building_group_296()
 	_test_production_queue_299()
 	_test_queue_scroll_303()
@@ -8084,6 +8085,388 @@ func _test_rts_civ_unique_sprites_301() -> void:
 			(n as Node).add_to_group("rts_manager")
 	current_scene = prev_scene
 	print("[Playtest] RTS civ unique sprites (issue #301) done.")
+
+
+func _test_rts_hit_effects_307() -> void:
+	print("[Playtest] RTS hit effects (issue #307 P1)...")
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var TuningScript: GDScript = load("res://scripts/rts/rts_tuning.gd")
+	var EffectsScript: GDScript = load("res://scripts/effects/effects.gd")
+	var RendererScript: GDScript = load("res://scripts/rts/rts_unit_renderer.gd")
+	# The budget-stats API is P1-new; the red-before run (unmodified
+	# tree) must fail asserts, not abort on the missing static.
+	var has_budget_api := false
+	for m in EffectsScript.get_script_method_list():
+		if str(m.get("name", "")) == "budget_stats":
+			has_budget_api = true
+	var has_flash_fn := false
+	for m in RendererScript.get_script_method_list():
+		if str(m.get("name", "")) == "_flash_color_for":
+			has_flash_fn = true
+	var has_poof_helper := false
+	for m in UnitScript.get_script_method_list():
+		if str(m.get("name", "")) == "_spawn_death_poof":
+			has_poof_helper = true
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS307Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	var civ_ids: Array = ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	var classes: Array = ["warrior", "rogue", "mage", "architect"]
+	for i in 4:
+		mgr.call("register_faction", i, -1, classes[i], civ_ids[i])
+		var f: Dictionary = mgr.factions[i]
+		f["resources"] = {"wood": 100000, "food": 100000,
+			"gold": 100000, "stone": 100000}
+	var next_id := [10700]
+	var mk_bldg := func(faction: int, btype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var b = BldScript.new()
+		b.call("setup", faction, btype, mgr.call("get_civ", faction))
+		b.name = "RTSBuilding_%d" % next_id[0]
+		b.set("building_id", next_id[0])
+		holder.add_child(b)
+		b.set("rts_manager", mgr)
+		b.global_position = pos
+		b.set_process(false)
+		return b
+	var mk_unit := func(faction: int, utype: String, pos: Vector3) -> Node3D:
+		next_id[0] += 1
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % next_id[0]
+		holder.add_child(u)
+		u.call("setup", faction, utype, mgr.call("get_civ", faction))
+		u.set("unit_id", next_id[0])
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	# Effect counters: bursts are GPUParticles3D children of the
+	# holder, damage numbers Label3D, lightning ImmediateMesh.
+	var count_bursts := func() -> int:
+		var n := 0
+		for c in holder.get_children():
+			if c is GPUParticles3D:
+				n += 1
+		return n
+	var count_numbers := func() -> int:
+		var n := 0
+		for c in holder.get_children():
+			if c is Label3D:
+				n += 1
+		return n
+	var count_lightning := func() -> int:
+		var n := 0
+		for c in holder.get_children():
+			if c is MeshInstance3D and (c as MeshInstance3D).mesh is ImmediateMesh:
+				n += 1
+		return n
+	var last_burst := func() -> GPUParticles3D:
+		var found: GPUParticles3D = null
+		for c in holder.get_children():
+			if c is GPUParticles3D:
+				found = c
+		return found
+	var burst_color := func() -> Color:
+		var b: GPUParticles3D = last_burst.call()
+		if b == null:
+			return Color(0, 0, 0, 0)
+		var pm := b.process_material as ParticleProcessMaterial
+		if pm == null:
+			return Color(0, 0, 0, 0)
+		return pm.color
+	var burst_amount := func() -> int:
+		var b: GPUParticles3D = last_burst.call()
+		return b.amount if b != null else -1
+	var burst_pos := func() -> Vector3:
+		var b: GPUParticles3D = last_burst.call()
+		return b.global_position if b != null else Vector3.INF
+	# Null-safe _flash_t read (the var is P1-new; on the
+	# unmodified tree get() returns null and float(null)
+	# aborts — red-before must fail asserts, not abort).
+	var flash_t := func(u: Node) -> float:
+		var v = u.get("_flash_t")
+		return float(v) if v != null else 0.0
+	var dist_white := func(c: Color) -> float:
+		return absf(1.0 - c.r) + absf(1.0 - c.g) + absf(1.0 - c.b)
+	var colors_close := func(a: Color, b: Color) -> bool:
+		return absf(a.r - b.r) < 0.05 and absf(a.g - b.g) < 0.05 \
+			and absf(a.b - b.b) < 0.05
+	var cfg_color := func(key: String, fallback: Color) -> Color:
+		var arr: Array = TuningScript.call("get_array", "hit_fx", key, [])
+		if arr.size() >= 3:
+			return Color(float(arr[0]), float(arr[1]), float(arr[2]))
+		return fallback
+	# (i) Melee hit shows flash + burst + damage number.
+	var spear = mk_unit.call(0, "spearman", Vector3(-80, 0, -80))
+	var vic1 = mk_unit.call(1, "spearman", Vector3(-78, 0, -80))
+	var vic1_hp := float(vic1.get("hp"))
+	var b0: int = count_bursts.call()
+	var n0: int = count_numbers.call()
+	# Renderer flash drive: the pure color fn (instance colors
+	# cannot be read back headless — the #208 lesson).
+	var rend = RendererScript.new()
+	holder.add_child(rend)
+	var pre_col := Color(0, 0, 0, 0)
+	var pre_white := 99.0
+	if has_flash_fn:
+		pre_col = rend.call("_flash_color_for", vic1)
+		pre_white = dist_white.call(pre_col)
+	spear.set("_attack_cd", 0.0)
+	spear.call("_attack_tick", 0.1, vic1)
+	_assert(float(vic1.get("hp")) < vic1_hp,
+		"307(i): melee hit lands damage")
+	_assert(flash_t.call(vic1) > 0.0,
+		"307(i): melee hit sets the flash timer")
+	_assert(count_bursts.call() == b0 + 1,
+		"307(i): melee hit spawns one burst")
+	_assert(count_numbers.call() == n0 + 1,
+		"307(i): melee hit spawns one damage number")
+	_assert(colors_close.call(burst_color.call(),
+			cfg_color.call("melee_color", Color(1.0, 0.8, 0.25))),
+		"307(i): melee burst is the melee color")
+	_assert(burst_amount.call() == 12,
+		"307(i): melee burst is 12 particles")
+	if has_flash_fn:
+		var post_col: Color = rend.call("_flash_color_for", vic1)
+		_assert(dist_white.call(post_col) < pre_white,
+			"307(i): renderer brightens the flashed unit toward white")
+	else:
+		_assert(false,
+			"307(i) RED-BEFORE: renderer has no flash color fn")
+	# (ii) Ranged hit shows the same at the impact point.
+	var archer = mk_unit.call(0, "archer", Vector3(-60, 0, -80))
+	var vic2 = mk_unit.call(1, "spearman", Vector3(-52, 0, -80))
+	var vic2_hp := float(vic2.get("hp"))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	archer.set("_attack_cd", 0.0)
+	archer.call("_attack_tick", 0.1, vic2)
+	_assert(float(vic2.get("hp")) < vic2_hp,
+		"307(ii): ranged hit lands damage")
+	_assert(flash_t.call(vic2) > 0.0,
+		"307(ii): ranged hit sets the flash timer")
+	_assert(count_bursts.call() == b0 + 1,
+		"307(ii): ranged hit spawns one burst")
+	_assert(count_numbers.call() == n0 + 1,
+		"307(ii): ranged hit spawns one damage number")
+	var want_ranged: Color = cfg_color.call("ranged_color",
+		Color(1.0, 0.85, 0.3)).lerp(MgrScript.call("faction_color", 0), 0.5)
+	_assert(colors_close.call(burst_color.call(), want_ranged),
+		"307(ii): ranged burst is the attacker faction tint")
+	_assert(burst_pos.call().distance_to(
+			vic2.global_position + Vector3(0, 0.5, 0)) < 0.5,
+		"307(ii): ranged burst sits at the impact point")
+	# (iii) A plague tick shows no flash, burst, or number.
+	# The season manager's call shape: take_damage(amount), no
+	# attacker (the #175 fix).
+	var vic3 = mk_unit.call(1, "spearman", Vector3(-40, 0, -80))
+	var vic3_hp := float(vic3.get("hp"))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	vic3.call("take_damage", 5.0)
+	_assert(float(vic3.get("hp")) < vic3_hp,
+		"307(iii): plague tick still damages")
+	_assert(flash_t.call(vic3) == 0.0,
+		"307(iii): plague tick sets no flash")
+	_assert(count_bursts.call() == b0,
+		"307(iii): plague tick spawns no burst")
+	_assert(count_numbers.call() == n0,
+		"307(iii): plague tick spawns no damage number")
+	# (iv) A poisoned unit shows no per-tick FX. The applying
+	# arrow showed its FX when it landed (pin (ii) shape); the
+	# tick is the true _physics_process path.
+	var vic4 = mk_unit.call(1, "spearman", Vector3(-20, 0, -80))
+	vic4.set("_poison_t", 4.0)
+	vic4.set("_poison_dps", 2.0)
+	var vic4_hp := float(vic4.get("hp"))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	vic4.call("_physics_process", 0.5)
+	_assert(absf(float(vic4.get("hp")) - (vic4_hp - 1.0)) < 0.01,
+		"307(iv): poison tick damages (2.0 dps x 0.5 s)")
+	_assert(absf(float(vic4.get("_poison_t")) - 3.5) < 0.01,
+		"307(iv): poison tick consumes its timer")
+	_assert(flash_t.call(vic4) == 0.0,
+		"307(iv): poison tick sets no flash")
+	_assert(count_bursts.call() == b0,
+		"307(iv): poison tick spawns no burst")
+	_assert(count_numbers.call() == n0,
+		"307(iv): poison tick spawns no damage number")
+	# (v) A siege hit shows the large burst.
+	var cata = mk_unit.call(0, "catapult", Vector3(0, 0, -80))
+	var vic5 = mk_unit.call(1, "spearman", Vector3(4, 0, -80))
+	var vic5_hp := float(vic5.get("hp"))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	cata.set("_attack_cd", 0.0)
+	cata.call("_attack_tick", 0.1, vic5)
+	_assert(float(vic5.get("hp")) < vic5_hp,
+		"307(v): siege hit lands damage")
+	_assert(flash_t.call(vic5) > 0.0,
+		"307(v): siege hit sets the flash timer")
+	_assert(count_bursts.call() == b0 + 1,
+		"307(v): siege hit spawns one burst")
+	_assert(count_numbers.call() == n0 + 1,
+		"307(v): siege hit spawns one damage number")
+	_assert(burst_amount.call() == 24,
+		"307(v): siege burst is large (24 particles)")
+	_assert(colors_close.call(burst_color.call(),
+			cfg_color.call("siege_color", Color(1.0, 0.55, 0.2))),
+		"307(v): siege burst is the siege color")
+	# (vi) The magic burst AoE shows the violet burst + lightning.
+	var blade = mk_unit.call(0, "spellblade", Vector3(20, 0, -80))
+	var tgt6 = mk_unit.call(1, "spearman", Vector3(22, 0, -80))
+	var nb1 = mk_unit.call(1, "spearman", Vector3(23, 0, -79))
+	var nb2 = mk_unit.call(1, "spearman", Vector3(21, 0, -81))
+	var nb1_hp := float(nb1.get("hp"))
+	var nb2_hp := float(nb2.get("hp"))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	var l0: int = count_lightning.call()
+	blade.set("_attack_cd", 0.0)
+	blade.set("_burst_cd", 0.0)
+	blade.call("_attack_tick", 0.1, tgt6)
+	_assert(float(nb1.get("hp")) < nb1_hp
+		and float(nb2.get("hp")) < nb2_hp,
+		"307(vi): magic burst AoE damages both neighbors")
+	_assert(count_bursts.call() == b0 + 3,
+		"307(vi): burst AoE spawns one burst per victim")
+	_assert(count_numbers.call() == n0 + 3,
+		"307(vi): burst AoE spawns one number per victim")
+	_assert(count_lightning.call() == l0 + 3,
+		"307(vi): burst AoE draws one lightning line per victim")
+	_assert(colors_close.call(burst_color.call(),
+			cfg_color.call("spell_color", Color(0.65, 0.35, 0.95))),
+		"307(vi): magic burst is violet")
+	# (vii) A death spawns the poof — no damage number, no flash.
+	var killer = mk_unit.call(0, "spearman", Vector3(42, 0, -80))
+	var vic7 = mk_unit.call(1, "villager", Vector3(40, 0, -80))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	vic7.call("take_damage", 999.0, killer)
+	_assert(not bool(vic7.get("alive")),
+		"307(vii): lethal hit kills the unit")
+	_assert(count_bursts.call() == b0 + 1,
+		"307(vii): death spawns the poof")
+	_assert(count_numbers.call() == n0,
+		"307(vii): death spawns no damage number")
+	_assert(flash_t.call(vic7) == 0.0,
+		"307(vii): death sets no flash")
+	_assert(burst_amount.call() == 16,
+		"307(vii): poof is 16 particles")
+	_assert(colors_close.call(burst_color.call(),
+			cfg_color.call("death_color", Color(0.6, 0.65, 0.6))),
+		"307(vii): poof is gray/green")
+	# The poof helper drives directly (the client_unit_died call
+	# site is server-gated out of this suite; the helper is the
+	# shared code both call sites use).
+	var vic7b = mk_unit.call(1, "villager", Vector3(44, 0, -80))
+	b0 = count_bursts.call()
+	if has_poof_helper:
+		vic7b.call("_spawn_death_poof")
+		_assert(count_bursts.call() == b0 + 1,
+			"307(vii): death-poof helper spawns the burst directly")
+	else:
+		_assert(false,
+			"307(vii) RED-BEFORE: no death-poof helper")
+	# (viii) A tower shot shows exactly one burst (no double —
+	# tower_fx is gone).
+	var tower = mk_bldg.call(0, "tower", Vector3(60, 0, 60))
+	var vic8 = mk_unit.call(1, "spearman", Vector3(62, 0, 60))
+	var vic8_hp := float(vic8.get("hp"))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	tower.call("_tower_shoot")
+	_assert(float(vic8.get("hp")) < vic8_hp,
+		"307(viii): tower shot lands damage")
+	_assert(count_bursts.call() == b0 + 1,
+		"307(viii): tower shot spawns exactly one burst")
+	_assert(count_numbers.call() == n0 + 1,
+		"307(viii): tower shot spawns one damage number")
+	_assert(burst_amount.call() == 4,
+		"307(viii): tower burst is the 4-particle gold recipe")
+	_assert(colors_close.call(burst_color.call(),
+			cfg_color.call("tower_color", Color(1.0, 0.9, 0.5))),
+		"307(viii): tower burst is gold")
+	_assert(flash_t.call(vic8) > 0.0,
+		"307(viii): tower shot sets the flash timer")
+	_assert(not ("tower_fx" in str(BldScript.source_code)),
+		"307(viii): tower_fx is retired from building.gd")
+	# (ix) The effect budget never binds in a driven 40-archer
+	# fight — measured, not asserted: 40 archers, one shot each,
+	# in 8 volleys of 5 across real-time budget windows (the
+	# sustained rate is ~1.3 spawns/frame, far below 24/frame).
+	var stats0: Dictionary = {}
+	if has_budget_api:
+		stats0 = EffectsScript.call("budget_stats")
+	var archers: Array = []
+	var targets: Array = []
+	var tgts_hp: Array = []
+	for k in 40:
+		var a: Node3D = mk_unit.call(0, "archer", Vector3(-80 + k * 4, 0, 40))
+		var t: Node3D = mk_unit.call(1, "spearman", Vector3(-80 + k * 4, 0, 50))
+		archers.append(a)
+		targets.append(t)
+		tgts_hp.append(float(t.get("hp")))
+	b0 = count_bursts.call()
+	n0 = count_numbers.call()
+	# Fresh budget window: the (i)-(viii) spawns may share the
+	# current 16 ms window, so wait it out before the first
+	# volley — otherwise the first volley could be starved by
+	# earlier pins' usage and the drops assert would flake.
+	OS.delay_msec(20)
+	for v in 8:
+		for j in 5:
+			var a2 = archers[v * 5 + j]
+			a2.set("_attack_cd", 0.0)
+			a2.call("_attack_tick", 0.1, targets[v * 5 + j])
+		OS.delay_msec(25)
+	var all_hurt := true
+	for k in 40:
+		if float(targets[k].get("hp")) >= float(tgts_hp[k]):
+			all_hurt = false
+	_assert(all_hurt,
+		"307(ix): all 40 archer shots land damage (resolution bound)")
+	_assert(count_bursts.call() == b0 + 40,
+		"307(ix): 40-archer fight spawns 40 bursts")
+	_assert(count_numbers.call() == n0 + 40,
+		"307(ix): 40-archer fight spawns 40 damage numbers")
+	if has_budget_api:
+		var stats1: Dictionary = EffectsScript.call("budget_stats")
+		var drops0 := int(stats0.get("dropped", 0))
+		var drops1 := int(stats1.get("dropped", 0))
+		print("[Playtest] 307(ix): 40-archer fight: 40 bursts + 40 numbers, peak %d/frame, dropped %d" % [int(stats1.get("used_peak", -1)), drops1 - drops0])
+		_assert(drops1 == drops0,
+			"307(ix): effect budget never binds in the driven fight")
+		_assert(int(stats1.get("used_peak", 99)) <= 24,
+			"307(ix): peak window usage stays within the 24 budget")
+	else:
+		_assert(false,
+			"307(ix) RED-BEFORE: no effect-budget API")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	mgr.free()
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	current_scene = prev_scene
+	print("[Playtest] RTS hit effects (issue #307 P1) done.")
 
 
 func _test_radial_menu_295() -> void:

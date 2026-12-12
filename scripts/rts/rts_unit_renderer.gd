@@ -72,6 +72,20 @@ func _create_mesh(utype: String, sample_unit: Node3D) -> void:
 	_units[utype] = []
 
 
+## Issue #307 P1 (§2.3): pure instance-color function — faction tint
+## lerped toward white while the unit's hit-flash timer runs.
+## Pure (no MultiMesh readback) so the suite pin can drive it
+## directly: get_instance_color() returns black headless (#208).
+func _flash_color_for(u: Node3D) -> Color:
+	var base := RTSManager.faction_color(int(u.get("faction")))
+	var ft = u.get("_flash_t")
+	if ft == null or float(ft) <= 0.0:
+		return base
+	var flash_time := RTSTuning.get_float("hit_fx", "flash_time", 0.15)
+	var k := clampf(float(ft) / maxf(flash_time, 0.001), 0.0, 1.0)
+	return base.lerp(Color.WHITE, k)
+
+
 func _update_instances() -> void:
 	# Check if command view is active (flat) or FPS (upright).
 	var flat := false
@@ -110,6 +124,6 @@ func _update_instances() -> void:
 					t = t.rotated(Vector3(0, 1, 0), yaw)
 			t.origin = pos
 			mm.set_instance_transform(i, t)
-			# Faction tint.
-			var faction := int(u.get("faction"))
-			mm.set_instance_color(i, RTSManager.faction_color(faction))
+			# Issue #307 P1 (§2.3): faction tint, brightened toward
+			# white while the unit's hit-flash timer runs.
+			mm.set_instance_color(i, _flash_color_for(u))

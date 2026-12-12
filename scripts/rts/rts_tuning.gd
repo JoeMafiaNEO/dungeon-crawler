@@ -52,6 +52,13 @@ static func get_array(section: String, key: String, default: Array) -> Array:
 	return default
 
 
+static func get_color(section: String, key: String, default: Color) -> Color:
+	var arr := get_array(section, key, [])
+	if arr.size() >= 3:
+		return Color(float(arr[0]), float(arr[1]), float(arr[2]))
+	return default
+
+
 static func get_dict(section: String, key: String, default: Dictionary) -> Dictionary:
 	_ensure_loaded()
 	if _cfg != null and _cfg.has_section_key(section, key):

@@ -796,7 +796,8 @@ func _tower_shoot() -> void:
 			best = u
 	if best != null and best.has_method("take_damage"):
 		best.take_damage(_tower_damage(), self)
-		rpc("tower_fx", best.global_position)
+		# Issue #307 P1 (§2.5): the old tower effect is retired —
+		# the generic receiver FX fires from the victim's take_damage.
 
 
 ## Issue #305 F3: one yield cycle. Each posted worker
@@ -889,11 +890,6 @@ func _update_farm_glow() -> void:
 	if spr != null and spr is Sprite3D:
 		(spr as Sprite3D).modulate = Color(1.0, 0.6, 0.5) \
 			if ripe else Color.WHITE
-
-
-@rpc("any_peer", "call_local")
-func tower_fx(target_pos: Vector3) -> void:
-	Effects.burst(get_parent(), target_pos + Vector3(0, 0.5, 0), Color(1.0, 0.9, 0.5), 4, 2.0)
 
 
 func _spawn_unit(unit_type: String) -> void:

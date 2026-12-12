@@ -99,6 +99,10 @@ var _near_hideout := false
 var _burst_cd := 0.0
 var _poison_t := 0.0
 var _poison_dps := 0.0
+## Issue #307 P1 (§2.3): hit-flash timer (seconds remaining) — set
+## by hit_fx, decayed in _process, read by the MultiMesh renderer
+## to brighten the unit's instance color toward white.
+var _flash_t := 0.0
 ## Issue #298 (F6): support + transport state. Medic heal
 ## channel target (convert shape); carrier cargo / carried
 ## flag (one transport system, siege tower + transport ship).
@@ -1709,7 +1713,8 @@ func _apply_damage(amount: float, attacker: Node3D = null) -> void:
 	if not alive:
 		return
 	_wake()
-	hp -= amount * _damage_reduction_mult(attacker)
+	var applied := amount * _damage_reduction_mult(attacker)
+	hp -= applied
 	if hp <= 0.0:
 		hp = 0.0
 		alive = false
@@ -1717,6 +1722,12 @@ func _apply_damage(amount: float, attacker: Node3D = null) -> void:
 		return
 	_update_hp_bar()
 	rpc("sync_unit_hp", hp)
+	# Issue #307 P1 (§2.1): hit FX fires only for a real attacker
+	# node. Plague ticks (take_damage with no attacker) and poison /
+	# burn DoT ticks (direct _apply_damage, no attacker) show nothing.
+	if attacker != null and is_instance_valid(attacker):
+		rpc("hit_fx", applied, _hit_fx_kind(attacker),
+			_hit_fx_attacker_faction(attacker))
 
 
 @rpc("any_peer", "call_local")
@@ -1736,8 +1747,82 @@ func sync_unit_hp(new_hp: float) -> void:
 	_update_hp_bar()
 
 
+## Issue #307 P1 (§2.2): per-attack-type hit-effect vocabulary,
+## classified on the victim from the attacker node.
+func _hit_fx_kind(attacker: Node3D) -> String:
+	if attacker.is_in_group("rts_buildings"):
+		return "tower"
+	var atype := str(attacker.get("unit_type"))
+	if atype in ["catapult", "trebuchet", "ballista", "ram"]:
+		return "siege"
+	if atype in ["spellblade", "battle_mage"]:
+		return "spell"
+	var ar = attacker.get("attack_range")
+	if ar != null and float(ar) > 2.0:
+		return "ranged"
+	return "melee"
+
+
+## Attacker faction for the ranged tint (mirrors _note_attacker:
+## "faction" first, then "rts_faction", else -1).
+func _hit_fx_attacker_faction(attacker: Node3D) -> int:
+	var f = attacker.get("faction")
+	if f != null:
+		return int(f)
+	var rf = attacker.get("rts_faction")
+	return int(rf) if rf != null else -1
+
+
+## Issue #307 P1 (§2.1–2.3): receiver-side hit effect — flash +
+## burst + damage number. The killing hit shows the poof only
+## (via _die), so this early-returns once the victim is dead.
+@rpc("any_peer", "call_local")
+func hit_fx(amount: float, kind: String, attacker_faction: int) -> void:
+	if not alive:
+		return
+	var pos := global_position + Vector3(0, 0.5, 0)
+	_flash_t = RTSTuning.get_float("hit_fx", "flash_time", 0.15)
+	match kind:
+		"melee":
+			Effects.burst(get_parent(), pos,
+				RTSTuning.get_color("hit_fx", "melee_color", Color(1.0, 0.8, 0.25)),
+				12, 5.0)
+		"ranged":
+			var rc: Color = RTSTuning.get_color("hit_fx", "ranged_color",
+				Color(1.0, 0.85, 0.3))
+			if attacker_faction >= 0:
+				rc = rc.lerp(RTSManager.faction_color(attacker_faction), 0.5)
+			Effects.burst(get_parent(), pos, rc, 12, 5.0)
+		"siege":
+			Effects.burst(get_parent(), pos,
+				RTSTuning.get_color("hit_fx", "siege_color", Color(1.0, 0.55, 0.2)),
+				24, 5.0)
+		"spell":
+			Effects.burst(get_parent(), pos,
+				RTSTuning.get_color("hit_fx", "spell_color", Color(0.65, 0.35, 0.95)),
+				14, 5.0)
+			Effects.lightning(get_parent(),
+				PackedVector3Array([pos + Vector3(0, 2, 0), pos]),
+				RTSTuning.get_color("hit_fx", "spell_color", Color(0.65, 0.35, 0.95)))
+		"tower":
+			Effects.burst(get_parent(), pos,
+				RTSTuning.get_color("hit_fx", "tower_color", Color(1.0, 0.9, 0.5)),
+				4, 2.0)
+	Effects.damage_number(get_parent(), pos, amount)
+
+
+## Issue #307 P1 (§2.6): death poof — shared by _die (server/host
+## view) and client_unit_died (client view). Zero new wire.
+func _spawn_death_poof() -> void:
+	Effects.burst(get_parent(), global_position + Vector3(0, 0.5, 0),
+		RTSTuning.get_color("hit_fx", "death_color", Color(0.6, 0.65, 0.6)),
+		16, 5.0)
+
+
 func _die() -> void:
 	# Small poof, then free. Broadcast so clients despawn too.
+	# Issue #307 P1 (§2.6): the poof is the death effect.
+	_spawn_death_poof()
 	_cancel_convert()
 	# Issue #298 (F6): cargo ejects when the carrier dies;
 	# a dying passenger leaves its carrier's manifest.
@@ -1772,6 +1857,8 @@ func client_unit_died() -> void:
 	if multiplayer.is_server():
 		return
 	# Play death FX locally, then free.
+	# Issue #307 P1 (§2.6): the poof rides the despawn broadcast.
+	_spawn_death_poof()
 	_cancel_convert()
 	set_selected(false)
 	queue_free()
@@ -2314,6 +2401,9 @@ func _do_gather() -> void:
 
 ## Trade loop: head to target market, earn gold by distance, return home, repeat.
 func _process(_delta: float) -> void:
+	# Issue #307 P1 (§2.3): decay the hit-flash timer.
+	if _flash_t > 0.0:
+		_flash_t = maxf(0.0, _flash_t - _delta)
 	_process_select_ring(_delta)
 	if _is_selected and not _queue_markers.is_empty():
 		_update_queue_marker_positions()

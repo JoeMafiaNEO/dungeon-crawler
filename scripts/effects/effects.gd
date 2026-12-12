@@ -11,6 +11,70 @@ extends RefCounted
 ## emitter of that color, world-wide.
 static var _status_mote_cache: Dictionary = {}
 
+## Issue #307 P1 (§4.3): burst process-material + quad cache, keyed by
+## color AND speed (call sites pass 2.0–9.0 for the same colors; a
+## color-only key would silently pin the first caller's speed).
+static var _burst_cache: Dictionary = {}
+## Issue #307 P1 (§4.3): per-frame effect budget. 16 ms wall-clock
+## windows (≈ one frame at 60 fps). A process-frame counter would be
+## wrong here: the whole -s suite runs inside a single process frame,
+## which would turn the budget into a per-suite-run cap of 24.
+## Bursts + damage numbers share it; drops are silent (damage still
+## applies — the resolution bound). Lightning is not budgeted.
+static var _budget_window := -1
+static var _budget_used := 0
+static var _budget_used_peak := 0
+static var _budget_dropped := 0
+
+
+static func _burst_shared(color: Color, speed: float) -> Dictionary:
+	var key := str(color) + "|" + str(speed)
+	var shared: Dictionary = _burst_cache.get(key, {})
+	if shared.is_empty():
+		var proc := ParticleProcessMaterial.new()
+		proc.direction = Vector3(0, 1, 0)
+		proc.spread = 55.0
+		proc.initial_velocity_min = speed * 0.4
+		proc.initial_velocity_max = speed
+		proc.gravity = Vector3(0, -9, 0)
+		proc.scale_min = 0.6
+		proc.scale_max = 1.4
+		proc.color = color
+		var quad := QuadMesh.new()
+		quad.size = Vector2(0.14, 0.14)
+		var qmat := StandardMaterial3D.new()
+		qmat.albedo_color = color
+		qmat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		qmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		quad.material = qmat
+		shared = {"proc": proc, "quad": quad}
+		_burst_cache[key] = shared
+	return shared
+
+
+static func _budget_max() -> int:
+	return RTSTuning.get_int("hit_fx", "max_effects_per_frame", 24)
+
+
+static func _budget_allow() -> bool:
+	var window := Time.get_ticks_msec() / 16
+	if window != _budget_window:
+		_budget_window = window
+		_budget_used = 0
+	if _budget_used >= _budget_max():
+		_budget_dropped += 1
+		return false
+	_budget_used += 1
+	if _budget_used > _budget_used_peak:
+		_budget_used_peak = _budget_used
+	return true
+
+
+## Budget stats for the #307 (ix) pin: peak spawns in any one window,
+## total drops, and the cap.
+static func budget_stats() -> Dictionary:
+	return {"used_peak": _budget_used_peak, "dropped": _budget_dropped, "max": _budget_max()}
+
 
 static func make_status_motes(color: Color) -> GPUParticles3D:
 	var shared: Dictionary = _status_mote_cache.get(color, {})
@@ -77,10 +141,22 @@ static func _make_particles(color: Color, amount: int, speed: float, lifetime: f
 
 
 ## One-shot burst (hit sparks, death poof, level-up). Auto-frees itself.
+## Issue #307 P1 (§4.3): shares one process material + quad per
+## (color, speed); the burst node itself is still fresh per call.
 static func burst(parent: Node, pos: Vector3, color: Color, amount: int = 14, speed: float = 5.0) -> void:
 	if parent == null or not parent.is_inside_tree():
 		return
-	var p := _make_particles(color, amount, speed, 0.5, true, Vector3(0, -9, 0))
+	if not _budget_allow():
+		return
+	var shared := _burst_shared(color, speed)
+	var p := GPUParticles3D.new()
+	p.amount = amount
+	p.lifetime = 0.5
+	p.one_shot = true
+	p.explosiveness = 0.9
+	p.fixed_fps = 30
+	p.process_material = shared["proc"]
+	p.draw_pass_1 = shared["quad"]
 	parent.add_child(p)
 	p.global_position = pos
 	p.emitting = true
@@ -146,6 +222,9 @@ static func telegraph_ring(parent: Node, pos: Vector3, radius: float, color: Col
 ## Floating combat text. Color scales with damage: white < 15, gold < 40, orange above.
 static func damage_number(parent: Node, pos: Vector3, amount: float) -> void:
 	if parent == null or not parent.is_inside_tree():
+		return
+	# Issue #307 P1 (§4.3): damage numbers share the burst budget.
+	if not _budget_allow():
 		return
 	var label := Label3D.new()
 	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
