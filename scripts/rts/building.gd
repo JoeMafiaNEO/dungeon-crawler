@@ -161,6 +161,13 @@ var _train_t := 0.0
 var _farm_yield_t := 0.0
 var _farm_cycle := 0
 var _farm_ripe := false
+## Issue #308 P2 (§3): the age the Orchard glow renders.
+## Server-side it tracks the manager's faction age at each
+## yield tick; on clients it arrives via sync_farm_glow
+## (age is also derivable from client_sync_resources, but
+## the glow sync carries it so the emission never waits on
+## a resources packet).
+var _farm_glow_age := 0
 ## Issue #297 (F5): research in progress at this unique building
 ## ("" = idle). The manager owns the faction tech state; this is
 ## the building-local timer (one research at a time per building).
@@ -219,6 +226,11 @@ func _ready() -> void:
 		else:
 			rally_point = global_position + Vector3(0, 0, 3.0)
 	_build_visuals()
+	# Issue #308 P2 (§3): drive the initial glow state — the
+	# authored RipeGlow material ships emissive, so an unripe
+	# Hollow must spawn dark and the Orchard at its age energy.
+	if CivData.is_farm_type(building_type):
+		_update_farm_glow()
 	_build_hp_bar()
 	_build_select_ring()
 	_build_sanctuary_ring()
@@ -860,6 +872,11 @@ func _farm_yield_tick() -> void:
 				"food", amount)
 	_farm_cycle += 1
 	_update_farm_glow()
+	# Issue #308 P2 (§3, replication ruled in §8.4): the
+	# ripe/age visual state syncs to clients on cycle change
+	# — before P2 the glow was host/solo-visible only.
+	if multiplayer.is_server():
+		rpc("sync_farm_glow", _farm_ripe, _farm_glow_age)
 
 
 ## Issue #305 F3: villagers currently posted to this farm.
@@ -876,17 +893,78 @@ func _farm_workers() -> Array:
 	return out
 
 
-## Issue #305 F3: ripe-glow. The Hollow glows while its
-## current cycle is the burst one (cycle % 3 == 2): the
-## red root meshes gain a red emission and the billboard
-## sprite (when art exists) tints warm. The Orchard's
-## violet fruit brightens with age. No new nodes — the
-## F1 mesh counts are untouched; materials are per-mesh
-## (_mat builds a fresh StandardMaterial3D per mesh).
+## Issue #305 F3 + #308 P2: ripe-glow. The Hollow glows
+## while its current cycle is the burst one (cycle % 3 == 2);
+## the Orchard's fruit brightens with age. With a 3D model
+## the glow rides the named RipeGlow part's per-instance
+## material (§3: Hollow red Color(1.0,0.15,0.1) energy 0.8
+## while ripe, emission disabled when not ripe; Orchard
+## violet Color(0.55,0.35,0.85) energy [0.2,0.5,0.9] by
+## age — the age visual the billboard lost). Without a
+## model the F3 fallback stays: red/violet primitive meshes
+## pattern-matched by albedo, plus the billboard sprite's
+## warm tint. Server computes ripe/age here; clients apply
+## the synced state via sync_farm_glow (below).
 func _update_farm_glow() -> void:
 	var ripe := building_type == "bloodroot_hollow" \
-		and _farm_cycle % FARM_BURST_RATES.size() == 2
+			and _farm_cycle % FARM_BURST_RATES.size() == 2
 	_farm_ripe = ripe
+	var mgr := _manager()
+	if mgr != null and mgr.has_method("get_age"):
+		_farm_glow_age = clampi(
+			int(mgr.call("get_age", faction)), 0, 2)
+	_apply_farm_glow()
+
+
+## The per-instance materials of the model's named RipeGlow
+## part(s) (§2.5/§3). Materials were duplicated per farm at
+## spawn (P1), so driving emission here never leaks to
+## another farm. Empty when no model / no glow part.
+func _ripe_glow_materials() -> Array:
+	var out: Array = []
+	var model := get_node_or_null("Body/FarmModel")
+	if model == null:
+		return out
+	var stack: Array = [model]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D \
+				and str(n.name).begins_with("RipeGlow"):
+			var mi := n as MeshInstance3D
+			if mi.mesh != null:
+				for s in mi.mesh.get_surface_count():
+					var mat := mi.get_surface_override_material(s)
+					if mat == null:
+						mat = mi.mesh.surface_get_material(s)
+					if mat != null and not out.has(mat):
+						out.append(mat)
+		for c in n.get_children():
+			stack.append(c)
+	return out
+
+
+## Apply _farm_ripe/_farm_glow_age to the visuals. Model
+## path first (named part, no albedo pattern-matching);
+## primitive/sprite fallback only when no glow part exists
+## — with a model the direct Body meshes are the flag's,
+## and a red/violet faction flag must not glow.
+func _apply_farm_glow() -> void:
+	var glow_mats := _ripe_glow_materials()
+	if not glow_mats.is_empty():
+		for mat in glow_mats:
+			var sm := mat as StandardMaterial3D
+			if sm == null:
+				continue
+			if building_type == "bloodroot_hollow":
+				sm.emission_enabled = _farm_ripe
+				sm.emission = Color(1.0, 0.15, 0.1)
+				sm.emission_energy_multiplier = 0.8
+			elif building_type == "aether_orchard":
+				sm.emission_enabled = true
+				sm.emission = Color(0.55, 0.35, 0.85)
+				sm.emission_energy_multiplier = [0.2, 0.5, 0.9][
+					clampi(_farm_glow_age, 0, 2)]
+		return
 	var body = get_node_or_null("Body")
 	if body != null:
 		for ch in body.get_children():
@@ -897,7 +975,7 @@ func _update_farm_glow() -> void:
 				continue
 			var sm := mat as StandardMaterial3D
 			var alb := sm.albedo_color
-			if building_type == "bloodroot_hollow" and ripe \
+			if building_type == "bloodroot_hollow" and _farm_ripe \
 					and alb.r > 0.6 and alb.g < 0.35:
 				sm.emission_enabled = true
 				sm.emission = Color(1.0, 0.15, 0.1)
@@ -906,20 +984,32 @@ func _update_farm_glow() -> void:
 					and alb.r > 0.4 and alb.r < 0.7 \
 					and alb.b > 0.7:
 				# Fruit brightens with age (0.2 / 0.5 / 0.9).
-				var mgr2 := _manager()
-				var age2 := 0
-				if mgr2 != null and mgr2.has_method("get_age"):
-					age2 = int(mgr2.call("get_age", faction))
 				sm.emission_enabled = true
 				sm.emission = Color(0.55, 0.35, 0.85)
 				sm.emission_energy_multiplier = [0.2, 0.5, 0.9][
-					clampi(age2, 0, 2)]
+					clampi(_farm_glow_age, 0, 2)]
 			elif building_type == "bloodroot_hollow":
 				sm.emission_enabled = false
 	var spr = get_node_or_null("Body/BuildingSprite")
 	if spr != null and spr is Sprite3D:
 		(spr as Sprite3D).modulate = Color(1.0, 0.6, 0.5) \
-			if ripe else Color.WHITE
+			if _farm_ripe else Color.WHITE
+
+
+## Issue #308 P2 (§3): ripe/age replication. The server
+## broadcasts on every yield-cycle change (see
+## _farm_yield_tick); clients drive the same emission from
+## the synced state. Server-origin rule as sync_hp: only
+## the server (or the local path, sender 0) may write.
+@rpc("any_peer", "call_local")
+func sync_farm_glow(ripe: bool, age: int) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != NetworkManager.server_peer_id:
+		push_warning("[D7] refused forged farm-glow sync on building %s from peer %d" % [name, sender])
+		return
+	_farm_ripe = ripe
+	_farm_glow_age = clampi(age, 0, 2)
+	_apply_farm_glow()
 
 
 func _spawn_unit(unit_type: String) -> void:
@@ -1599,7 +1689,7 @@ func _build_visuals() -> void:
 			col.position = Vector3(0, 0.8, 0)
 		"bloodroot_hollow":
 			# Issue #308 P1: model -> billboard -> fallback
-			# (chain §5; this farm's model lands in P2).
+			# (chain §5; model shipped in P2).
 			# Shadowed hollow: dark soil mounds, pale
 			# mushrooms, blood-red root clusters, totem.
 			if not _build_farm_model() \
@@ -1629,7 +1719,7 @@ func _build_visuals() -> void:
 			col.position = Vector3(0, 0.9, 0)
 		"aether_orchard":
 			# Issue #308 P1: model -> billboard -> fallback
-			# (chain §5; this farm's model lands in P2).
+			# (chain §5; model shipped in P2).
 			# Slender mana-fruit trees, stone circle.
 			if not _build_farm_model() \
 					and not _build_unique_billboard():
@@ -1666,7 +1756,7 @@ func _build_visuals() -> void:
 			col.position = Vector3(0, 1.3, 0)
 		"granary_engine":
 			# Issue #308 P1: model -> billboard -> fallback
-			# (chain §5; this farm's model lands in P2).
+			# (chain §5; model shipped in P2).
 			# Stone granary, timber mill frame, brass
 			# wheel, irrigation channels.
 			if not _build_farm_model() \

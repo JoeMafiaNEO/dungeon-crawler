@@ -12,3 +12,11 @@
   source but its Google Drive distribution was quota-blocked; Kenney's CC0 kit is equivalent.)
 - `rts/iron_vanguard_legion_fields.glb` — built by the Art Director
   (procedural, build_farm_models.py in the handoff). Original work.
+- `rts/shadow_covenant_bloodroot_hollow.glb` — built by the Art Director
+  (procedural); embeds Kenney Nature Kit `mushroom_tan` (CC0, kenney.nl),
+  recolored.
+- `rts/arcane_dominion_aether_orchard.glb` — built by the Art Director
+  (procedural); embeds Kenney Nature Kit `rock_smallA` (CC0, kenney.nl),
+  recolored.
+- `rts/architect_granary_engine.glb` — built by the Art Director
+  (procedural). Original work.

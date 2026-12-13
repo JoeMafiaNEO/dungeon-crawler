@@ -345,6 +345,7 @@ func _run() -> void:
 	_test_farming_f4_305()
 	_test_farming_f5_305()
 	_test_farm_models_308p1()
+	_test_farm_models_308p2()
 	_test_act2_presence_309()
 	_test_proc_items_284()
 	_test_proc_chains_285()
@@ -10165,8 +10166,8 @@ func _test_farming_f1_305() -> void:
 	# primitives are built (Body holds only the shared
 	# faction flag's 2 meshes). Issue #305 F5 flipped this
 	# pin from the F1 fallback world; issue #308 P1 flips
-	# Legion Fields from its F5 sprite to its 3D model (the
-	# other three farms keep sprites until P2).
+	# Legion Fields from its F5 sprite to its 3D model and
+	# P2 flips the other three — all four farms modeled.
 	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
 	var expect_counts := {"legion_fields": 2, "bloodroot_hollow": 2,
 		"aether_orchard": 2, "granary_engine": 2}
@@ -10194,19 +10195,13 @@ func _test_farming_f1_305() -> void:
 					mesh_count += 1
 				if ch is Sprite3D:
 					has_sprite = true
-		if farm == "legion_fields":
-			# #308 P1: model, not sprite.
-			if mesh_count != expect_counts[farm] or has_sprite \
-					or b.get_node_or_null("Body/FarmModel") == null:
-				visuals_ok = false
-			if not ResourceLoader.exists(
-					"res://assets/models/rts/%s_%s.glb" % [civ_id, farm]):
-				visuals_ok = false
-		else:
-			if mesh_count != expect_counts[farm] or not has_sprite:
-				visuals_ok = false
-			if not ResourceLoader.exists("res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]):
-				visuals_ok = false
+		# #308 P1+P2: model, not sprite, for every farm.
+		if mesh_count != expect_counts[farm] or has_sprite \
+				or b.get_node_or_null("Body/FarmModel") == null:
+			visuals_ok = false
+		if not ResourceLoader.exists(
+				"res://assets/models/rts/%s_%s.glb" % [civ_id, farm]):
+			visuals_ok = false
 		if not is_equal_approx(float(b.get("max_hp")), 4000.0):
 			visuals_ok = false
 	_assert(visuals_ok, "305-F1: each farm renders on its own art, no fallback (ii)")
@@ -10568,24 +10563,19 @@ func _test_farming_f3_305() -> void:
 		"305-F3: Hollow cycle 2 pays 11 again (ii)")
 	_assert(bool(farm.get("_farm_ripe")),
 		"305-F3: Hollow ripe on the burst cycle (ii)")
-	# Issue #305 F5: with art wired, the ripe glow is the
-	# billboard sprite's warm tint (no red fallback meshes
-	# exist under the billboard).
-	var spr = farm.get_node_or_null("Body/BuildingSprite")
-	var glow := spr != null and spr is Sprite3D \
-		and (spr as Sprite3D).modulate == Color(1.0, 0.6, 0.5)
-	_assert(glow,
-		"305-F3: Hollow billboard tints warm while ripe (ii)")
+	# Issue #308 P2: with the model wired, the ripe glow is
+	# red emission on the named RipeGlow material (the F5
+	# billboard warm tint is retired for modeled farms).
+	_assert(_308_glow_is(farm, true, Color(1.0, 0.15, 0.1), 0.8),
+		"305-F3: Hollow RipeGlow emits red while ripe (ii)")
 	food0 = _f3_food(mgr)
 	farm.call("_process", 5.0)
 	_assert(_f3_food(mgr) - food0 == 99,
 		"305-F3: Hollow burst cycle pays 18/s x 1.1 x 5 s = 99 (ii)")
 	_assert(not bool(farm.get("_farm_ripe")),
 		"305-F3: Hollow not ripe after the burst (ii)")
-	var spr_b = farm.get_node_or_null("Body/BuildingSprite")
-	_assert(spr_b != null and spr_b is Sprite3D \
-			and (spr_b as Sprite3D).modulate == Color.WHITE,
-		"305-F3: Hollow billboard tint clears after the burst (ii)")
+	_assert(_308_glow_is(farm, false, Color.BLACK, 0.0),
+		"305-F3: Hollow RipeGlow clears after the burst (ii)")
 	# (iii) Orchard age table 4/6/9 (base) under get_gather_mult:
 	# age 0: 4 x 1.0 x 5 = 20; age 1: 6 x 1.25 x 5 = 37.5 -> 37;
 	# age 2: 9 x 1.5 x 5 = 67.5 -> 67.
@@ -10606,18 +10596,20 @@ func _test_farming_f3_305() -> void:
 	farm.call("_process", 5.0)
 	_assert(_f3_food(mgr) - food0 == 67,
 		"305-F3: Orchard at age 2 pays int(9 x 1.5 x 5) = 67 (iii)")
-	# Issue #305 F5: with art wired there are no fruit
-	# meshes to brighten — the sprite is the Orchard's look,
-	# and the age scaling is pinned by the amounts above.
-	# Assert the billboard is there and no fallback meshes
-	# were built (Body holds only the flag's 2 meshes).
-	var spr3 = farm.get_node_or_null("Body/BuildingSprite")
+	# Issue #308 P2: the Orchard renders its model and the
+	# age visual the billboard lost is back — violet RipeGlow
+	# emission at the age-2 energy after the tick above.
+	# Body holds only the flag's 2 direct meshes besides it.
 	var mesh3 := 0
 	for ch in farm.get_node("Body").get_children():
 		if ch is MeshInstance3D:
 			mesh3 += 1
-	_assert(spr3 != null and spr3 is Sprite3D and mesh3 == 2,
-		"305-F3: Orchard renders on its art, no fallback (iii)")
+	_assert(farm.get_node_or_null("Body/FarmModel") != null
+			and farm.get_node_or_null("Body/BuildingSprite") == null
+			and mesh3 == 2
+			and _308_glow_is(farm, true,
+				Color(0.55, 0.35, 0.85), 0.9),
+		"305-F3: Orchard model + age-2 violet glow, no fallback (iii)")
 	# (iv) Engine steady 7/s.
 	fx = _f3_make_farm("engineer", "granary_engine", 0, 1)
 	mgr = fx["mgr"]
@@ -10947,18 +10939,13 @@ func _test_farming_f5_305() -> void:
 			for ch in body.get_children():
 				if ch is MeshInstance3D:
 					mesh_count += 1
-		if farm == "legion_fields":
-			# #308 P1: the modeled farm — FarmModel node, no
-			# sprite (the other three keep F5 sprites to P2).
-			if spr != null \
-					or b.get_node_or_null("Body/FarmModel") == null:
-				art_ok = false
-		elif spr == null or not (spr is Sprite3D):
+		# #308 P1+P2: every farm modeled — FarmModel node,
+		# no sprite, own .glb on disk.
+		if spr != null \
+				or b.get_node_or_null("Body/FarmModel") == null:
 			art_ok = false
-		elif (spr as Sprite3D).texture == null:
-			art_ok = false
-		elif str((spr as Sprite3D).texture.resource_path) \
-				!= "res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]:
+		elif not ResourceLoader.exists(
+				"res://assets/models/rts/%s_%s.glb" % [civ_id, farm]):
 			art_ok = false
 		if mesh_count != 2:
 			art_ok = false
@@ -45477,8 +45464,8 @@ func _test_building_variant_293() -> void:
 ## while models arrive). Materials duplicate per instance at
 ## spawn (<= 8) so construction dim (§4) and RipeGlow (§3)
 ## never leak across farms; mesh resources stay shared (§6).
-## Only the Legion Fields model ships in P1; the other three
-## farms keep their sprite chain (asserted below).
+## Only the Legion Fields model shipped in P1; P2 shipped
+## the other three (the scope-guard pins below flipped).
 func _308_make_farm(holder: Node, civ_class: String,
 		farm_type: String, farm_name: String):
 	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
@@ -45592,23 +45579,23 @@ func _test_farm_models_308p1() -> void:
 	# ResourceLoader.exists answers from its cache after a
 	# rename (probed first-hand) — so each link is driven by
 	# a farm whose derived path does not exist, which is the
-	# same exists()->false code path. Model miss -> sprite:
-	# the Hollow's model lands in P2, so in P1 it is also
-	# the scope guard (unmodeled farms keep the sprite chain).
+	# same exists()->false code path. Issue #308 P2 shipped
+	# the other three models, so the P1 scope guard flips:
+	# Hollow/Orchard/Granary now render models, no sprite.
 	var hollow = _308_make_farm(holder, "rogue", "bloodroot_hollow",
 		"RTSFarm308P1Hollow")
-	_assert(hollow.get_node_or_null("Body/FarmModel") == null
-		and hollow.get_node_or_null("Body/BuildingSprite") != null,
-		"308-P1: model missing falls back to sprite (ii)")
+	_assert(hollow.get_node_or_null("Body/FarmModel") != null
+		and hollow.get_node_or_null("Body/BuildingSprite") == null,
+		"308-P1: Hollow renders its model since P2 (ii)")
 	var orchard = _308_make_farm(holder, "mage", "aether_orchard",
 		"RTSFarm308P1Orchard")
 	var granary = _308_make_farm(holder, "engineer",
 		"granary_engine", "RTSFarm308P1Granary")
-	_assert(orchard.get_node_or_null("Body/FarmModel") == null
-		and orchard.get_node_or_null("Body/BuildingSprite") != null
-		and granary.get_node_or_null("Body/FarmModel") == null
-		and granary.get_node_or_null("Body/BuildingSprite") != null,
-		"308-P1: unmodeled farms keep the sprite chain (ii)")
+	_assert(orchard.get_node_or_null("Body/FarmModel") != null
+		and orchard.get_node_or_null("Body/BuildingSprite") == null
+		and granary.get_node_or_null("Body/FarmModel") != null
+		and granary.get_node_or_null("Body/BuildingSprite") == null,
+		"308-P1: Orchard/Granary render models since P2 (ii)")
 	# Model + sprite miss -> primitive fallback: a Legion
 	# Fields under the Shadow Covenant civ derives
 	# shadow_covenant_legion_fields paths, neither of which
@@ -45729,6 +45716,243 @@ func _test_farm_models_308p1() -> void:
 	current_scene = prev_scene
 	print("[Playtest] Farm 3D models P1 (issue #308) done.")
 
+
+
+## Issue #308 P2: remaining farm models + RipeGlow emission +
+## ripe/age replication (spec §3/§7). Hollow ripe = red
+## emission Color(1.0,0.15,0.1) energy 0.8 on the named
+## RipeGlow material, disabled when not ripe; Orchard age =
+## violet Color(0.55,0.35,0.85) energy [0.2,0.5,0.9]. The
+## server broadcasts sync_farm_glow(ripe, age) on cycle
+## change; clients drive the same emission (two-peer leg
+## hardware-held — VM-local drives only here).
+func _308_glow_mats(farm: Node) -> Array:
+	var out: Array = []
+	var model = farm.get_node_or_null("Body/FarmModel")
+	if model == null:
+		return out
+	var stack: Array = [model]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D \
+				and str(n.name).begins_with("RipeGlow"):
+			var mi := n as MeshInstance3D
+			if mi.mesh != null:
+				for s in mi.mesh.get_surface_count():
+					var mat = mi.get_surface_override_material(s)
+					if mat == null:
+						mat = mi.mesh.surface_get_material(s)
+					if mat != null and not out.has(mat):
+						out.append(mat)
+		for c in n.get_children():
+			stack.append(c)
+	return out
+
+
+func _308_glow_is(farm: Node, enabled: bool, color: Color,
+		energy: float) -> bool:
+	var mats := _308_glow_mats(farm)
+	if mats.is_empty():
+		return false
+	for mat in mats:
+		var sm := mat as StandardMaterial3D
+		if sm == null or sm.emission_enabled != enabled:
+			return false
+		if enabled and (not sm.emission.is_equal_approx(color)
+				or not is_equal_approx(
+					sm.emission_energy_multiplier, energy)):
+			return false
+	return true
+
+
+func _test_farm_models_308p2() -> void:
+	print("[Playtest] Farm 3D models P2 (issue #308)...")
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_manager"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS308P2Holder"
+	root.add_child(holder)
+	current_scene = holder
+	# (i) All four farms render their OWN model (path derived
+	# from civ+type), no sprite beside it.
+	var farm_of := {"iron_vanguard": ["warrior", "legion_fields"],
+		"shadow_covenant": ["rogue", "bloodroot_hollow"],
+		"arcane_dominion": ["mage", "aether_orchard"],
+		"architect": ["engineer", "granary_engine"]}
+	var farms := {}
+	var own_ok := true
+	for civ_id in farm_of:
+		var cls: String = farm_of[civ_id][0]
+		var ftype: String = farm_of[civ_id][1]
+		var f = _308_make_farm(holder, cls, ftype,
+			"RTSFarm308P2_%s" % ftype)
+		farms[ftype] = f
+		if f.get_node_or_null("Body/FarmModel") == null \
+				or f.get_node_or_null("Body/BuildingSprite") != null \
+				or not ResourceLoader.exists(
+					"res://assets/models/rts/%s_%s.glb"
+					% [civ_id, ftype]):
+			own_ok = false
+	_assert(own_ok,
+		"308-P2: all four farms render their own model (i)")
+	var src_text := FileAccess.get_file_as_string(
+		"res://assets/models/SOURCES.md")
+	var src_ok := true
+	for civ_id in farm_of:
+		if not src_text.contains("%s_%s.glb"
+				% [civ_id, farm_of[civ_id][1]]):
+			src_ok = false
+	_assert(src_ok,
+		"308-P2: SOURCES.md records all four farm models (i)")
+	# Contract bounds (§2.3/§2.4) for the three P2 models.
+	var bounds_of := {"bloodroot_hollow": Vector2(4.0, 3.2),
+		"aether_orchard": Vector2(4.0, 3.0),
+		"granary_engine": Vector2(3.6, 3.0)}
+	var bounds_ok := true
+	for ftype in bounds_of:
+		var f = farms[ftype]
+		var model = f.get_node_or_null("Body/FarmModel")
+		if model == null:
+			bounds_ok = false
+			continue
+		var b := _308_model_bounds(f, model)
+		var surf := 0
+		for mi in _308_model_meshes(model):
+			if mi.mesh != null:
+				surf += mi.mesh.get_surface_count()
+		if b.size.x > bounds_of[ftype].x + 0.01 \
+				or b.size.z > bounds_of[ftype].y + 0.01 \
+				or b.size.y > 3.2 + 0.01 \
+				or absf(b.position.y) > 0.01 \
+				or _308_model_meshes(model).size() > 6 \
+				or surf > 8 or surf < 1:
+			bounds_ok = false
+	_assert(bounds_ok,
+		"308-P2: P2 models inside footprint/height/mesh bounds (i)")
+	# Named parts the code drives (§2.5).
+	var named_ok := true
+	if farms["bloodroot_hollow"].get_node_or_null(
+			"Body/FarmModel/RipeGlow") == null:
+		named_ok = false
+	if farms["aether_orchard"].get_node_or_null(
+			"Body/FarmModel/RipeGlow") == null:
+		named_ok = false
+	if farms["granary_engine"].get_node_or_null(
+			"Body/FarmModel/Waterwheel") == null:
+		named_ok = false
+	_assert(named_ok,
+		"308-P2: RipeGlow/Waterwheel named parts present (i)")
+	# (ii) Hollow ripe drives red emission on RipeGlow and
+	# clears after the burst. Spawn state is unripe: the
+	# authored emissive must be driven off.
+	var hollow = farms["bloodroot_hollow"]
+	_assert(_308_glow_is(hollow, false, Color.BLACK, 0.0)
+			and not bool(hollow.get("_farm_ripe")),
+		"308-P2: Hollow spawns unripe, RipeGlow emission off (ii)")
+	hollow.set("_farm_cycle", 2)
+	hollow.call("_update_farm_glow")
+	_assert(bool(hollow.get("_farm_ripe"))
+			and _308_glow_is(hollow, true,
+				Color(1.0, 0.15, 0.1), 0.8),
+		"308-P2: Hollow ripe = red RipeGlow emission 0.8 (ii)")
+	hollow.set("_farm_cycle", 3)
+	hollow.call("_update_farm_glow")
+	_assert(not bool(hollow.get("_farm_ripe"))
+			and _308_glow_is(hollow, false, Color.BLACK, 0.0),
+		"308-P2: Hollow glow clears after the burst (ii)")
+	# (v) One Hollow ripe does not light a second Hollow
+	# (per-instance glow material, §3/§6).
+	var hollow2 = _308_make_farm(holder, "rogue",
+		"bloodroot_hollow", "RTSFarm308P2Hollow2")
+	hollow.set("_farm_cycle", 2)
+	hollow.call("_update_farm_glow")
+	var mats1 := _308_glow_mats(hollow)
+	var mats2 := _308_glow_mats(hollow2)
+	var leak_free := not mats1.is_empty() \
+		and not mats2.is_empty() \
+		and _308_glow_is(hollow, true, Color(1.0, 0.15, 0.1), 0.8) \
+		and _308_glow_is(hollow2, false, Color.BLACK, 0.0)
+	for m in mats1:
+		if mats2.has(m):
+			leak_free = false
+	_assert(leak_free,
+		"308-P2: ripe Hollow does not light a second Hollow (v)")
+	# (vi) Replication, client-side drive: the synced ripe
+	# state arriving drives the same emission. Guarded so a
+	# missing RPC is a designed red-before failure.
+	var client = _308_make_farm(holder, "rogue",
+		"bloodroot_hollow", "RTSFarm308P2Client")
+	var has_sync: bool = client.has_method("sync_farm_glow")
+	if has_sync:
+		client.call("sync_farm_glow", true, 0)
+	_assert(has_sync and bool(client.get("_farm_ripe"))
+			and _308_glow_is(client, true,
+				Color(1.0, 0.15, 0.1), 0.8),
+		"308-P2: synced ripe state lights client RipeGlow (vi)")
+	if has_sync:
+		client.call("sync_farm_glow", false, 0)
+	_assert(has_sync and not bool(client.get("_farm_ripe"))
+			and _308_glow_is(client, false, Color.BLACK, 0.0),
+		"308-P2: synced unripe state clears client RipeGlow (vi)")
+	var client_orchard = _308_make_farm(holder, "mage",
+		"aether_orchard", "RTSFarm308P2ClientOrchard")
+	if client_orchard.has_method("sync_farm_glow"):
+		client_orchard.call("sync_farm_glow", false, 2)
+	_assert(client_orchard.has_method("sync_farm_glow")
+			and _308_glow_is(client_orchard, true,
+				Color(0.55, 0.35, 0.85), 0.9),
+		"308-P2: synced Orchard age drives violet 0.9 (vi)")
+	var building_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/building.gd")
+	_assert(building_src.contains("rpc(\"sync_farm_glow\"")
+			and building_src.contains("func sync_farm_glow"),
+		"308-P2: server broadcasts sync_farm_glow on cycle (vi)")
+	holder.free()
+	# (iii) Orchard age drives violet emission by age,
+	# through the real staffed yield tick + manager age.
+	var fx := _f3_make_farm("mage", "aether_orchard", 0, 1)
+	var orchard = fx["farm"]
+	orchard.call("_process", 5.0)
+	_assert(_308_glow_is(orchard, true,
+			Color(0.55, 0.35, 0.85), 0.2),
+		"308-P2: Orchard age 0 violet emission 0.2 (iii)")
+	_f3_set_age(fx["mgr"], 1)
+	orchard.call("_process", 5.0)
+	_assert(_308_glow_is(orchard, true,
+			Color(0.55, 0.35, 0.85), 0.5),
+		"308-P2: Orchard age 1 violet emission 0.5 (iii)")
+	_f3_set_age(fx["mgr"], 2)
+	orchard.call("_process", 5.0)
+	_assert(_308_glow_is(orchard, true,
+			Color(0.55, 0.35, 0.85), 0.9),
+		"308-P2: Orchard age 2 violet emission 0.9 (iii)")
+	current_scene = fx["prev_scene"]
+	# (iv) An unstaffed Hollow's glow freezes: the cycle
+	# does not advance without workers, ripe or not.
+	fx = _f3_make_farm("rogue", "bloodroot_hollow", 0, 0)
+	var idle_hollow = fx["farm"]
+	idle_hollow.set("_farm_cycle", 2)
+	idle_hollow.call("_update_farm_glow")
+	for i in 3:
+		idle_hollow.call("_process", 5.0)
+	_assert(int(idle_hollow.get("_farm_cycle")) == 2
+			and bool(idle_hollow.get("_farm_ripe"))
+			and _308_glow_is(idle_hollow, true,
+				Color(1.0, 0.15, 0.1), 0.8),
+		"308-P2: unstaffed ripe Hollow glow freezes (iv)")
+	idle_hollow.set("_farm_cycle", 1)
+	idle_hollow.call("_update_farm_glow")
+	for i in 3:
+		idle_hollow.call("_process", 5.0)
+	_assert(int(idle_hollow.get("_farm_cycle")) == 1
+			and not bool(idle_hollow.get("_farm_ripe"))
+			and _308_glow_is(idle_hollow, false, Color.BLACK, 0.0),
+		"308-P2: unstaffed unripe Hollow never ripens (iv)")
+	current_scene = prev_scene
+	print("[Playtest] Farm 3D models P2 (issue #308) done.")
 
 
 func _test_act2_presence_309() -> void:
