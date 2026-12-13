@@ -344,6 +344,7 @@ func _run() -> void:
 	_test_farming_f3_305()
 	_test_farming_f4_305()
 	_test_farming_f5_305()
+	_test_farm_models_308p1()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -10159,11 +10160,12 @@ func _test_farming_f1_305() -> void:
 			if int(c.get(k, 0)) != int(costs[farm][k]):
 				map_ok = false
 	_assert(map_ok, "305-F1: FARM_BUILDINGS map, owner gate, costs (i)")
-	# (ii) Each farm renders its OWN art: the billboard hook
-	# finds the F5 sprite, the Sprite3D is present, and no
-	# fallback primitives are built (Body holds only the
-	# shared faction flag's 2 meshes). Issue #305 F5 flipped
-	# this pin from the F1 fallback world.
+	# (ii) Each farm renders its OWN art and no fallback
+	# primitives are built (Body holds only the shared
+	# faction flag's 2 meshes). Issue #305 F5 flipped this
+	# pin from the F1 fallback world; issue #308 P1 flips
+	# Legion Fields from its F5 sprite to its 3D model (the
+	# other three farms keep sprites until P2).
 	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
 	var expect_counts := {"legion_fields": 2, "bloodroot_hollow": 2,
 		"aether_orchard": 2, "granary_engine": 2}
@@ -10191,10 +10193,19 @@ func _test_farming_f1_305() -> void:
 					mesh_count += 1
 				if ch is Sprite3D:
 					has_sprite = true
-		if mesh_count != expect_counts[farm] or not has_sprite:
-			visuals_ok = false
-		if not ResourceLoader.exists("res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]):
-			visuals_ok = false
+		if farm == "legion_fields":
+			# #308 P1: model, not sprite.
+			if mesh_count != expect_counts[farm] or has_sprite \
+					or b.get_node_or_null("Body/FarmModel") == null:
+				visuals_ok = false
+			if not ResourceLoader.exists(
+					"res://assets/models/rts/%s_%s.glb" % [civ_id, farm]):
+				visuals_ok = false
+		else:
+			if mesh_count != expect_counts[farm] or not has_sprite:
+				visuals_ok = false
+			if not ResourceLoader.exists("res://assets/sprites/rts/%s_%s.png" % [civ_id, farm]):
+				visuals_ok = false
 		if not is_equal_approx(float(b.get("max_hp")), 4000.0):
 			visuals_ok = false
 	_assert(visuals_ok, "305-F1: each farm renders on its own art, no fallback (ii)")
@@ -10935,7 +10946,13 @@ func _test_farming_f5_305() -> void:
 			for ch in body.get_children():
 				if ch is MeshInstance3D:
 					mesh_count += 1
-		if spr == null or not (spr is Sprite3D):
+		if farm == "legion_fields":
+			# #308 P1: the modeled farm — FarmModel node, no
+			# sprite (the other three keep F5 sprites to P2).
+			if spr != null \
+					or b.get_node_or_null("Body/FarmModel") == null:
+				art_ok = false
+		elif spr == null or not (spr is Sprite3D):
 			art_ok = false
 		elif (spr as Sprite3D).texture == null:
 			art_ok = false
@@ -45449,3 +45466,264 @@ func _test_building_variant_293() -> void:
 	_assert(mob_src.contains("drop_theme"),
 		"293(viii): the drop ctx carries the variant identity")
 	print("[Playtest] Building variant weighting (issue #293) done.")
+
+
+## Issue #308 P1: farm 3D model route, proven on Legion Fields
+## (spec §7). The loader derives
+## res://assets/models/rts/<civ_id>_<building_type>.glb, loads
+## once via a static cache, instantiates per farm under Body;
+## chain is model -> sprite -> primitives (§5, sprite stays
+## while models arrive). Materials duplicate per instance at
+## spawn (<= 8) so construction dim (§4) and RipeGlow (§3)
+## never leak across farms; mesh resources stay shared (§6).
+## Only the Legion Fields model ships in P1; the other three
+## farms keep their sprite chain (asserted below).
+func _308_make_farm(holder: Node, civ_class: String,
+		farm_type: String, farm_name: String):
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var b = BuildingScript.new()
+	b.name = farm_name
+	# Type + civ BEFORE add_child: _ready builds visuals once.
+	b.set("building_type", farm_type)
+	b.set("civ", CivDataScript.call("for_class", civ_class))
+	b.set("faction", 0)
+	holder.add_child(b)
+	b.call("setup", 0, farm_type,
+		CivDataScript.call("for_class", civ_class))
+	return b
+
+
+func _308_model_meshes(model: Node) -> Array:
+	var out: Array = []
+	var stack: Array = [model]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D:
+			out.append(n)
+		for c in n.get_children():
+			stack.append(c)
+	return out
+
+
+func _308_model_materials(model: Node) -> Array:
+	var out: Array = []
+	for mi in _308_model_meshes(model):
+		if mi.mesh == null:
+			continue
+		for s in mi.mesh.get_surface_count():
+			var mat = mi.get_surface_override_material(s)
+			if mat != null and not out.has(mat):
+				out.append(mat)
+	return out
+
+
+## Model bounds in farm-local space (origin footprint-center,
+## base y=0 by contract §2.2).
+func _308_model_bounds(farm: Node, model: Node) -> AABB:
+	var bounds := AABB()
+	var first := true
+	var inv: Transform3D = (farm as Node3D).global_transform.affine_inverse()
+	for mi in _308_model_meshes(model):
+		var local: AABB = inv * (mi as Node3D).global_transform * mi.get_aabb()
+		if first:
+			bounds = local
+			first = false
+		else:
+			bounds = bounds.merge(local)
+	return bounds
+
+
+func _test_farm_models_308p1() -> void:
+	print("[Playtest] Farm 3D models P1 (issue #308)...")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS308P1Holder"
+	root.add_child(holder)
+	current_scene = holder
+	# (i) The proven farm renders its model: named FarmModel
+	# node under Body, no BuildingSprite, no fallback
+	# primitives (direct Body meshes are the flag's 2 only).
+	var farm = _308_make_farm(holder, "warrior", "legion_fields",
+		"RTSFarm308P1")
+	var body = farm.get_node_or_null("Body")
+	var model = farm.get_node_or_null("Body/FarmModel")
+	var direct_meshes := 0
+	if body != null:
+		for ch in body.get_children():
+			if ch is MeshInstance3D:
+				direct_meshes += 1
+	_assert(model != null and model is Node3D,
+		"308-P1: Legion Fields renders its FarmModel node (i)")
+	_assert(farm.get_node_or_null("Body/BuildingSprite") == null,
+		"308-P1: no BuildingSprite beside the model (i)")
+	_assert(direct_meshes == 2 and model != null
+		and _308_model_meshes(model).size() >= 1,
+		"308-P1: flag meshes only besides the model (i)")
+	# Contract bounds (§2.3/§2.4) measured on the loaded model:
+	# footprint inside 4.4x3.4, base on y=0, height <= 3.2,
+	# <= 6 mesh nodes, <= 8 surfaces.
+	var bounds := AABB()
+	var surf_count := 0
+	if model != null:
+		bounds = _308_model_bounds(farm, model)
+		for mi in _308_model_meshes(model):
+			if mi.mesh != null:
+				surf_count += mi.mesh.get_surface_count()
+	_assert(model != null and bounds.size.x <= 4.4 + 0.01
+		and bounds.size.z <= 3.4 + 0.01
+		and bounds.size.y <= 3.2 + 0.01
+		and absf(bounds.position.y) <= 0.01,
+		"308-P1: model inside footprint/height bounds, base y=0 (i)")
+	_assert(model != null and _308_model_meshes(model).size() <= 6
+		and surf_count <= 8 and surf_count >= 1,
+		"308-P1: model within mesh/surface bounds (i)")
+	# SOURCES.md entry (§2.1): no model lands unrecorded.
+	var src_text := FileAccess.get_file_as_string(
+		"res://assets/models/SOURCES.md")
+	_assert(src_text.contains("iron_vanguard_legion_fields.glb"),
+		"308-P1: SOURCES.md records the Legion Fields model (i)")
+	# (ii) Fallback chain (§5), driven by path misses: the
+	# spec's rename-away form cannot work in-process —
+	# ResourceLoader.exists answers from its cache after a
+	# rename (probed first-hand) — so each link is driven by
+	# a farm whose derived path does not exist, which is the
+	# same exists()->false code path. Model miss -> sprite:
+	# the Hollow's model lands in P2, so in P1 it is also
+	# the scope guard (unmodeled farms keep the sprite chain).
+	var hollow = _308_make_farm(holder, "rogue", "bloodroot_hollow",
+		"RTSFarm308P1Hollow")
+	_assert(hollow.get_node_or_null("Body/FarmModel") == null
+		and hollow.get_node_or_null("Body/BuildingSprite") != null,
+		"308-P1: model missing falls back to sprite (ii)")
+	var orchard = _308_make_farm(holder, "mage", "aether_orchard",
+		"RTSFarm308P1Orchard")
+	var granary = _308_make_farm(holder, "engineer",
+		"granary_engine", "RTSFarm308P1Granary")
+	_assert(orchard.get_node_or_null("Body/FarmModel") == null
+		and orchard.get_node_or_null("Body/BuildingSprite") != null
+		and granary.get_node_or_null("Body/FarmModel") == null
+		and granary.get_node_or_null("Body/BuildingSprite") != null,
+		"308-P1: unmodeled farms keep the sprite chain (ii)")
+	# Model + sprite miss -> primitive fallback: a Legion
+	# Fields under the Shadow Covenant civ derives
+	# shadow_covenant_legion_fields paths, neither of which
+	# exists, so the branch builds its primitives.
+	var farm_prim = _308_make_farm(holder, "rogue", "legion_fields",
+		"RTSFarm308P1Prim")
+	var prim_meshes := 0
+	var prim_body = farm_prim.get_node_or_null("Body")
+	if prim_body != null:
+		for ch in prim_body.get_children():
+			if ch is MeshInstance3D:
+				prim_meshes += 1
+	_assert(farm_prim.get_node_or_null("Body/FarmModel") == null
+		and farm_prim.get_node_or_null("Body/BuildingSprite") == null
+		and prim_meshes > 2,
+		"308-P1: model+sprite missing builds primitives (ii)")
+	# (iii) Under construction the model dims (alpha 0.55 on
+	# its materials) and restores on completion (§4).
+	var farm_dim = _308_make_farm(holder, "warrior", "legion_fields",
+		"RTSFarm308P1Dim")
+	var dim_model = farm_dim.get_node_or_null("Body/FarmModel")
+	var dim_mats: Array = []
+	if dim_model != null:
+		dim_mats = _308_model_materials(dim_model)
+	var orig_alpha: Array = []
+	for mat in dim_mats:
+		orig_alpha.append((mat as StandardMaterial3D).albedo_color.a)
+	farm_dim.call("start_construction")
+	var dim_ok := dim_model != null and dim_mats.size() >= 1
+	for mat in dim_mats:
+		var sm := mat as StandardMaterial3D
+		if not is_equal_approx(sm.albedo_color.a, 0.55) \
+				or sm.transparency \
+				!= BaseMaterial3D.TRANSPARENCY_ALPHA:
+			dim_ok = false
+	_assert(dim_ok,
+		"308-P1: construction dims model materials to 0.55 (iii)")
+	farm_dim.call("add_build_work", 100.0)
+	var restore_ok := dim_model != null \
+		and not bool(farm_dim.get("under_construction"))
+	for i in dim_mats.size():
+		var sm2 := dim_mats[i] as StandardMaterial3D
+		if not is_equal_approx(sm2.albedo_color.a, orig_alpha[i]) \
+				or sm2.transparency \
+				!= BaseMaterial3D.TRANSPARENCY_DISABLED:
+			restore_ok = false
+	_assert(restore_ok,
+		"308-P1: completion restores model materials (iii)")
+	# (iv) Destroyed hides the model with Body (§4).
+	var farm_dead = _308_make_farm(holder, "warrior", "legion_fields",
+		"RTSFarm308P1Dead")
+	var dead_model = farm_dead.get_node_or_null("Body/FarmModel")
+	farm_dead.call("destroy_fx")
+	_assert(dead_model != null
+		and not (dead_model as Node3D).is_visible_in_tree()
+		and not (farm_dead.get_node("Body") as Node3D).visible,
+		"308-P1: destroyed hides the model with Body (iv)")
+	# (v) Two instances share the mesh resource (identical,
+	# not a copy) while materials are per-instance (§6) — the
+	# RipeGlow/dim duplication route.
+	var farm_a = _308_make_farm(holder, "warrior", "legion_fields",
+		"RTSFarm308P1A")
+	var farm_b = _308_make_farm(holder, "warrior", "legion_fields",
+		"RTSFarm308P1B")
+	var model_a = farm_a.get_node_or_null("Body/FarmModel")
+	var model_b = farm_b.get_node_or_null("Body/FarmModel")
+	var share_ok := false
+	var mats_own := false
+	if model_a != null and model_b != null:
+		var meshes_a := _308_model_meshes(model_a)
+		var meshes_b := _308_model_meshes(model_b)
+		if meshes_a.size() >= 1 and meshes_b.size() >= 1:
+			share_ok = meshes_a[0].mesh == meshes_b[0].mesh
+		var mats_a := _308_model_materials(model_a)
+		var mats_b := _308_model_materials(model_b)
+		mats_own = mats_a.size() >= 1 and mats_b.size() >= 1
+		for ma in mats_a:
+			if mats_b.has(ma):
+				mats_own = false
+	_assert(share_ok,
+		"308-P1: two farms share the mesh resource (v)")
+	_assert(mats_own,
+		"308-P1: model materials duplicated per instance (v)")
+	# Dimming one farm must not dim the other (the shared-
+	# material leak §4/§6 exists to prevent).
+	var b_alphas: Array = []
+	if model_b != null:
+		for mat in _308_model_materials(model_b):
+			b_alphas.append(
+				(mat as StandardMaterial3D).albedo_color.a)
+	farm_a.call("start_construction")
+	var leak_ok := model_b != null and b_alphas.size() >= 1
+	var b_mats: Array = []
+	if model_b != null:
+		b_mats = _308_model_materials(model_b)
+	for i in b_mats.size():
+		if not is_equal_approx(
+				(b_mats[i] as StandardMaterial3D).albedo_color.a,
+				b_alphas[i]):
+			leak_ok = false
+	_assert(leak_ok,
+		"308-P1: dim does not leak across farm instances (v)")
+	# (vi) Flag/HP/name do not intersect the model: heights
+	# asserted against the model's measured bounds. Flag pole
+	# base top_y = 3.6 (default), HP bar 3.8, name 4.4.
+	var top := bounds.position.y + bounds.size.y
+	var hp_bar = farm.get_node_or_null("HealthBar")
+	var name_y := -1.0
+	for ch in farm.get_children():
+		if ch is Label3D:
+			name_y = (ch as Node3D).position.y
+	_assert(model != null and top < 3.6,
+		"308-P1: model top clears the flag base (vi)")
+	_assert(hp_bar != null and (hp_bar as Node3D).position.y > top
+		and name_y > top,
+		"308-P1: HP bar and name clear the model (vi)")
+	holder.free()
+	current_scene = prev_scene
+	print("[Playtest] Farm 3D models P1 (issue #308) done.")

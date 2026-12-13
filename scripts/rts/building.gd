@@ -1191,6 +1191,71 @@ func _build_unique_billboard() -> bool:
 	return true
 
 
+## Issue #308 P1: farm 3D model route (spec §2/§5/§6). The
+## path mirrors the billboard hook exactly —
+## <civ_id>_<building_type>.glb under assets/models/rts/ — so
+## no registry table is needed. Each .glb loads once via a
+## static cache (the PropBuilder pattern) and instantiates
+## per farm under Body; mesh resources stay shared across
+## instances. Materials duplicate per farm instance at spawn
+## (<= 8 by contract) so construction dim (§4) and the
+## RipeGlow emission (§3) never leak across farms. The model
+## is authored to the contract (footprint-center origin, base
+## y=0, front +Z, meter scale): no offset, no runtime rescale.
+## Returns true when the model was built; the caller then
+## skips sprite and primitives (chain: model -> sprite ->
+## primitives, §5).
+static var _farm_model_cache: Dictionary = {}
+
+
+func _build_farm_model() -> bool:
+	if civ == null:
+		return false
+	var model_path := "res://assets/models/rts/%s_%s.glb" \
+		% [civ.civ_id, building_type]
+	if not ResourceLoader.exists(model_path):
+		return false
+	var scene: PackedScene = _farm_model_cache.get(model_path)
+	if scene == null:
+		scene = load(model_path) as PackedScene
+		if scene == null:
+			return false
+		_farm_model_cache[model_path] = scene
+	var model := scene.instantiate() as Node3D
+	if model == null:
+		return false
+	model.name = "FarmModel"
+	_body_root.add_child(model)
+	_duplicate_model_materials(model)
+	return true
+
+
+## Per-instance material duplication for a farm model (§4/§6):
+## every surface material is duplicated once per farm (a
+## material shared by several surfaces stays shared within
+## the instance) and set as the surface override. The mesh
+## resources themselves are never duplicated.
+func _duplicate_model_materials(model: Node) -> void:
+	var dupes: Dictionary = {}
+	var stack: Array = [model]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D:
+			var mi := n as MeshInstance3D
+			if mi.mesh != null:
+				for s in mi.mesh.get_surface_count():
+					var mat := mi.get_surface_override_material(s)
+					if mat == null:
+						mat = mi.mesh.surface_get_material(s)
+					if mat == null:
+						continue
+					if not dupes.has(mat):
+						dupes[mat] = mat.duplicate()
+					mi.set_surface_override_material(s, dupes[mat])
+		for c in n.get_children():
+			stack.append(c)
+
+
 func _build_visuals() -> void:
 	_body_root = Node3D.new()
 	_body_root.name = "Body"
@@ -1516,11 +1581,12 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.2, 2.6, 3.0)
 			col.position = Vector3(0, 1.3, 0)
 		"legion_fields":
-			# Issue #305 F1: cut-sprite billboard replaces the
-			# primitives when the texture exists; the primitives
-			# below are the fallback. Fenced plot, straight
-			# furrows, granary hut, wheat sheaves.
-			if not _build_unique_billboard():
+			# Issue #308 P1: 3D model first, then the F1
+			# cut-sprite billboard, then primitives (chain
+			# §5). Fenced plot, straight furrows, granary
+			# hut, wheat sheaves.
+			if not _build_farm_model() \
+					and not _build_unique_billboard():
 				_box(_body_root, Vector3(4.4, 0.25, 3.4), Vector3(0, 0.12, 0), Color(0.35, 0.25, 0.12))
 				for fz in [-1.2, -0.4, 0.4, 1.2]:
 					_box(_body_root, Vector3(4.0, 0.12, 0.3), Vector3(0, 0.3, fz), Color(0.75, 0.6, 0.25))
@@ -1532,10 +1598,12 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.4, 1.6, 3.4)
 			col.position = Vector3(0, 0.8, 0)
 		"bloodroot_hollow":
-			# Issue #305 F1: billboard + fallback. Shadowed
-			# hollow: dark soil mounds, pale mushrooms,
-			# blood-red root clusters, crooked totem.
-			if not _build_unique_billboard():
+			# Issue #308 P1: model -> billboard -> fallback
+			# (chain §5; this farm's model lands in P2).
+			# Shadowed hollow: dark soil mounds, pale
+			# mushrooms, blood-red root clusters, totem.
+			if not _build_farm_model() \
+					and not _build_unique_billboard():
 				_box(_body_root, Vector3(4.0, 0.3, 3.2), Vector3(0, 0.15, 0), Color(0.12, 0.08, 0.14))
 				for mx in [-1.4, 0.0, 1.4]:
 					var mound := MeshInstance3D.new()
@@ -1560,9 +1628,11 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.0, 1.8, 3.2)
 			col.position = Vector3(0, 0.9, 0)
 		"aether_orchard":
-			# Issue #305 F1: billboard + fallback. Slender
-			# mana-fruit trees with glowing fruit, stone circle.
-			if not _build_unique_billboard():
+			# Issue #308 P1: model -> billboard -> fallback
+			# (chain §5; this farm's model lands in P2).
+			# Slender mana-fruit trees, stone circle.
+			if not _build_farm_model() \
+					and not _build_unique_billboard():
 				var ring := MeshInstance3D.new()
 				var rm := CylinderMesh.new()
 				rm.top_radius = 2.0
@@ -1595,10 +1665,12 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.0, 2.6, 3.0)
 			col.position = Vector3(0, 1.3, 0)
 		"granary_engine":
-			# Issue #305 F1: billboard + fallback. Stone
-			# granary, timber mill frame, brass wheel,
-			# irrigation channels.
-			if not _build_unique_billboard():
+			# Issue #308 P1: model -> billboard -> fallback
+			# (chain §5; this farm's model lands in P2).
+			# Stone granary, timber mill frame, brass
+			# wheel, irrigation channels.
+			if not _build_farm_model() \
+					and not _build_unique_billboard():
 				_box(_body_root, Vector3(3.2, 2.0, 2.6), Vector3(0, 1.0, 0), stone)
 				_box(_body_root, Vector3(3.6, 0.25, 3.0), Vector3(0, 2.1, 0), Color(0.55, 0.38, 0.14))
 				_box(_body_root, Vector3(0.2, 2.2, 2.8), Vector3(1.7, 1.1, 0), wood.lightened(0.1))
@@ -1874,6 +1946,11 @@ var _orig_albedos: Dictionary = {}
 
 ## Dim (or restore) all meshes under Body while under construction.
 ## Node3D has no modulate, so we fade each mesh's own material instead.
+## Issue #308 P1 (§4): the walk also drives per-surface override
+## materials, so an imported farm model dims like the primitives
+## (its materials are duplicated per instance at spawn, so the
+## dim never leaks to another farm). Original albedos are keyed
+## by material, since one model mesh carries several surfaces.
 func _set_construction_dim(dim: bool) -> void:
 	var body := get_node_or_null("Body")
 	if body == null:
@@ -1882,23 +1959,39 @@ func _set_construction_dim(dim: bool) -> void:
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
 		if n is MeshInstance3D:
-			var mat := (n as MeshInstance3D).material_override as StandardMaterial3D
-			if mat != null:
+			for mat in _dim_materials_of(n as MeshInstance3D):
 				if dim:
-					if not _orig_albedos.has(n):
-						_orig_albedos[n] = mat.albedo_color
+					if not _orig_albedos.has(mat):
+						_orig_albedos[mat] = mat.albedo_color
 					var c: Color = mat.albedo_color
 					c.a = 0.55
 					mat.albedo_color = c
 					mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 				else:
-					if _orig_albedos.has(n):
-						mat.albedo_color = _orig_albedos[n]
+					if _orig_albedos.has(mat):
+						mat.albedo_color = _orig_albedos[mat]
 					mat.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
 		for c in n.get_children():
 			stack.append(c)
 	if not dim:
 		_orig_albedos.clear()
+
+
+## Materials the construction dim drives on one mesh: the
+## material_override (primitives, flag) plus any per-surface
+## override materials (imported farm models, §4).
+func _dim_materials_of(mi: MeshInstance3D) -> Array:
+	var mats: Array = []
+	var over := mi.material_override as StandardMaterial3D
+	if over != null:
+		mats.append(over)
+	if mi.mesh != null:
+		for s in mi.mesh.get_surface_count():
+			var sm := mi.get_surface_override_material(s) \
+				as StandardMaterial3D
+			if sm != null and not mats.has(sm):
+				mats.append(sm)
+	return mats
 
 
 @rpc("any_peer", "call_local")

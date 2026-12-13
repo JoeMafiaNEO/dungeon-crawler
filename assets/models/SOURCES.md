@@ -10,3 +10,5 @@
 - `kenney/nature/` — Kenney Nature Kit by Kenney (kenney.nl). CC0.
   Trees, rocks, fence, grass, mushrooms. (Quaternius Ultimate Nature Pack was the requested
   source but its Google Drive distribution was quota-blocked; Kenney's CC0 kit is equivalent.)
+- `rts/iron_vanguard_legion_fields.glb` — built by the Art Director
+  (procedural, build_farm_models.py in the handoff). Original work.
