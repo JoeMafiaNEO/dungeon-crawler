@@ -168,6 +168,19 @@ var _farm_ripe := false
 ## the glow sync carries it so the emission never waits on
 ## a resources packet).
 var _farm_glow_age := 0
+## Issue #308 P3 (§2.6): code-driven farm motion on the
+## model's named subnodes — the Granary Engine's Waterwheel
+## (pivot at the axle, single rotation.x increment) and the
+## Aether Orchard's Canopy* (pivot at each trunk top, sway
+## around the authored base rotation). Presentation only, no
+## replication: each peer plays its own clock, so farms keep
+## _process on clients (the monastery ring pattern). Paused
+## under construction and once destroyed; the nodes are
+## children of Body, so they free with the building.
+var _motion_wheel: Node3D = null
+var _motion_canopies: Array = []
+var _motion_canopy_base: Array = []
+var _motion_t := 0.0
 ## Issue #297 (F5): research in progress at this unique building
 ## ("" = idle). The manager owns the faction tech state; this is
 ## the building-local timer (one research at a time per building).
@@ -203,6 +216,12 @@ func setup(p_faction: int, p_type: String, p_civ: CivData) -> void:
 			_build_sanctuary_ring()
 			if not multiplayer.is_server():
 				set_process(true)
+	if CivData.is_farm_type(p_type) and is_inside_tree() \
+			and not multiplayer.is_server():
+		# Issue #308 P3 (§2.6): farm motion is presentation,
+		# played locally on every peer — same add-then-setup
+		# re-enable as the monastery ring above.
+		set_process(true)
 
 
 func _ready() -> void:
@@ -237,7 +256,10 @@ func _ready() -> void:
 	# Issue #306 P2: monasteries keep _process on clients for the
 	# sanctuary ring animation; every other building keeps the
 	# server-only gate (the ring block runs before it in _process).
-	if not multiplayer.is_server() and building_type != "monastery":
+	# Issue #308 P3 (§2.6): farms likewise keep _process on
+	# clients for the model motion tick.
+	if not multiplayer.is_server() and building_type != "monastery" \
+			and not CivData.is_farm_type(building_type):
 		set_process(false)
 
 
@@ -715,6 +737,10 @@ func _process(delta: float) -> void:
 	# locally on every peer — it runs before the server gate.
 	if building_type == "monastery":
 		_sanctuary_ring_update(delta)
+	# Issue #308 P3 (§2.6): farm model motion is presentation,
+	# each peer on its own clock — before the server gate too.
+	if CivData.is_farm_type(building_type):
+		_tick_farm_motion(delta)
 	# Server-only: production timer.
 	if not multiplayer.is_server():
 		return
@@ -1293,8 +1319,8 @@ func _build_unique_billboard() -> bool:
 ## is authored to the contract (footprint-center origin, base
 ## y=0, front +Z, meter scale): no offset, no runtime rescale.
 ## Returns true when the model was built; the caller then
-## skips sprite and primitives (chain: model -> sprite ->
-## primitives, §5).
+## skips the primitives (chain: model -> primitives — the
+## farm billboard retired in P3, §5).
 static var _farm_model_cache: Dictionary = {}
 
 
@@ -1317,7 +1343,53 @@ func _build_farm_model() -> bool:
 	model.name = "FarmModel"
 	_body_root.add_child(model)
 	_duplicate_model_materials(model)
+	_collect_motion_nodes(model)
 	return true
+
+
+## Issue #308 P3 (§2.5/§2.6): record the model's named
+## motion subnodes — Waterwheel (Granary Engine) and
+## Canopy* (Aether Orchard) — with each canopy's authored
+## base rotation, so the sway oscillates around it.
+func _collect_motion_nodes(model: Node) -> void:
+	_motion_wheel = null
+	_motion_canopies.clear()
+	_motion_canopy_base.clear()
+	var stack: Array = [model]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is Node3D:
+			if n.name == "Waterwheel":
+				_motion_wheel = n as Node3D
+			elif str(n.name).begins_with("Canopy"):
+				_motion_canopies.append(n)
+				_motion_canopy_base.append((n as Node3D).rotation)
+		for c in n.get_children():
+			stack.append(c)
+
+
+## Issue #308 P3 (§2.6): advance the farm model's motion —
+## waterwheel rotation.x increment, canopy sway. Paused
+## under construction and once destroyed (the dim/hidden
+## states); presentation only, never replicated.
+func _tick_farm_motion(delta: float) -> void:
+	if under_construction or destroyed:
+		return
+	if _motion_wheel == null and _motion_canopies.is_empty():
+		return
+	_motion_t += delta
+	if _motion_wheel != null and is_instance_valid(_motion_wheel):
+		_motion_wheel.rotation.x = fmod(
+			_motion_wheel.rotation.x + 0.6 * delta, TAU)
+	for i in _motion_canopies.size():
+		var canopy := _motion_canopies[i] as Node3D
+		if canopy == null or not is_instance_valid(canopy):
+			continue
+		var base: Vector3 = _motion_canopy_base[i]
+		canopy.rotation.z = base.z \
+			+ sin(_motion_t * 1.4 + float(i) * 1.7) * 0.045
+		canopy.rotation.x = base.x \
+			+ cos(_motion_t * 1.1 + float(i) * 2.3) * 0.03
 
 
 ## Per-instance material duplication for a farm model (§4/§6):
@@ -1671,12 +1743,11 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.2, 2.6, 3.0)
 			col.position = Vector3(0, 1.3, 0)
 		"legion_fields":
-			# Issue #308 P1: 3D model first, then the F1
-			# cut-sprite billboard, then primitives (chain
-			# §5). Fenced plot, straight furrows, granary
-			# hut, wheat sheaves.
-			if not _build_farm_model() \
-					and not _build_unique_billboard():
+			# Issue #308: 3D model first, then primitives
+			# (chain §5; the farm billboard retired in P3).
+			# Fenced plot, straight furrows, granary hut,
+			# wheat sheaves.
+			if not _build_farm_model():
 				_box(_body_root, Vector3(4.4, 0.25, 3.4), Vector3(0, 0.12, 0), Color(0.35, 0.25, 0.12))
 				for fz in [-1.2, -0.4, 0.4, 1.2]:
 					_box(_body_root, Vector3(4.0, 0.12, 0.3), Vector3(0, 0.3, fz), Color(0.75, 0.6, 0.25))
@@ -1688,12 +1759,11 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.4, 1.6, 3.4)
 			col.position = Vector3(0, 0.8, 0)
 		"bloodroot_hollow":
-			# Issue #308 P1: model -> billboard -> fallback
-			# (chain §5; model shipped in P2).
-			# Shadowed hollow: dark soil mounds, pale
-			# mushrooms, blood-red root clusters, totem.
-			if not _build_farm_model() \
-					and not _build_unique_billboard():
+			# Issue #308: model -> primitives (chain §5;
+			# billboard retired in P3). Shadowed hollow:
+			# dark soil mounds, pale mushrooms, blood-red
+			# root clusters, totem.
+			if not _build_farm_model():
 				_box(_body_root, Vector3(4.0, 0.3, 3.2), Vector3(0, 0.15, 0), Color(0.12, 0.08, 0.14))
 				for mx in [-1.4, 0.0, 1.4]:
 					var mound := MeshInstance3D.new()
@@ -1718,11 +1788,10 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.0, 1.8, 3.2)
 			col.position = Vector3(0, 0.9, 0)
 		"aether_orchard":
-			# Issue #308 P1: model -> billboard -> fallback
-			# (chain §5; model shipped in P2).
-			# Slender mana-fruit trees, stone circle.
-			if not _build_farm_model() \
-					and not _build_unique_billboard():
+			# Issue #308: model -> primitives (chain §5;
+			# billboard retired in P3). Slender mana-fruit
+			# trees, stone circle.
+			if not _build_farm_model():
 				var ring := MeshInstance3D.new()
 				var rm := CylinderMesh.new()
 				rm.top_radius = 2.0
@@ -1755,12 +1824,11 @@ func _build_visuals() -> void:
 			shape.size = Vector3(4.0, 2.6, 3.0)
 			col.position = Vector3(0, 1.3, 0)
 		"granary_engine":
-			# Issue #308 P1: model -> billboard -> fallback
-			# (chain §5; model shipped in P2).
-			# Stone granary, timber mill frame, brass
-			# wheel, irrigation channels.
-			if not _build_farm_model() \
-					and not _build_unique_billboard():
+			# Issue #308: model -> primitives (chain §5;
+			# billboard retired in P3). Stone granary,
+			# timber mill frame, brass wheel, irrigation
+			# channels.
+			if not _build_farm_model():
 				_box(_body_root, Vector3(3.2, 2.0, 2.6), Vector3(0, 1.0, 0), stone)
 				_box(_body_root, Vector3(3.6, 0.25, 3.0), Vector3(0, 2.1, 0), Color(0.55, 0.38, 0.14))
 				_box(_body_root, Vector3(0.2, 2.2, 2.8), Vector3(1.7, 1.1, 0), wood.lightened(0.1))

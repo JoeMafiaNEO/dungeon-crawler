@@ -346,6 +346,7 @@ func _run() -> void:
 	_test_farming_f5_305()
 	_test_farm_models_308p1()
 	_test_farm_models_308p2()
+	_test_farm_models_308p3()
 	_test_act2_presence_309()
 	_test_proc_items_284()
 	_test_proc_chains_285()
@@ -45953,6 +45954,144 @@ func _test_farm_models_308p2() -> void:
 		"308-P2: unstaffed unripe Hollow never ripens (iv)")
 	current_scene = prev_scene
 	print("[Playtest] Farm 3D models P2 (issue #308) done.")
+
+
+## Issue #308 P3 (spec §7): polish + retirement. Code-driven
+## motion on the named subnodes (§2.6: Waterwheel rotation,
+## Canopy sway — presentation only, paused under
+## construction), farm billboard retirement (§5: sprite
+## files removed, hook call dropped from farm branches;
+## civ-unique billboards untouched; chain model ->
+## primitives), final §2.4 contract audit from the loaded
+## resources. Flag top_y needed no per-type farm entry:
+## every model top (<= 3.00 m) clears the 3.6 default
+## (pinned in P1 (vi)).
+func _test_farm_models_308p3() -> void:
+	print("[Playtest] Farm 3D models P3 (issue #308)...")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS308P3Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var farm_of := {"iron_vanguard": ["warrior", "legion_fields"],
+		"shadow_covenant": ["rogue", "bloodroot_hollow"],
+		"arcane_dominion": ["mage", "aether_orchard"],
+		"architect": ["engineer", "granary_engine"]}
+	# (i) Billboard retirement (§5): no farm branch
+	# references the sprite path — the hook's only remaining
+	# call sites are the four civ-unique branches (the fifth
+	# occurrence is its definition).
+	var bsrc := FileAccess.get_file_as_string(
+		"res://scripts/rts/building.gd")
+	_assert(bsrc.count("_build_unique_billboard()") == 5,
+		"308-P3: billboard hook only in civ-unique branches (i)")
+	var sprites_gone := true
+	for civ_id in farm_of:
+		if ResourceLoader.exists(
+				"res://assets/sprites/rts/%s_%s.png"
+				% [civ_id, farm_of[civ_id][1]]):
+			sprites_gone = false
+	_assert(sprites_gone,
+		"308-P3: farm sprite files removed (i)")
+	# Civ-unique billboards untouched: the Bastion still
+	# renders its BuildingSprite.
+	var bastion = _308_make_farm(holder, "warrior", "bastion",
+		"RTSBastion308P3")
+	_assert(bastion.get_node_or_null("Body/BuildingSprite") != null,
+		"308-P3: civ-unique billboard untouched (i)")
+	# (ii) Motion on the named nodes (§2.6), paused under
+	# construction and once destroyed.
+	var granary = _308_make_farm(holder, "engineer",
+		"granary_engine", "RTSFarm308P3Granary")
+	var wheel = granary.get_node_or_null(
+		"Body/FarmModel/Waterwheel")
+	_assert(wheel != null,
+		"308-P3: Granary model carries its Waterwheel node (ii)")
+	var wheel_x0 := 0.0
+	if wheel != null:
+		wheel_x0 = (wheel as Node3D).rotation.x
+	granary.call("_process", 0.5)
+	_assert(wheel != null
+		and absf((wheel as Node3D).rotation.x - wheel_x0) > 0.1,
+		"308-P3: waterwheel rotates on the motion tick (ii)")
+	var orchard = _308_make_farm(holder, "mage", "aether_orchard",
+		"RTSFarm308P3Orchard")
+	var canopies: Array = []
+	var omodel = orchard.get_node_or_null("Body/FarmModel")
+	if omodel != null:
+		for ch in omodel.get_children():
+			if str(ch.name).begins_with("Canopy"):
+				canopies.append(ch)
+	_assert(canopies.size() == 4,
+		"308-P3: Orchard model carries Canopy1-4 (ii)")
+	var canopy_rot0: Array = []
+	for c in canopies:
+		canopy_rot0.append((c as Node3D).rotation)
+	orchard.call("_tick_farm_motion", 0.7)
+	var swayed := false
+	for i in canopies.size():
+		if (canopies[i] as Node3D).rotation != canopy_rot0[i]:
+			swayed = true
+	_assert(canopies.size() == 4 and swayed,
+		"308-P3: canopies sway on the motion tick (ii)")
+	granary.call("start_construction")
+	var wheel_x1 := 0.0
+	if wheel != null:
+		wheel_x1 = (wheel as Node3D).rotation.x
+	granary.call("_tick_farm_motion", 0.5)
+	_assert(wheel != null
+		and bool(granary.get("under_construction"))
+		and (wheel as Node3D).rotation.x == wheel_x1,
+		"308-P3: motion pauses under construction (ii)")
+	orchard.set("destroyed", true)
+	var canopy_rot1: Array = []
+	for c in canopies:
+		canopy_rot1.append((c as Node3D).rotation)
+	orchard.call("_tick_farm_motion", 0.5)
+	var frozen := canopies.size() == 4
+	for i in canopies.size():
+		if (canopies[i] as Node3D).rotation != canopy_rot1[i]:
+			frozen = false
+	_assert(frozen,
+		"308-P3: motion stops once destroyed (ii)")
+	# (iii) Final contract audit (§2.4): counts asserted from
+	# the loaded resources — <= 6 mesh nodes, <= 8 surfaces,
+	# <= 10,000 triangles per farm model.
+	for civ_id in farm_of:
+		var ftype: String = farm_of[civ_id][1]
+		var f = _308_make_farm(holder, farm_of[civ_id][0], ftype,
+			"RTSFarm308P3Audit_%s" % ftype)
+		var model = f.get_node_or_null("Body/FarmModel")
+		var mesh_nodes := 0
+		var surfaces := 0
+		var tris := 0
+		if model != null:
+			var meshes := _308_model_meshes(model)
+			mesh_nodes = meshes.size()
+			for mi in meshes:
+				if mi.mesh == null:
+					continue
+				surfaces += mi.mesh.get_surface_count()
+				for s in mi.mesh.get_surface_count():
+					var arrays: Array = \
+						mi.mesh.surface_get_arrays(s)
+					var idx = arrays[Mesh.ARRAY_INDEX]
+					if idx != null:
+						tris += idx.size() / 3
+					else:
+						tris += arrays[Mesh.ARRAY_VERTEX].size() / 3
+		print("[Playtest] 308-P3 audit %s: %d mesh nodes, %d surfaces, %d tris"
+			% [ftype, mesh_nodes, surfaces, tris])
+		_assert(model != null and mesh_nodes >= 1
+			and mesh_nodes <= 6 and surfaces >= 1
+			and surfaces <= 8 and tris >= 1 and tris <= 10000,
+			"308-P3: %s within contract bounds (iii)" % ftype)
+	holder.free()
+	current_scene = prev_scene
+	print("[Playtest] Farm 3D models P3 (issue #308) done.")
 
 
 func _test_act2_presence_309() -> void:
