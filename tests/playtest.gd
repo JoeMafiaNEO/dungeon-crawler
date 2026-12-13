@@ -345,6 +345,7 @@ func _run() -> void:
 	_test_farming_f4_305()
 	_test_farming_f5_305()
 	_test_farm_models_308p1()
+	_test_act2_presence_309()
 	_test_proc_items_284()
 	_test_proc_chains_285()
 	_test_proc_effects_287()
@@ -18189,7 +18190,7 @@ func _test_world_204() -> void:
 		"res://scripts/world/world_root.gd")
 	_assert(wsrc237.contains("_my_presence_pos()")
 		and wsrc237.contains(
-			"func _spawn_remote(pid: int, class_id: String, pos: Array = [])"),
+			"func _spawn_remote(pid: int, class_id: String,"),
 		"237(8): world_hello / world_present carry the sender's position (source pin)")
 	var wr2 = load("res://scripts/world/world_root.gd").new()
 	wr2.set("_started", true)
@@ -45727,3 +45728,197 @@ func _test_farm_models_308p1() -> void:
 	holder.free()
 	current_scene = prev_scene
 	print("[Playtest] Farm 3D models P1 (issue #308) done.")
+
+
+
+func _test_act2_presence_309() -> void:
+	print("[Playtest] Act 2 presence sync (issue #309)...")
+	var DungeonScript := load("res://scripts/dungeon/dungeon.gd")
+	var nm = root.get_node("NetworkManager")
+	var stm = root.get_node("SteamManager")
+	var saved_peers: Dictionary = (nm.get("peer_steam_ids")
+		as Dictionary).duplicate()
+	var saved_steam: int = int(stm.get("steam_id"))
+	var saved_revealed: bool = DungeonScript.get("revealed")
+	var saved_anchor: Dictionary = (DungeonScript.get(
+		"home_anchor") as Dictionary).duplicate()
+	var saved_act2: Dictionary = DungeonScript.act2_record()
+	var saved_wt: float = DungeonScript.get("world_time")
+	# Bare-begin fixture state: no reveal, no home, no
+	# carried player state — _begin spawns fresh.
+	DungeonScript.set("revealed", false)
+	DungeonScript.set("home_anchor", {})
+	DungeonScript.set("saved_player_state", {})
+	DungeonScript.set("act2_local_class", "")
+	DungeonScript.restore_act2_state({"act2": {},
+		"world_time": 0.0})
+	nm.set("peer_steam_ids", {})
+	var WorldRootScript := load(
+		"res://scripts/world/world_root.gd")
+	# Guarded drives: a missing method/arg is a designed
+	# red-before failure, never a section abort.
+	var tick_pull := func(w, d):
+		return w.call("_tick_pull_retry", d) \
+			if w.has_method("_tick_pull_retry") else false
+	var tick_pres := func(w, d):
+		return w.call("_tick_presence_reannounce", d) \
+			if w.has_method("_tick_presence_reannounce") \
+			else false
+	var req_of := func(w):
+		var v = w.get("_pull_requests")
+		return int(v) if v != null else -1
+	var hello := func(w, pid, cls, pos, sid):
+		var argc := 0
+		for m in w.get_method_list():
+			if str(m.get("name", "")) == "world_hello":
+				argc = (m.get("args", []) as Array).size()
+		if argc >= 4:
+			w.call("world_hello", pid, cls, pos, sid)
+		else:
+			w.call("world_hello", pid, cls, pos)
+	var present := func(w, pid, cls, pos, sid):
+		var argc := 0
+		for m in w.get_method_list():
+			if str(m.get("name", "")) == "world_present":
+				argc = (m.get("args", []) as Array).size()
+		if argc >= 4:
+			w.call("world_present", pid, cls, pos, sid)
+		else:
+			w.call("world_present", pid, cls, pos)
+	# (i) Pull retry: fires every 2 s until _started,
+	# then stops; a late apply begins exactly once.
+	var wr = WorldRootScript.new()
+	wr.set("_started", true)
+	root.add_child(wr)
+	wr.set("_started", false)
+	wr.set("_pull_t", 0.0)
+	_assert(tick_pull.call(wr, 1.9) == false
+		and req_of.call(wr) == 0,
+		"309(i): pull retry does not fire before 2 s")
+	_assert(tick_pull.call(wr, 0.2) == true
+		and req_of.call(wr) == 1,
+		"309(i): pull retry re-sends world_state_request at 2 s")
+	_assert(tick_pull.call(wr, 2.0) == true
+		and req_of.call(wr) == 2,
+		"309(i): pull retry repeats until answered")
+	wr.call("world_state_apply", {})
+	var local1 = wr.get("_local_player")
+	_assert(bool(wr.get("_started")) and local1 != null,
+		"309(i): a late world_state_apply begins the client")
+	_assert(tick_pull.call(wr, 5.0) == false
+		and req_of.call(wr) == 2,
+		"309(i): pull retry stops once started")
+	wr.call("world_state_apply", {})
+	_assert(wr.get("_local_player") == local1,
+		"309(i): duplicate apply is harmless (begins exactly once)")
+	wr.free()
+	# (ii) + (v): hello spawns with identity, re-announce
+	# is idempotent, identity repairs, sample sees guest.
+	for n in get_nodes_in_group("players"):
+		(n as Node).free()
+	var wr2 = WorldRootScript.new()
+	wr2.set("_started", true)
+	root.add_child(wr2)
+	wr2.set("_spawn_point", Vector3.ZERO)
+	hello.call(wr2, 66, "mage", [10.0, 1.0, 20.0], 333333)
+	var pres: Dictionary = wr2.get("_presence")
+	var rep66 = pres.get(66)
+	_assert(rep66 != null
+		and int(rep66.get("steam_id")) == 333333,
+		"309(v): hello carries steam_id onto the replica (nameplate identity)")
+	_assert(int((nm.get("peer_steam_ids") as Dictionary)
+			.get(66, 0)) == 333333,
+		"309(v): hello populates NetworkManager.peer_steam_ids")
+	hello.call(wr2, 66, "mage", [10.0, 1.0, 20.0], 333333)
+	pres = wr2.get("_presence")
+	var count66 := 0
+	for ch in wr2.get_children():
+		if ch.name == "Player_66":
+			count66 += 1
+	_assert(pres.size() == 1 and pres.get(66) == rep66
+		and count66 == 1,
+		"309(ii): re-announce is idempotent (no duplicate replica)")
+	hello.call(wr2, 68, "rogue", [12.0, 1.0, 20.0], 0)
+	var rep68 = (wr2.get("_presence") as Dictionary).get(68)
+	present.call(wr2, 68, "rogue", [12.0, 1.0, 20.0], 444444)
+	_assert(rep68 != null
+		and int(rep68.get("steam_id")) == 444444,
+		"309(v): a re-hello repairs identity on the live replica")
+	var sampled: Dictionary = \
+		DungeonScript._sample_act2_positions()
+	_assert(sampled.has("333333")
+		and absf(float((sampled["333333"] as Array)[0])
+			- 10.0) < 0.001
+		and absf(float((sampled["333333"] as Array)[1])
+			- 20.0) < 0.001,
+		"309(v): _sample_act2_positions includes the guest")
+	wr2.set("_presence_t", 0.0)
+	_assert(tick_pres.call(wr2, 4.9) == false
+		and tick_pres.call(wr2, 0.2) == true,
+		"309(ii): presence re-announce fires on the 5 s cadence")
+	# (iv) Despawn on disconnect.
+	if wr2.has_method("_on_peer_disconnected"):
+		wr2.call("_on_peer_disconnected", 66)
+	_assert(not (wr2.get("_presence") as Dictionary).has(66)
+		and rep66 != null
+		and rep66.is_queued_for_deletion(),
+		"309(iv): disconnect frees the replica and drops the entry")
+	if wr2.has_method("_on_peer_disconnected"):
+		wr2.call("_on_peer_disconnected", 999)
+	_assert((wr2.get("_presence") as Dictionary).size() == 1,
+		"309(iv): an unknown disconnect is harmless")
+	wr2.free()
+	# (iii) The path-1 shape: hello refused pre-start,
+	# healed by the next re-announce after begin. The
+	# heal leg only delivers the second hello if the
+	# re-announce tick actually fires — pre-fix nothing
+	# re-offers, so the refusal is permanent.
+	var wr3 = WorldRootScript.new()
+	wr3.set("_started", true)
+	root.add_child(wr3)
+	wr3.set("_started", false)
+	hello.call(wr3, 67, "warrior", [3.0, 1.0, 3.0], 555555)
+	_assert(not (wr3.get("_presence") as Dictionary).has(67),
+		"309(iii): a hello while not started spawns nothing (path-1 shape)")
+	_assert(tick_pres.call(wr3, 10.0) == false,
+		"309(iii): no re-announce before begin")
+	wr3.call("world_state_apply", {})
+	wr3.set("_presence_t", 0.0)
+	if tick_pres.call(wr3, 5.0) == true:
+		hello.call(wr3, 67, "warrior", [3.0, 1.0, 3.0],
+			555555)
+	_assert((wr3.get("_presence") as Dictionary).has(67),
+		"309(iii): the next re-announce after begin heals presence")
+	wr3.free()
+	# Peer-connect direction (path 2) + wiring source pins.
+	var dir_of := func(floor_on, ctx, scene):
+		return str(nm.call("peer_connect_direction",
+			floor_on, ctx, scene)) \
+			if nm.has_method("peer_connect_direction") else "?"
+	_assert(dir_of.call(true, "world",
+			"res://scenes/world/world.tscn") == "floor"
+		and dir_of.call(false, "world",
+			"res://scenes/world/world.tscn") == "world"
+		and dir_of.call(false, "world",
+			"res://scenes/dungeon/dungeon.tscn") == ""
+		and dir_of.call(false, "",
+			"res://scenes/world/world.tscn") == "",
+		"309: peer-connect directs floor / street / neither")
+	var wsrc309: String = FileAccess.get_file_as_string(
+		"res://scripts/world/world_root.gd")
+	var nmsrc309: String = FileAccess.get_file_as_string(
+		"res://scripts/autoload/network_manager.gd")
+	_assert(wsrc309.contains(
+			"peer_connected.connect(_on_peer_connected)")
+		and wsrc309.contains(
+			"peer_disconnected.connect(_on_peer_disconnected)")
+		and nmsrc309.contains("rpc_id(id, \"load_world\")"),
+		"309: peer handlers wired; street joiner directed load_world (source pin)")
+	nm.set("peer_steam_ids", saved_peers)
+	stm.set("steam_id", saved_steam)
+	DungeonScript.set("revealed", saved_revealed)
+	DungeonScript.set("home_anchor", saved_anchor)
+	DungeonScript.reset_act2_state()
+	DungeonScript.restore_act2_state({"act2": saved_act2,
+		"world_time": saved_wt})
+	print("[Playtest] Act 2 presence sync (issue #309) done.")

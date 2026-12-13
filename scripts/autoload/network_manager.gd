@@ -1528,6 +1528,20 @@ func _note_session_lost() -> void:
 
 # --- Members ---
 
+## Issue #309: where a connecting peer is directed —
+## "floor" mid-building (issue #205), "world" while the
+## host stands on the street, "" otherwise (lobby, Act 1,
+## mid-transition: the run's own broadcasts direct then).
+## Pure, so the pins drive it VM-locally.
+func peer_connect_direction(floor_on: bool, context: String,
+		scene_path: String) -> String:
+	if floor_on:
+		return "floor"
+	if context == "world" and scene_path == Dungeon.WORLD_SCENE:
+		return "world"
+	return ""
+
+
 func _on_peer_connected(id: int) -> void:
 	if transport == Transport.LAN:
 		_on_lan_peer_connected(id)
@@ -1536,9 +1550,20 @@ func _on_peer_connected(id: int) -> void:
 	# current floor (the #135 pattern) — the server directs
 	# the new peer straight into the floor scene; the
 	# dungeon's register/pull machinery does the rest.
-	if multiplayer.is_server() and Dungeon.floor_active():
-		rpc_id(id, "load_floor", Dungeon.floor_key,
-			Dungeon.floor_index, false)
+	# Issue #309: the street leg of the same direction — a
+	# peer connecting/reconnecting while the host stands
+	# in the world scene is directed load_world (path 2);
+	# the world pull + presence re-announce do the rest.
+	if multiplayer.is_server():
+		var scene := get_tree().current_scene
+		var direction := peer_connect_direction(
+			Dungeon.floor_active(), Dungeon.act2_context,
+			scene.scene_file_path if scene != null else "")
+		if direction == "floor":
+			rpc_id(id, "load_floor", Dungeon.floor_key,
+				Dungeon.floor_index, false)
+		elif direction == "world":
+			rpc_id(id, "load_world")
 	# Issue #266: a joiner to a Warlord lobby receives the map
 	# before any scene load; the host does not start until every
 	# joined client has acked it (start_warlord_match guard 3).

@@ -34,6 +34,11 @@ const StreamerScript := preload("res://scripts/world/world_streamer.gd")
 
 const GATE_BOUND_S := 3.0
 const PULL_BOUND_S := 2.0
+## Issue #309: the Act 1 #164 hardening cadences, mirrored
+## — the state pull retries every 2 s until _started, and
+## presence re-announces every 5 s while in the world.
+const PULL_RETRY_S := 2.0
+const PRESENCE_REANNOUNCE_S := 5.0
 const CLOCK_SAVE_EVERY_S := 30.0
 const CLOCK_SYNC_EVERY_S := 5.0
 
@@ -58,6 +63,12 @@ var _track_home_station := Vector2.ZERO
 var _net_layer: CanvasLayer = null
 var _net_bar: ProgressBar = null
 var _presence := {} # peer_id -> Player (remote world peers)
+## Issue #309: pull-retry state — armed (>= 0) only while
+## a client waits for world_state_apply; the counter is
+## the requests attempted (the pins read it).
+var _pull_t := -1.0
+var _pull_requests := 0
+var _presence_t := 0.0
 var _clock_t := 0.0
 var _sync_t := 0.0
 var _save_t := 0.0
@@ -88,6 +99,15 @@ func _exit_tree() -> void:
 
 
 func _ready() -> void:
+	# Issue #309: presence heals on peer connect (world
+	# peers re-announce) and despawns on disconnect (no
+	# stale ghost) — Act 2 had neither handler.
+	if not multiplayer.peer_connected.is_connected(
+			_on_peer_connected):
+		multiplayer.peer_connected.connect(_on_peer_connected)
+	if not multiplayer.peer_disconnected.is_connected(
+			_on_peer_disconnected):
+		multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	# Issue #237: the record funnel samples street
 	# positions only while a world scene is live on the
 	# peer building the record — this group is its gate.
@@ -106,13 +126,13 @@ func _ready() -> void:
 	if _needs_pull():
 		_gate_deadline = Time.get_ticks_msec() / 1000.0 \
 			+ PULL_BOUND_S + GATE_BOUND_S
-		# Issue #242: the request carries the client's claimed
-		# Steam ID and lobby-picked class, so the server can
-		# answer with the client's own continued state (the
-		# world scene has no register flow to arm it).
-		rpc_id(NetworkManager.server_peer_id,
-			"world_state_request", SteamManager.steam_id,
-			NetworkManager.selected_class_id)
+		# Issue #309: the pull is no longer one-shot — if
+		# the host has not finished changing scene it has
+		# no World node and the request lands nowhere
+		# (path 1); _tick_pull_retry re-sends every 2 s
+		# until _started, mirroring Act 1's handshake.
+		_pull_t = 0.0
+		_send_world_state_request()
 	else:
 		_begin()
 
@@ -122,6 +142,37 @@ func _needs_pull() -> bool:
 			or multiplayer.is_server():
 		return false
 	return Dungeon.home_anchor.is_empty()
+
+
+## Issue #309: one pull attempt. The request carries the
+## client's claimed Steam ID and lobby-picked class
+## (issue #242), so the server can answer with the
+## client's own continued state.
+func _send_world_state_request() -> void:
+	_pull_requests += 1
+	if multiplayer.multiplayer_peer == null:
+		return
+	rpc_id(NetworkManager.server_peer_id,
+		"world_state_request", SteamManager.steam_id,
+		NetworkManager.selected_class_id)
+
+
+## Issue #309: re-send the pull every PULL_RETRY_S until
+## _started (world_state_apply early-returns once
+## started, so duplicate answers are harmless). Returns
+## whether this tick fired — the pins drive it directly.
+func _tick_pull_retry(delta: float) -> bool:
+	if _started:
+		_pull_t = -1.0
+		return false
+	if _pull_t < 0.0:
+		return false
+	_pull_t += delta
+	if _pull_t >= PULL_RETRY_S:
+		_pull_t = 0.0
+		_send_world_state_request()
+		return true
+	return false
 
 
 ## Issue #241: the entry arm — entry arming must not be
@@ -341,6 +392,8 @@ func _begin() -> void:
 	if _started:
 		return
 	_started = true
+	_pull_t = -1.0 # Issue #309: the pull landed; stop retrying.
+	_presence_t = 0.0
 	CrashLog.begin_op("world entry")
 	_gate_deadline = Time.get_ticks_msec() / 1000.0 + GATE_BOUND_S
 	if Dungeon.world_time <= 0.0:
@@ -557,7 +610,7 @@ func _spawn_local() -> void:
 	if class_id == "":
 		class_id = "warrior"
 	_local_player = _make_player(multiplayer.get_unique_id(),
-		class_id, _spawn_point)
+		class_id, _spawn_point, _my_steam_id())
 	if not Dungeon.saved_player_state.is_empty():
 		_local_player.apply_state(Dungeon.saved_player_state)
 		Dungeon.saved_player_state = {}
@@ -569,10 +622,22 @@ func _spawn_local() -> void:
 		_streamer.call("set_target_node", _local_player)
 
 
-func _make_player(pid: int, class_id: String, pos: Vector3) -> Player:
+## Issue #309: our Steam64 for the presence payload —
+## 0 until Steam has initialized, never our peer id
+## (the #164 bogus-identity lesson).
+func _my_steam_id() -> int:
+	return SteamManager.steam_id \
+		if SteamManager.initialized else 0
+
+
+func _make_player(pid: int, class_id: String, pos: Vector3,
+		steam_id: int = 0) -> Player:
 	var p := PlayerScene.instantiate() as Player
 	p.name = "Player_%d" % pid
 	p.class_id = class_id
+	# Issue #309: identity on the node — the nameplate
+	# resolves from it (Act 1's _do_spawn always set it).
+	p.steam_id = steam_id
 	p.set_multiplayer_authority(pid)
 	p.position = pos
 	add_child(p)
@@ -727,27 +792,86 @@ func _my_presence_pos() -> Array:
 func _announce_presence() -> void:
 	if multiplayer.multiplayer_peer == null:
 		return
+	# Issue #309: the hello carries our Steam64 too, so a
+	# continued Act 2 session (no dungeon register flow)
+	# still resolves nameplates + stored positions.
 	rpc("world_hello", multiplayer.get_unique_id(),
 		_local_player.class_id if _local_player != null else "",
-		_my_presence_pos())
+		_my_presence_pos(), _my_steam_id())
+
+
+## Issue #309: periodic presence re-offer (the #164
+## shape) — any hello/present lost around a scene
+## transition heals within PRESENCE_REANNOUNCE_S, no
+## scene change needed. Returns whether this tick fired.
+func _tick_presence_reannounce(delta: float) -> bool:
+	if not _started:
+		_presence_t = 0.0
+		return false
+	_presence_t += delta
+	if _presence_t >= PRESENCE_REANNOUNCE_S:
+		_presence_t = 0.0
+		_announce_presence()
+		return true
+	return false
+
+
+## Issue #309: a peer connecting while we stand on the
+## street hears us at once (the periodic re-offer covers
+## a hello that lands before their world scene exists).
+func _on_peer_connected(_id: int) -> void:
+	if _started:
+		_presence_t = 0.0
+		_announce_presence()
+
+
+## Issue #309: a departed peer's replica despawns — no
+## stale ghost left standing on the street.
+func _on_peer_disconnected(id: int) -> void:
+	var rep = _presence.get(id)
+	_presence.erase(id)
+	if rep != null and is_instance_valid(rep):
+		rep.queue_free()
 
 
 @rpc("any_peer")
-func world_hello(pid: int, class_id: String, pos: Array = []) -> void:
-	_spawn_remote(pid, class_id, pos)
-	rpc_id(pid, "world_present", multiplayer.get_unique_id(),
-		_local_player.class_id if _local_player != null else "",
-		_my_presence_pos())
+func world_hello(pid: int, class_id: String, pos: Array = [],
+		steam_id: int = 0) -> void:
+	_spawn_remote(pid, class_id, pos, steam_id)
+	if multiplayer.multiplayer_peer != null:
+		rpc_id(pid, "world_present",
+			multiplayer.get_unique_id(),
+			_local_player.class_id
+				if _local_player != null else "",
+			_my_presence_pos(), _my_steam_id())
 
 
 @rpc("any_peer")
-func world_present(pid: int, class_id: String, pos: Array = []) -> void:
-	_spawn_remote(pid, class_id, pos)
+func world_present(pid: int, class_id: String,
+		pos: Array = [], steam_id: int = 0) -> void:
+	_spawn_remote(pid, class_id, pos, steam_id)
 
 
-func _spawn_remote(pid: int, class_id: String, pos: Array = []) -> void:
-	if pid == multiplayer.get_unique_id() or _presence.has(pid) \
+func _spawn_remote(pid: int, class_id: String,
+		pos: Array = [], steam_id: int = 0) -> void:
+	# Issue #309: identity records even when the replica
+	# itself is refused (pre-start) or already present —
+	# the peer->Steam map is what stored-position
+	# sampling resolves through.
+	if steam_id != 0 \
+			and pid != multiplayer.get_unique_id():
+		NetworkManager.peer_steam_ids[pid] = steam_id
+	if pid == multiplayer.get_unique_id() \
 			or not _started:
+		return
+	if _presence.has(pid):
+		# Issue #309: a re-announce repairs identity on
+		# the live replica (the #164 re-offer shape);
+		# spawning itself stays idempotent.
+		var live = _presence[pid]
+		if steam_id != 0 and live != null \
+				and int(live.get("steam_id")) != steam_id:
+			live.set("steam_id", steam_id)
 		return
 	# Issue #237: a hello carrying the sender's position
 	# places the replica where that player actually
@@ -762,7 +886,8 @@ func _spawn_remote(pid: int, class_id: String, pos: Array = []) -> void:
 			and is_finite(float(pos[2])):
 		at = Vector3(float(pos[0]), float(pos[1]), float(pos[2]))
 	_presence[pid] = _make_player(pid,
-		class_id if class_id != "" else "warrior", at)
+		class_id if class_id != "" else "warrior", at,
+		steam_id)
 
 
 @rpc("any_peer")
@@ -1010,6 +1135,9 @@ func _respawn_local() -> void:
 
 
 func _process(delta: float) -> void:
+	# Issue #309: pull retry + presence re-announce.
+	_tick_pull_retry(delta)
+	_tick_presence_reannounce(delta)
 	# The clock: server-advanced, locally presented.
 	if multiplayer.is_server():
 		Dungeon.world_time += delta
