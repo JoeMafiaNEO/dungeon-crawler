@@ -15,18 +15,130 @@ const THINK_INTERVAL := 3.0
 const VILLAGER_TARGET := 12
 const ARMY_TARGET := [10, 16, 24] # Per age.
 
+# Issue #315 P2 (spec §3): per-instance difficulty tiers. The
+# slot table stamps `difficulty` at spawn (standalone path only;
+# dungeon solo AI is never stamped and stays NORMAL). Tier
+# accessors are consulted BEFORE the RTSTuning fallback: at
+# NORMAL they run the exact legacy cfg path, so a NORMAL AI is
+# bit-for-bit the pre-P2 AI; other tiers read the literal §3
+# table. Civ modifiers still stack on the tier base (the
+# vanguard/dominion deltas apply over it; at NORMAL the legacy
+# replacement values apply untouched).
+var difficulty: String = "NORMAL"
+
+const TIER_THINK_INTERVAL := {"EASY": 6.0, "NORMAL": 3.0, "HARD": 2.0, "EXTREME": 1.0}
+const TIER_VILLAGER_TARGET := {"EASY": 8, "NORMAL": 12, "HARD": 14, "EXTREME": 16}
+const TIER_ARMY_TARGET := {"EASY": [6, 10, 16], "NORMAL": [10, 16, 24], "HARD": [12, 20, 30], "EXTREME": [14, 24, 36]}
+const TIER_ATTACK_THRESHOLD := {"EASY": 0.9, "NORMAL": 0.7, "HARD": 0.6, "EXTREME": 0.5}
+const TIER_AGE_UP_GATE := {"EASY": 10, "NORMAL": 8, "HARD": 8, "EXTREME": 6}
+const TIER_ECON_MULT := {"EASY": 0.75, "NORMAL": 1.0, "HARD": 1.15, "EXTREME": 1.30}
+
+
+## The instance's tier, normalized: an unknown stamp reads as
+## NORMAL (the table codec already refuses unknown tiers; this
+## is the belt-and-braces for hand-built fixtures).
+func _tier() -> String:
+	return difficulty if TIER_ECON_MULT.has(difficulty) else "NORMAL"
+
+
+## Issue #315 P2: the per-faction economy handicap for a tier.
+## Static so the match setup (and the sim harness) can register
+## it on the manager without an AI instance at hand.
+static func econ_mult_for(tier_name: String) -> float:
+	return float(TIER_ECON_MULT.get(tier_name, 1.0))
+
+
+func _econ_mult() -> float:
+	return econ_mult_for(_tier())
+
 
 func _think_interval() -> float:
-	return RTSTuning.get_float("ai", "think_interval", THINK_INTERVAL)
+	if _tier() == "NORMAL":
+		return RTSTuning.get_float("ai", "think_interval", THINK_INTERVAL)
+	return float(TIER_THINK_INTERVAL[_tier()])
 
 
 func _villager_target() -> int:
-	return RTSTuning.get_int("ai", "villager_target", VILLAGER_TARGET)
+	if _tier() == "NORMAL":
+		return RTSTuning.get_int("ai", "villager_target", VILLAGER_TARGET)
+	return int(TIER_VILLAGER_TARGET[_tier()])
+
+
+## Villager target with the civ adjustment applied. NORMAL runs
+## the legacy replacement values; other tiers shift the tier
+## base by the civ's delta from the cfg base (Vanguard fields
+## fewer villagers, Dominion more — civ identity stays).
+func _villager_target_for(civ_id: String) -> int:
+	var target := _villager_target()
+	if civ_id == "iron_vanguard":
+		if _tier() == "NORMAL":
+			target = RTSTuning.get_int("ai", "vanguard_villager_target", 10)
+		else:
+			target += RTSTuning.get_int("ai", "vanguard_villager_target", 10) \
+				- RTSTuning.get_int("ai", "villager_target", VILLAGER_TARGET)
+	elif civ_id == "arcane_dominion":
+		if _tier() == "NORMAL":
+			target = RTSTuning.get_int("ai", "dominion_villager_target", 14)
+		else:
+			target += RTSTuning.get_int("ai", "dominion_villager_target", 14) \
+				- RTSTuning.get_int("ai", "villager_target", VILLAGER_TARGET)
+	return target
 
 
 func _army_target(age: int) -> int:
-	var arr := RTSTuning.get_array("ai", "army_target", ARMY_TARGET)
-	return int(arr[clampi(age, 0, arr.size() - 1)])
+	if _tier() == "NORMAL":
+		var arr := RTSTuning.get_array("ai", "army_target", ARMY_TARGET)
+		return int(arr[clampi(age, 0, arr.size() - 1)])
+	var tarr: Array = TIER_ARMY_TARGET[_tier()]
+	return int(tarr[clampi(age, 0, tarr.size() - 1)])
+
+
+## Army target with the civ adjustment (the Vanguard's +4 has
+## always been additive, so it stacks on every tier's base).
+func _army_target_for(civ_id: String, age: int) -> int:
+	var target := _army_target(age)
+	if civ_id == "iron_vanguard":
+		target += RTSTuning.get_int("ai", "vanguard_army_bonus", 4)
+	return target
+
+
+func _attack_threshold() -> float:
+	if _tier() == "NORMAL":
+		return RTSTuning.get_float("ai", "attack_threshold", 0.7)
+	return float(TIER_ATTACK_THRESHOLD[_tier()])
+
+
+## Attack threshold with the civ adjustment. NORMAL runs the
+## legacy Vanguard replacement (0.5); other tiers shift the
+## tier base by the Vanguard's delta from the cfg base, so a
+## HARD Vanguard attacks at its civ-adjusted threshold.
+func _attack_threshold_for(civ_id: String) -> float:
+	var threshold := _attack_threshold()
+	if civ_id == "iron_vanguard":
+		if _tier() == "NORMAL":
+			threshold = RTSTuning.get_float("ai", "vanguard_attack_threshold", 0.5)
+		else:
+			threshold += RTSTuning.get_float("ai", "vanguard_attack_threshold", 0.5) \
+				- RTSTuning.get_float("ai", "attack_threshold", 0.7)
+	return threshold
+
+
+## Villagers required before age-up is attempted (the Arcane
+## Dominion waiver in _think is unchanged). Was the hardcoded
+## 8; NORMAL keeps 8.
+func _age_up_gate() -> int:
+	if _tier() == "NORMAL":
+		return 8
+	return int(TIER_AGE_UP_GATE[_tier()])
+
+
+## How many builders a construction order may pull. Legacy
+## shape: idle villagers (up to 3) stand, otherwise exactly one
+## drafted villager — a crew of 1 reproduces it. EXTREME fields
+## a second builder crew: up to 3 builders, drafted from busy
+## villagers too, from the first building.
+func _builder_crew() -> int:
+	return 3 if _tier() == "EXTREME" else 1
 
 
 func _ready() -> void:
@@ -63,18 +175,14 @@ func _think() -> void:
 	_assign_engineers()
 
 	# 1. Train villagers up to target (Vanguard wants more army, fewer vils).
-	var vil_target := _villager_target()
-	if civ_id == "iron_vanguard":
-		vil_target = RTSTuning.get_int("ai", "vanguard_villager_target", 10)
-	elif civ_id == "arcane_dominion":
-		vil_target = RTSTuning.get_int("ai", "dominion_villager_target", 14)
+	var vil_target := _villager_target_for(civ_id)
 	var villagers := _count_units("villager")
 	if villagers < vil_target:
 		_try_train("villager")
 
 	# 2. Age up when we can afford it (Dominion prioritizes).
 	if age < 2:
-		if civ_id == "arcane_dominion" or villagers >= 8:
+		if civ_id == "arcane_dominion" or villagers >= _age_up_gate():
 			manager.age_up(faction_id)
 
 	# 3. Build production.
@@ -86,17 +194,13 @@ func _think() -> void:
 
 	# 4. Train army up to target for our age.
 	var army := _count_army()
-	var army_target := _army_target(age)
-	if civ_id == "iron_vanguard":
-		army_target += RTSTuning.get_int("ai", "vanguard_army_bonus", 4)  # Vanguard fields larger armies
+	var army_target := _army_target_for(civ_id, age)
 	if army < army_target:
 		_try_train(_pick_unit(civ_id, age))
 
 	# 5. Attack when we have a decent force (Fortress+).
 	# Vanguard attacks earlier and more aggressively.
-	var attack_threshold := RTSTuning.get_float("ai", "attack_threshold", 0.7)
-	if civ_id == "iron_vanguard":
-		attack_threshold = RTSTuning.get_float("ai", "vanguard_attack_threshold", 0.5)
+	var attack_threshold := _attack_threshold_for(civ_id)
 	if age >= 1 and army >= army_target * attack_threshold:
 		_attack(civ_id)
 
@@ -150,6 +254,21 @@ func _unit_picks(civ_id: String, age: int) -> Array:
 func _pick_unit(civ_id: String, age: int) -> String:
 	var picks := _unit_picks(civ_id, age)
 	return str(picks[randi() % picks.size()])
+
+
+## Issue #315 P2 (spec §3): the build plan for this instance's
+## tier. NORMAL is today's plan untouched. EASY runs the
+## reduced plan: no siege workshop at all, and the monastery
+## goes last. HARD/EXTREME keep today's plan and add houses
+## through _wants_house (houses are repeatable, so they are a
+## standing rule, not a plan entry).
+func _building_plan(civ_id: String) -> Array:
+	var plan := _base_building_plan(civ_id)
+	if _tier() == "EASY":
+		plan.erase("siege_workshop")
+		plan.erase("monastery")
+		plan.append("monastery")
+	return plan
 
 
 ## Issue #297: research the next unresearched civ tech when the
@@ -356,7 +475,7 @@ func _try_train(unit_type: String) -> void:
 ## Issue #297 (F5, §7.4): the AI build order per civ, unique
 ## building included. Covenant skips barracks, rushes archers;
 ## Dominion wants monastery early; Architect rushes the Guild Hall.
-func _building_plan(civ_id: String) -> Array:
+func _base_building_plan(civ_id: String) -> Array:
 	var unique := CivData.unique_building_for(civ_id)
 	# Issue #305 F4: the civ farm is 3rd in every plan
 	# (index 2). The farm type comes from CivData, so each
@@ -377,6 +496,22 @@ func _building_plan(civ_id: String) -> Array:
 				unique, "siege_workshop", "monastery", "dock"]
 
 
+## Issue #315 P2 (spec §3): HARD and EXTREME raise houses to
+## grow past the raw age cap — HARD when the population is at
+## the cap, EXTREME earlier (one house of headroom left), so
+## its larger targets never stall on the cap. EASY/NORMAL
+## never build houses (the pre-P2 AI's pop ceiling stands).
+func _wants_house() -> bool:
+	var tier := _tier()
+	if tier != "HARD" and tier != "EXTREME":
+		return false
+	if manager == null:
+		return false
+	var headroom := 0 if tier == "HARD" else 5
+	return manager.get_population(faction_id) \
+		>= manager.get_pop_cap(faction_id) - headroom
+
+
 func _ensure_buildings(civ_id: String) -> void:
 	var is_building := false
 	for b in get_tree().get_nodes_in_group("rts_buildings"):
@@ -386,6 +521,12 @@ func _ensure_buildings(civ_id: String) -> void:
 			is_building = true
 	if is_building:
 		return  # one at a time
+	# Issue #315 P2: a pop-capped HARD/EXTREME AI houses before
+	# anything else — the cap is the bottleneck on every other
+	# order it could give.
+	if _wants_house():
+		_order_build("house")
+		return
 	var age := manager.get_age(faction_id)
 	for btype in _building_plan(civ_id):
 		if _has_building(btype):
@@ -429,7 +570,12 @@ func _order_build(btype: String) -> void:
 		host = get_tree().get_first_node_in_group("dungeon")
 	if host != null and host.has_method("rpc_start_construction"):
 		# Call directly (we're the server). AI picks its own builders:
-		# idle villagers first (up to 3), else any villager of the faction.
+		# idle villagers first (up to 3), then — up to the tier's
+		# crew size — drafted villagers. A crew of 1 (every tier
+		# but EXTREME) reproduces the legacy shape exactly: idle
+		# picks stand, otherwise a single drafted villager.
+		# EXTREME's crew of 3 tops the picks up from busy
+		# villagers too (the second builder crew).
 		var picks: Array = []
 		for u in get_tree().get_nodes_in_group("rts_units"):
 			if int(u.get("faction")) != faction_id or str(u.get("unit_type")) != "villager":
@@ -439,11 +585,17 @@ func _order_build(btype: String) -> void:
 				picks.append(u.get_path())
 				if picks.size() >= 3:
 					break
-		if picks.is_empty():
+		var crew := _builder_crew()
+		if picks.size() < crew:
 			for u in get_tree().get_nodes_in_group("rts_units"):
-				if int(u.get("faction")) == faction_id and str(u.get("unit_type")) == "villager":
-					picks.append(u.get_path())
+				if picks.size() >= crew:
 					break
+				if int(u.get("faction")) != faction_id or str(u.get("unit_type")) != "villager":
+					continue
+				var upath: NodePath = u.get_path()
+				if upath in picks:
+					continue
+				picks.append(upath)
 		host.rpc_start_construction(faction_id, btype, pos, picks)
 
 

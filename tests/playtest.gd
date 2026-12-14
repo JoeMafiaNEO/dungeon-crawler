@@ -126,6 +126,7 @@ func _run() -> void:
 	_test_chart_train_live_265()
 	_test_warlord_standalone_266()
 	_test_warlord_slots_315()
+	_test_warlord_tiers_315p2()
 	_test_warlord_editor_266p2()
 	_test_editor_perf_267()
 	_test_splash_268()
@@ -16312,7 +16313,401 @@ func _test_warlord_slots_315() -> void:
 	print("[Playtest] Warlord slot model (issue #315) done.")
 
 
-## Issue #266 P2 — RTS level editor (spec §4 + §6 P2). Pins: (i) every
+## Issue #315 P2 — Warlord PvAI difficulty tiers (spec §3).
+## Pins: the tier accessors return the LITERAL §3 table (never
+## SUT constants, so a wrong table entry fails here); NORMAL is
+## bit-for-bit the pre-P2 AI (accessor values equal the
+## RTSTuning-derived legacy expectations for every civ, civ
+## replacements included); civ adjustments stack on non-NORMAL
+## tier bases; the economy handicap applies in the manager's
+## gather funnel to registered AI factions only (a human
+## faction in the same match gathers the unmodified amount
+## through the real _do_gather path); plan variants (EASY drops
+## the siege workshop and puts the monastery last; HARD houses
+## when pop-capped and NORMAL never does; EXTREME houses
+## earlier and drafts a 3-villager crew from busy villagers);
+## setup stamps tiers and registers handicaps; the Factions-tab
+## picker cycles the table. Red-before: no difficulty field or
+## tier accessor exists on the base — the section's accessor
+## calls have no targets there.
+func _test_warlord_tiers_315p2() -> void:
+	print("[Playtest] Warlord difficulty tiers (issue #315 P2)...")
+	var AIScript: GDScript = load("res://scripts/rts/ai_warlord.gd")
+	var RTScript: GDScript = load("res://scripts/rts/rts_tuning.gd")
+	var civs := ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	var tiers := ["EASY", "NORMAL", "HARD", "EXTREME"]
+	# (a) The literal §3 table, read through the accessors.
+	var lit_think := {"EASY": 6.0, "NORMAL": 3.0, "HARD": 2.0, "EXTREME": 1.0}
+	var lit_vil := {"EASY": 8, "NORMAL": 12, "HARD": 14, "EXTREME": 16}
+	var lit_army := {"EASY": [6, 10, 16], "NORMAL": [10, 16, 24],
+		"HARD": [12, 20, 30], "EXTREME": [14, 24, 36]}
+	var lit_thr := {"EASY": 0.9, "NORMAL": 0.7, "HARD": 0.6, "EXTREME": 0.5}
+	var lit_gate := {"EASY": 10, "NORMAL": 8, "HARD": 8, "EXTREME": 6}
+	var lit_econ := {"EASY": 0.75, "NORMAL": 1.0, "HARD": 1.15, "EXTREME": 1.30}
+	for t in tiers:
+		var ai = AIScript.new()
+		ai.set("difficulty", t)
+		_assert(absf(float(ai.call("_think_interval"))
+				- float(lit_think[t])) < 0.0001,
+			"315P2: %s think interval is the table value" % t)
+		_assert(int(ai.call("_villager_target")) == int(lit_vil[t]),
+			"315P2: %s villager target is the table value" % t)
+		for age in 3:
+			_assert(int(ai.call("_army_target", age))
+					== int((lit_army[t] as Array)[age]),
+				"315P2: %s army target (age %d) is the table value" % [t, age])
+		_assert(absf(float(ai.call("_attack_threshold"))
+				- float(lit_thr[t])) < 0.0001,
+			"315P2: %s attack threshold is the table value" % t)
+		_assert(int(ai.call("_age_up_gate")) == int(lit_gate[t]),
+			"315P2: %s age-up gate is the table value" % t)
+		_assert(absf(float(ai.call("_econ_mult"))
+				- float(lit_econ[t])) < 0.0001,
+			"315P2: %s economy handicap is the table value" % t)
+		_assert(absf(float(AIScript.call("econ_mult_for", t))
+				- float(lit_econ[t])) < 0.0001,
+			"315P2: econ_mult_for(%s) is the table value" % t)
+		ai.free()
+	# (b) NORMAL identity: every accessor equals the legacy
+	# RTSTuning-derived expectation, computed independently
+	# here (this is the bit-for-bit contract with the pre-P2 AI).
+	var nai = AIScript.new()
+	_assert(str(nai.get("difficulty")) == "NORMAL",
+		"315P2: an unstamped AI defaults to NORMAL (the dungeon path)")
+	_assert(absf(float(nai.call("_think_interval"))
+			- float(RTScript.call("get_float", "ai", "think_interval", 3.0))) < 0.0001,
+		"315P2: NORMAL think interval is the cfg value")
+	for civ in civs:
+		var exp_vil := int(RTScript.call("get_int", "ai", "villager_target", 12))
+		if civ == "iron_vanguard":
+			exp_vil = int(RTScript.call("get_int", "ai", "vanguard_villager_target", 10))
+		elif civ == "arcane_dominion":
+			exp_vil = int(RTScript.call("get_int", "ai", "dominion_villager_target", 14))
+		_assert(int(nai.call("_villager_target_for", civ)) == exp_vil,
+			"315P2: NORMAL villager target for %s is the legacy value" % civ)
+		var arr: Array = RTScript.call("get_array", "ai", "army_target", [10, 16, 24])
+		for age in 3:
+			var exp_army := int(arr[age])
+			if civ == "iron_vanguard":
+				exp_army += int(RTScript.call("get_int", "ai", "vanguard_army_bonus", 4))
+			_assert(int(nai.call("_army_target_for", civ, age)) == exp_army,
+				"315P2: NORMAL army target for %s (age %d) is the legacy value" % [civ, age])
+		var exp_thr := float(RTScript.call("get_float", "ai", "attack_threshold", 0.7))
+		if civ == "iron_vanguard":
+			exp_thr = float(RTScript.call("get_float", "ai", "vanguard_attack_threshold", 0.5))
+		_assert(absf(float(nai.call("_attack_threshold_for", civ)) - exp_thr) < 0.0001,
+			"315P2: NORMAL attack threshold for %s is the legacy value" % civ)
+	_assert(int(nai.call("_age_up_gate")) == 8,
+		"315P2: NORMAL age-up gate is the legacy 8")
+	_assert(int(nai.call("_builder_crew")) == 1,
+		"315P2: NORMAL builder crew is the legacy shape (1 drafted)")
+	nai.free()
+	# (c) Civ adjustments stack on non-NORMAL tier bases.
+	var hai = AIScript.new()
+	hai.set("difficulty", "HARD")
+	_assert(absf(float(hai.call("_attack_threshold_for", "iron_vanguard")) - 0.4) < 0.0001,
+		"315P2: a HARD Vanguard attacks at its civ-adjusted threshold (0.6 - 0.2)")
+	_assert(int(hai.call("_villager_target_for", "iron_vanguard")) == 12,
+		"315P2: HARD Vanguard villager target is 14 - 2 (civ delta stacks)")
+	_assert(int(hai.call("_army_target_for", "iron_vanguard", 2)) == 34,
+		"315P2: HARD Vanguard army target is 30 + 4 (civ bonus stacks)")
+	_assert(absf(float(hai.call("_attack_threshold_for", "shadow_covenant")) - 0.6) < 0.0001,
+		"315P2: HARD Covenant threshold is the unadjusted tier base")
+	hai.free()
+	var eai = AIScript.new()
+	eai.set("difficulty", "EASY")
+	_assert(int(eai.call("_villager_target_for", "arcane_dominion")) == 10,
+		"315P2: EASY Dominion villager target is 8 + 2 (civ delta stacks)")
+	eai.free()
+	var xai = AIScript.new()
+	xai.set("difficulty", "EXTREME")
+	_assert(int(xai.call("_villager_target_for", "iron_vanguard")) == 14,
+		"315P2: EXTREME Vanguard villager target is 16 - 2")
+	_assert(int(xai.call("_builder_crew")) == 3,
+		"315P2: EXTREME fields the second builder crew (3)")
+	xai.free()
+	# (d) Plan variants, at the plan surface.
+	for civ in civs:
+		var ep = AIScript.new()
+		ep.set("difficulty", "EASY")
+		var eplan: Array = ep.call("_building_plan", civ)
+		_assert(not eplan.has("siege_workshop"),
+			"315P2: the EASY plan never contains the siege workshop (%s)" % civ)
+		_assert(str(eplan[eplan.size() - 1]) == "monastery",
+			"315P2: the EASY plan puts the monastery last (%s)" % civ)
+		_assert(not eplan.has("house"),
+			"315P2: the EASY plan never contains houses (%s)" % civ)
+		ep.free()
+		var np = AIScript.new()
+		var nplan: Array = np.call("_building_plan", civ)
+		_assert(nplan.has("siege_workshop"),
+			"315P2: the NORMAL plan keeps the siege workshop (%s)" % civ)
+		np.free()
+	# (e) Economy, integrated: one match fixture, an EXTREME AI
+	# faction and a human faction gathering through the real
+	# _do_gather path. The human's take is the unmodified 8;
+	# the AI's is int(8 x 1.3) = 10.
+	var fx := _f4_make_ai("warrior", false)
+	var mgr = fx["mgr"]
+	mgr.call("register_faction", 2, 1, "warrior")
+	var facs: Dictionary = mgr.get("factions")
+	for fid in [1, 2]:
+		var fd: Dictionary = facs[fid]
+		fd["resources"] = {"wood": 0, "food": 0, "gold": 0, "stone": 0}
+	mgr.set("factions", facs)
+	mgr.call("set_ai_econ_mult", 1,
+		float(AIScript.call("econ_mult_for", "EXTREME")))
+	var node1 = _f4_add_node(fx["holder"], "wood", Vector3(30, 0, 0))
+	var node2 = _f4_add_node(fx["holder"], "wood", Vector3(-30, 0, 0))
+	var v1 = _f4_add_villager(fx["holder"], 315201, Vector3(28, 0, 0))
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var v2 = UnitScript.new()
+	fx["holder"].add_child(v2)
+	v2.setup(2, "villager", null)
+	v2.set("unit_id", 315202)
+	v2.global_position = Vector3(-28, 0, 0)
+	v1.set("_gather_node", node1)
+	v2.set("_gather_node", node2)
+	v1.call("_do_gather")
+	v2.call("_do_gather")
+	_assert(int((mgr.call("get_resources", 2) as Dictionary).get("wood", 0)) == 8,
+		"315P2: the human faction gathers the unmodified 8 wood in the same match")
+	_assert(int((mgr.call("get_resources", 1) as Dictionary).get("wood", 0)) == 10,
+		"315P2: the EXTREME AI gathers int(8 x 1.3) = 10 wood through _do_gather")
+	current_scene = fx["prev_scene"]
+	# (f) Economy, the funnel itself: registration moves only
+	# the registered faction's multiplier; 1.0 un-registers.
+	var fholder := Node3D.new()
+	fholder.name = "RTS315P2Holder"
+	root.add_child(fholder)
+	var prev_scene2: Node = current_scene
+	current_scene = fholder
+	var fmgr = load("res://scripts/rts/rts_manager.gd").new()
+	fholder.add_child(fmgr)
+	fmgr.call("register_faction", 1, -1, "warrior")
+	fmgr.call("register_faction", 2, 1, "warrior")
+	var base_mult := float(fmgr.call("get_gather_mult", 2))
+	_assert(absf(float(fmgr.call("ai_econ_mult", 7)) - 1.0) < 0.0001,
+		"315P2: an unregistered faction's handicap is 1.0")
+	fmgr.call("set_ai_econ_mult", 1,
+		float(AIScript.call("econ_mult_for", "EXTREME")))
+	_assert(absf(float(fmgr.call("get_gather_mult", 1)) - base_mult * 1.3) < 0.001,
+		"315P2: the EXTREME handicap scales the gather funnel by 1.3")
+	_assert(absf(float(fmgr.call("get_gather_mult", 2)) - base_mult) < 0.0001,
+		"315P2: the human faction's funnel value is unchanged")
+	fmgr.call("set_ai_econ_mult", 1,
+		float(AIScript.call("econ_mult_for", "EASY")))
+	_assert(absf(float(fmgr.call("get_gather_mult", 1)) - base_mult * 0.75) < 0.001,
+		"315P2: the EASY handicap scales the gather funnel by 0.75")
+	fmgr.call("set_ai_econ_mult", 1, 1.0)
+	_assert(absf(float(fmgr.call("get_gather_mult", 1)) - base_mult) < 0.0001,
+		"315P2: registering NORMAL (1.0) is a true no-op")
+	fholder.free()
+	current_scene = prev_scene2
+	# (g) Houses, driven: a pop-capped HARD AI houses before
+	# its plan; NORMAL at the same cap builds its plan instead;
+	# EXTREME houses with headroom left, HARD does not.
+	fx = _f4_make_ai("warrior", true)
+	var hai2 = fx["ai"]
+	hai2.set("difficulty", "HARD")
+	for i in 30:
+		_f4_add_villager(fx["holder"], 315210 + i,
+			Vector3(24 + (i % 6) * 2, 0, (i / 6) * 2 - 4))
+	hai2.call("_ensure_buildings", "iron_vanguard")
+	var hard_house := false
+	for b in root.get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) == 1 and bool(b.get("under_construction")) \
+				and str(b.get("building_type")) == "house":
+			hard_house = true
+	_assert(hard_house,
+		"315P2: HARD queues a house when pop-capped")
+	current_scene = fx["prev_scene"]
+	fx = _f4_make_ai("warrior", true)
+	var nai2 = fx["ai"]
+	for i in 30:
+		_f4_add_villager(fx["holder"], 315250 + i,
+			Vector3(24 + (i % 6) * 2, 0, (i / 6) * 2 - 4))
+	nai2.call("_ensure_buildings", "iron_vanguard")
+	var norm_house := false
+	var norm_plan := false
+	for b in root.get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) == 1 and bool(b.get("under_construction")):
+			if str(b.get("building_type")) == "house":
+				norm_house = true
+			elif str(b.get("building_type")) == "barracks":
+				norm_plan = true
+	_assert(not norm_house and norm_plan,
+		"315P2: NORMAL never houses, even pop-capped — it builds its plan")
+	current_scene = fx["prev_scene"]
+	fx = _f4_make_ai("warrior", true)
+	var xai2 = fx["ai"]
+	xai2.set("difficulty", "EXTREME")
+	for i in 25:
+		_f4_add_villager(fx["holder"], 315290 + i,
+			Vector3(24 + (i % 6) * 2, 0, (i / 6) * 2 - 4))
+	xai2.call("_ensure_buildings", "iron_vanguard")
+	var ext_house := false
+	for b in root.get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) == 1 and bool(b.get("under_construction")) \
+				and str(b.get("building_type")) == "house":
+			ext_house = true
+	_assert(ext_house,
+		"315P2: EXTREME houses earlier (one house of headroom left)")
+	current_scene = fx["prev_scene"]
+	fx = _f4_make_ai("warrior", true)
+	var hai3 = fx["ai"]
+	hai3.set("difficulty", "HARD")
+	for i in 25:
+		_f4_add_villager(fx["holder"], 315330 + i,
+			Vector3(24 + (i % 6) * 2, 0, (i / 6) * 2 - 4))
+	hai3.call("_ensure_buildings", "iron_vanguard")
+	var hard_house_25 := false
+	for b in root.get_tree().get_nodes_in_group("rts_buildings"):
+		if int(b.get("faction")) == 1 and bool(b.get("under_construction")) \
+				and str(b.get("building_type")) == "house":
+			hard_house_25 = true
+	_assert(not hard_house_25,
+		"315P2: HARD does not house early — it waits for the cap itself")
+	current_scene = fx["prev_scene"]
+	# (h) Builder crew, driven: with every villager busy
+	# gathering, EXTREME drafts 3 builders onto its build;
+	# NORMAL drafts the legacy 1.
+	fx = _f4_make_ai("warrior", true)
+	var xai3 = fx["ai"]
+	xai3.set("difficulty", "EXTREME")
+	var cwood = _f4_add_node(fx["holder"], "wood", Vector3(30, 0, 0))
+	var crew_x: Array = []
+	for i in 3:
+		var cv = _f4_add_villager(fx["holder"], 315370 + i,
+			Vector3(28 + i * 2, 0, 2))
+		cv.call("order_gather", cwood)
+		crew_x.append(cv)
+	xai3.call("_order_build", "barracks")
+	var drafted_x := 0
+	for cv in crew_x:
+		if cv.get("_build_target") != null:
+			drafted_x += 1
+	_assert(drafted_x == 3,
+		"315P2: EXTREME drafts its full crew of 3 from busy villagers")
+	current_scene = fx["prev_scene"]
+	fx = _f4_make_ai("warrior", true)
+	var nai3 = fx["ai"]
+	var cwood2 = _f4_add_node(fx["holder"], "wood", Vector3(30, 0, 0))
+	var crew_n: Array = []
+	for i in 3:
+		var cv2 = _f4_add_villager(fx["holder"], 315380 + i,
+			Vector3(28 + i * 2, 0, 2))
+		cv2.call("order_gather", cwood2)
+		crew_n.append(cv2)
+	nai3.call("_order_build", "barracks")
+	var drafted_n := 0
+	for cv in crew_n:
+		if cv.get("_build_target") != null:
+			drafted_n += 1
+	_assert(drafted_n == 1,
+		"315P2: NORMAL drafts the legacy single builder from busy villagers")
+	current_scene = fx["prev_scene"]
+	# (i) Stamping: setup writes each slot's tier onto its AI
+	# and registers the handicap; human seats stay at 1.0.
+	var WM = load("res://scripts/rts/warlord_map.gd")
+	var nm: Node = root.get_node("NetworkManager")
+	var saved_mode: String = str(nm.get("host_mode"))
+	var saved_slots: Array = (nm.get("warlord_slots") as Array).duplicate(true)
+	var saved_map: Dictionary = (nm.get("warlord_map") as Dictionary).duplicate(true)
+	var saved_map_name: String = str(nm.get("warlord_map_name"))
+	var std_text := FileAccess.get_file_as_string(
+		"res://data/maps/standard.json")
+	var std: Dictionary = WM.parse_map(std_text).get("map", {})
+	nm.set("host_mode", "warlord")
+	nm.set("warlord_map", std)
+	nm.set("warlord_map_name", "standard")
+	var mixed: Array = []
+	for i in 12:
+		mixed.append({"type": "closed", "difficulty": "NORMAL"})
+	mixed[0] = {"type": "human", "difficulty": "NORMAL"}
+	mixed[1] = {"type": "ai", "difficulty": "EXTREME"}
+	mixed[2] = {"type": "human", "difficulty": "NORMAL"}
+	mixed[3] = {"type": "ai", "difficulty": "HARD"}
+	nm.call("set_warlord_slots", mixed)
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_manager", "rts_camera"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			n.free()
+	var match_scene: PackedScene = load(
+		"res://scenes/rts/warlord_match.tscn") as PackedScene
+	var wmatch: Node = match_scene.instantiate()
+	root.add_child(wmatch)
+	var prev_scene3: Node = current_scene
+	current_scene = wmatch
+	wmatch.call("_do_faction_setup")
+	var ai_by_fid := {}
+	for a in wmatch.find_children("*", "AIWarlord", true, false):
+		ai_by_fid[int(a.get("faction_id"))] = a
+	_assert(ai_by_fid.size() == 2 and ai_by_fid.has(1) and ai_by_fid.has(3),
+		"315P2: the mixed table spawns its two AIs (factions 1 and 3)")
+	_assert(str(ai_by_fid[1].get("difficulty")) == "EXTREME",
+		"315P2: setup stamps the EXTREME slot's tier on its AI")
+	_assert(str(ai_by_fid[3].get("difficulty")) == "HARD",
+		"315P2: setup stamps the HARD slot's tier on its AI")
+	var smgr = wmatch.get("_rts_manager")
+	_assert(absf(float(smgr.call("ai_econ_mult", 1)) - 1.3) < 0.0001,
+		"315P2: setup registers the EXTREME handicap (1.3)")
+	_assert(absf(float(smgr.call("ai_econ_mult", 3)) - 1.15) < 0.0001,
+		"315P2: setup registers the HARD handicap (1.15)")
+	_assert(absf(float(smgr.call("ai_econ_mult", 0)) - 1.0) < 0.0001
+			and absf(float(smgr.call("ai_econ_mult", 2)) - 1.0) < 0.0001,
+		"315P2: human seats (host + driverless) are never registered")
+	wmatch.free()
+	current_scene = prev_scene3
+	# (j) The picker: source pins + a driven cycle on the real
+	# menu. The handler writes through set_warlord_slots, so
+	# the table (and everything reading it) moves.
+	var msrc := FileAccess.get_file_as_string(
+		"res://scripts/ui/main_menu.gd")
+	_assert(_bughunt_body(msrc, "_on_faction_slot_difficulty_pressed").contains(
+			"set_warlord_slots"),
+		"315P2: the difficulty picker writes through set_warlord_slots")
+	_assert(_bughunt_body(msrc, "_on_faction_slot_difficulty_pressed").contains(
+			"WARLORD_DIFFICULTIES"),
+		"315P2: the difficulty picker cycles the tier list")
+	nm.call("set_warlord_slots", nm.call("default_warlord_slots"))
+	var mm = load("res://scenes/ui/main_menu.tscn").instantiate()
+	root.add_child(mm)
+	if mm.get("_host_save_list") == null:
+		mm.call("_build_host_tabs")
+	mm.call("_refresh_faction_rows")
+	var rows: Array = mm.get("_host_faction_row_controls")
+	var diff_btn = (rows[1] as Dictionary)["diff"]
+	_assert(diff_btn is Button and (diff_btn as Button).visible
+			and str((diff_btn as Button).text) == "NORMAL",
+		"315P2: the AI row exposes a difficulty picker button (NORMAL)")
+	mm.call("_on_faction_slot_difficulty_pressed", 1)
+	var after1: Array = nm.get("warlord_slots")
+	_assert(str((after1[1] as Dictionary).get("difficulty", "")) == "HARD",
+		"315P2: one picker press writes HARD into the slot table")
+	_assert(str((((mm.get("_host_faction_row_controls") as Array)[1]
+			as Dictionary)["diff"] as Button).text) == "HARD",
+		"315P2: the picker re-renders at the new tier")
+	mm.call("_on_faction_slot_difficulty_pressed", 1)
+	mm.call("_on_faction_slot_difficulty_pressed", 1)
+	mm.call("_on_faction_slot_difficulty_pressed", 1)
+	var after4: Array = nm.get("warlord_slots")
+	_assert(str((after4[1] as Dictionary).get("difficulty", "")) == "NORMAL",
+		"315P2: the picker cycles EXTREME -> EASY -> NORMAL (full loop)")
+	mm.call("_on_faction_slot_difficulty_pressed", 0)
+	var after5: Array = nm.get("warlord_slots")
+	_assert(str((after5[0] as Dictionary).get("difficulty", "")) == "NORMAL"
+			and str((after5[0] as Dictionary).get("type", "")) == "human",
+		"315P2: the picker ignores non-AI slots (host seat untouched)")
+	mm.free()
+	# Restore NM state.
+	nm.call("set_warlord_slots", saved_slots)
+	nm.set("host_mode", saved_mode)
+	nm.set("warlord_map", saved_map)
+	nm.set("warlord_map_name", saved_map_name)
+	print("[Playtest] Warlord difficulty tiers (issue #315 P2) done.")
+
 ## v1 tool writes the §5 format and round-trips; (ii) an unplayable
 ## map cannot be saved and cannot be hosted (the picker list names
 ## the failure); (iii) height-aware picking lands on a +6 tier (the

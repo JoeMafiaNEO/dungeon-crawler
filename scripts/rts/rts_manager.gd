@@ -988,6 +988,26 @@ func get_pop_cap(faction_id: int) -> int:
 	return cap
 
 
+## Issue #315 P2 (spec §3): the per-faction AI economy
+## handicap, registered by the match setup for AI-driven
+## factions only (faction_id -> gather multiplier). Absent =
+## 1.0, so human factions and every unregistered context
+## (dungeon mode included) gather at exactly the pre-P2 rate.
+## The registration is server-side, where gathering happens.
+var _ai_econ_mult: Dictionary = {}
+
+
+func set_ai_econ_mult(faction_id: int, mult: float) -> void:
+	if is_equal_approx(mult, 1.0):
+		_ai_econ_mult.erase(faction_id)
+	else:
+		_ai_econ_mult[faction_id] = mult
+
+
+func ai_econ_mult(faction_id: int) -> float:
+	return float(_ai_econ_mult.get(faction_id, 1.0))
+
+
 func get_gather_mult(faction_id: int) -> float:
 	var civ := get_civ(faction_id)
 	var civ_mult := civ.gather_rate_mult if civ else 1.0
@@ -996,6 +1016,10 @@ func get_gather_mult(faction_id: int) -> float:
 	# Issue #297: Ley Lines tech.
 	if has_tech(faction_id, "ley_lines"):
 		mult *= 1.25
+	# Issue #315 P2: the AI difficulty handicap rides the same
+	# funnel every gather credit flows through (node gathering
+	# and farm yield both scale by this multiplier).
+	mult *= ai_econ_mult(faction_id)
 	return mult
 
 

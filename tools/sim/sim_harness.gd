@@ -17,6 +17,12 @@ extends Node
 ##   --timeout M      per-match cap in sim-minutes (default 25)
 ##   --out DIR        report directory, res://-relative (default tools/sim/output)
 ##   --seasons        enable Warlord Seasons during sim (issue #10 Phase 2)
+##   --tiers A,B,C    issue #315 P2: stamp a difficulty tier per faction
+##                    slot (sorted faction ids, in order) and register its
+##                    economy handicap — the tier-vs-tier sanity leg
+##   --pure           issue #315 P2: skip the systems orchestration (no
+##                    stipends, no forced age-ups, no support buildings)
+##                    so a tier leg measures the AI itself
 
 const CLASSES := ["warrior", "rogue", "mage"]
 const CIV_OF := {"warrior": "iron_vanguard", "rogue": "shadow_covenant", "mage": "arcane_dominion"}
@@ -29,6 +35,9 @@ var _timeout_min := 25.0
 var _out_dir := "tools/sim/output"
 ## Issue #10 Phase 2: enable Warlord Seasons during sim matches.
 var _seasons := false
+## Issue #315 P2: per-slot difficulty tiers (empty = un-tiered run).
+var _tiers: Array = []
+var _pure := false
 
 var _winner := -1
 var _results: Array = []
@@ -68,6 +77,12 @@ func _parse_args() -> void:
 			i += 2
 		elif args[i] == "--seasons":
 			_seasons = true
+			i += 1
+		elif args[i] == "--tiers" and i + 1 < args.size():
+			_tiers = args[i + 1].split(",")
+			i += 2
+		elif args[i] == "--pure":
+			_pure = true
 			i += 1
 		else:
 			i += 1
@@ -140,6 +155,27 @@ func _run_match(m: int) -> void:
 			ai.faction_id = int(fid)
 			dungeon.add_child(ai)
 
+	# Issue #315 P2: stamp the requested tiers (slot order =
+	# sorted faction ids) and register each tier's economy
+	# handicap on the manager — the same two writes the
+	# standalone match setup performs per AI slot.
+	var tier_of := {}
+	if not _tiers.is_empty():
+		var fids_sorted := mgr.factions.keys()
+		fids_sorted.sort()
+		for child in dungeon.get_children():
+			if not (child is AIWarlord):
+				continue
+			var cfid := int(child.get("faction_id"))
+			var sidx := fids_sorted.find(cfid)
+			if sidx < 0 or sidx >= _tiers.size():
+				continue
+			var tname := str(_tiers[sidx]).strip_edges().to_upper()
+			child.set("difficulty", tname)
+			mgr.set_ai_econ_mult(cfid, AIWarlord.econ_mult_for(tname))
+			tier_of[cfid] = tname
+		print("[Sim] match %d: tiers=%s" % [m, str(tier_of)])
+
 	var civs := {}
 	for fid in mgr.factions:
 		civs[int(fid)] = (mgr.get_civ(int(fid)) as CivData).civ_id
@@ -151,8 +187,10 @@ func _run_match(m: int) -> void:
 	# Harness-side orchestration: the built-in AI never builds markets,
 	# monasteries, siege workshops, or docks, so drive those systems here
 	# using only existing game actions (construction, training, orders).
-	# Runs interleaved with the main sample loop below.
-	_orchestrate_systems(dungeon, mgr)
+	# Runs interleaved with the main sample loop below. Skipped on a
+	# --pure run (issue #315 P2 tier legs measure the AI itself).
+	if not _pure:
+		_orchestrate_systems(dungeon, mgr)
 
 	# Sample the economy every 30 sim-seconds until someone wins or we time out.
 	var samples: Array = []
@@ -169,6 +207,7 @@ func _run_match(m: int) -> void:
 	var result := {
 		"match": m, "seed": match_seed,
 		"civs": civs,
+		"tiers": tier_of,
 		"winner": _winner,
 		"duration_s": duration,
 		"samples": samples,
@@ -592,6 +631,31 @@ func _civ_wins() -> Dictionary:
 	return wins
 
 
+## Issue #315 P2: wins by difficulty tier (tiered runs only).
+## Timeouts credit the draw leader's tier under "leads" so a
+## run of unfinished matches still reads as a strength signal.
+func _tier_wins() -> Dictionary:
+	var out := {}
+	for r in _results:
+		var tiers: Dictionary = r.get("tiers", {})
+		if tiers.is_empty():
+			continue
+		for fid in tiers:
+			var t := str(tiers[fid])
+			if not out.has(t):
+				out[t] = {"wins": 0, "leads": 0, "matches": 0}
+			out[t]["matches"] = int(out[t]["matches"]) + 1
+		var w := int(r["winner"])
+		if w >= 0 and tiers.has(w):
+			var wt := str(tiers[w])
+			out[wt]["wins"] = int(out[wt]["wins"]) + 1
+		elif w < 0 and int(r.get("draw_leader", -1)) >= 0 \
+				and tiers.has(int(r["draw_leader"])):
+			var lt := str(tiers[int(r["draw_leader"])])
+			out[lt]["leads"] = int(out[lt]["leads"]) + 1
+	return out
+
+
 ## Issue #10 Phase 2: wins broken down by which season was active at match end.
 func _season_wins() -> Dictionary:
 	# season_id -> {civ -> wins, "matches": count}
@@ -652,6 +716,15 @@ func _render_summary(payload: Dictionary) -> String:
 		lines.append("  %s: %d wins (%.0f%%)" % [civ, int(wins[civ]), 100.0 * float(wins[civ]) / maxf(1.0, float(total))])
 	if int(wins["draw"]) > 0:
 		lines.append("  draws/timeouts: %d" % int(wins["draw"]))
+	# Issue #315 P2: tier tally on tiered runs.
+	var tier_wins := _tier_wins()
+	if not tier_wins.is_empty():
+		lines.append("  -- difficulty tiers (issue #315 P2) --")
+		for t in ["EXTREME", "HARD", "NORMAL", "EASY"]:
+			if tier_wins.has(t):
+				var d: Dictionary = tier_wins[t]
+				lines.append("  %s: %d wins, %d timeout-leads (%d matches)" % [
+					t, int(d["wins"]), int(d["leads"]), int(d["matches"])])
 	# Issue #10 Phase 2: per-season breakdown + 15-point balance gate.
 	if _seasons:
 		var by_season := _season_wins()
@@ -695,6 +768,19 @@ func _render_markdown(payload: Dictionary) -> String:
 	if int(wins["draw"]) > 0:
 		L.append("| draw/timeout | %d | |" % int(wins["draw"]))
 	L.append("")
+	# Issue #315 P2: tier table on tiered runs.
+	var tier_wins := _tier_wins()
+	if not tier_wins.is_empty():
+		L.append("## Difficulty tiers (issue #315 P2)")
+		L.append("")
+		L.append("| Tier | Wins | Timeout-leads | Matches |")
+		L.append("|---|---|---|---|")
+		for t in ["EXTREME", "HARD", "NORMAL", "EASY"]:
+			if tier_wins.has(t):
+				var d: Dictionary = tier_wins[t]
+				L.append("| %s | %d | %d | %d |" % [
+					t, int(d["wins"]), int(d["leads"]), int(d["matches"])])
+		L.append("")
 	# Issue #10 Phase 2: seasons section.
 	if bool(payload.get("seasons_enabled", false)):
 		L.append("## Warlord Seasons (issue #10)")

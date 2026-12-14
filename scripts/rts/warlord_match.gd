@@ -222,7 +222,8 @@ func _do_faction_setup() -> void:
 	peers.sort()
 	var humans: Array[int] = [1]
 	humans.append_array(peers)
-	# The faction plan, in slot order: {"peer", "ai"} per faction.
+	# The faction plan, in slot order: {"peer", "ai"} per faction
+	# (AI entries also carry the slot's difficulty tier, #315 P2).
 	var plan: Array = []
 	var next_human := 0
 	for slot in _slots:
@@ -234,7 +235,9 @@ func _do_faction_setup() -> void:
 			next_human += 1
 			plan.append({"peer": peer, "ai": false})
 		elif st == "ai":
-			plan.append({"peer": -1, "ai": true})
+			plan.append({"peer": -1, "ai": true,
+				"difficulty": str((slot as Dictionary).get(
+					"difficulty", "NORMAL"))})
 	while next_human < humans.size():
 		plan.append({"peer": humans[next_human], "ai": false})
 		next_human += 1
@@ -282,6 +285,13 @@ func _do_faction_setup() -> void:
 		if is_ai:
 			var ai := AIWarlord.new()
 			ai.faction_id = fid
+			# Issue #315 P2: stamp the slot's tier on the AI and
+			# register its economy handicap on the manager (the
+			# gather funnel reads it server-side; human factions
+			# are never registered and stay at 1.0).
+			ai.difficulty = str(entry.get("difficulty", "NORMAL"))
+			_rts_manager.set_ai_econ_mult(fid,
+				AIWarlord.econ_mult_for(ai.difficulty))
 			add_child(ai)
 		faction_ids.append(fid)
 	# Spawn bases + starting clusters + map nodes. Starts are

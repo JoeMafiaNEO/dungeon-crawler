@@ -1430,11 +1430,11 @@ func _build_host_tabs() -> void:
 	_refresh_warlord_map_picker()
 	# --- Tab 4: Factions (issue #315) ---
 	# The Warlord slot grid: 12 compact rows over the slot table.
-	# Host-phase editing only; the difficulty shown per AI slot is
-	# a read-only label in P1 (the picker lands with the tiers in
-	# P2) and the team column is a disabled placeholder (steppers
-	# land in P3). Fit: derived line + 12 rows x 23px + warning
-	# inside the 560x360 tab box, no scroll.
+	# Host-phase editing only; the difficulty per AI slot is a
+	# cycle picker (P2 — it was a read-only label in P1) and the
+	# team column is a disabled placeholder (steppers land in
+	# P3). Fit: derived line + 12 rows x 23px + warning inside
+	# the 560x360 tab box, no scroll.
 	var t4 := VBoxContainer.new()
 	t4.name = "Factions"
 	t4.add_theme_constant_override("separation", 4)
@@ -1479,10 +1479,11 @@ func _build_host_tabs() -> void:
 		type_btn.add_theme_font_size_override("font_size", 13)
 		type_btn.pressed.connect(_on_faction_slot_type_pressed.bind(i))
 		row.add_child(type_btn)
-		var diff := Label.new()
+		var diff := Button.new()
 		diff.name = "Difficulty"
-		diff.custom_minimum_size = Vector2(64, 0)
+		diff.custom_minimum_size = Vector2(78, 22)
 		diff.add_theme_font_size_override("font_size", 13)
+		diff.pressed.connect(_on_faction_slot_difficulty_pressed.bind(i))
 		row.add_child(diff)
 		var team := Label.new()
 		team.name = "Team"
@@ -1829,7 +1830,7 @@ func _set_factions_warn(message: String) -> void:
 ## Issue #315: re-derive every Factions row from the slot table:
 ## the derived-count line, each slot's faction color chip (the
 ## color of the faction the slot becomes — closed slots dim),
-## type button, AI difficulty label, and occupant text. Occupant
+## type button, AI difficulty picker, and occupant text. Occupant
 ## names come from the lobby roster when one exists (slot 1 is
 ## always the host); host-phase before hosting shows "Host" and
 ## dashes only.
@@ -1866,7 +1867,7 @@ func _refresh_faction_rows() -> void:
 			"closed": "Open (Closed)"}[type]
 		# Slot 1 is the host's seat: Human, locked.
 		type_btn.disabled = i == 0
-		var diff := ctrls["diff"] as Label
+		var diff := ctrls["diff"] as Button
 		diff.visible = type == "ai"
 		diff.text = str(slot.get("difficulty", "NORMAL"))
 		var occ := ctrls["occ"] as Label
@@ -1913,6 +1914,29 @@ func _on_faction_slot_type_pressed(idx: int) -> void:
 	_set_factions_warn("")
 	_refresh_faction_rows()
 	_refresh_warlord_count_warn()
+
+
+## Issue #315 P2: cycle one AI slot's difficulty tier
+## (EASY -> NORMAL -> HARD -> EXTREME -> EASY) through the same
+## table write the type cycle uses — the derived mirrors, the
+## lobby-data codec, and the in-lobby summary all read the one
+## table, so the picker's change is what every other surface
+## shows. Difficulty never changes the faction counts, so no
+## guard applies here.
+func _on_faction_slot_difficulty_pressed(idx: int) -> void:
+	AudioManager.sfx("ui_click")
+	if idx < 0 or idx >= NetworkManager.WARLORD_SLOT_COUNT:
+		return
+	var slots: Array = NetworkManager.warlord_slots.duplicate(true)
+	var slot: Dictionary = slots[idx]
+	if str(slot.get("type", "closed")) != "ai":
+		return
+	var tiers: Array = NetworkManager.WARLORD_DIFFICULTIES
+	var cur := tiers.find(str(slot.get("difficulty", "NORMAL")))
+	slot["difficulty"] = str(tiers[(cur + 1) % tiers.size()])
+	NetworkManager.set_warlord_slots(slots)
+	_set_factions_warn("")
+	_refresh_faction_rows()
 
 
 ## Issue #315: the in-lobby read-only Warlord slot summary —
