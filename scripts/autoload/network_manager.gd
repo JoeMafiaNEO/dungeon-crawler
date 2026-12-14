@@ -102,14 +102,15 @@ var warlord_ai_fill: bool = true:
 ## slots, fill = any AI slot; the setters on those vars rebuild
 ## the table from a legacy count/fill pair, so the editor's
 ## count/fill writes and the table can never disagree). 12 slots,
-## each {"type": "human"|"ai"|"closed", "difficulty": tier name}.
-## Slot 0 is the host's — Human, locked. The initial table
-## reproduces the legacy default exactly: 1 Human + 3 AI at
-## NORMAL + 8 closed == 4 factions, AI fill on. Difficulty is
-## data only in P1 (tiers apply in P2); there is no team field
-## (P3). Slot editing is host-phase only (the menu's Factions
-## tab); clients receive the table via lobby data + the launch
-## RPC and show it read-only.
+## each {"type": "human"|"ai"|"closed", "difficulty": tier name,
+## "team": 0..4}. Slot 0 is the host's — Human, locked. The
+## initial table reproduces the legacy default exactly: 1 Human
+## + 3 AI at NORMAL + 8 closed == 4 factions, AI fill on.
+## Difficulty tiers apply in P2; the team field lands in P3
+## (0 = "—", free-for-all: every faction its own team; 1..4 =
+## shared team numbers). Slot editing is host-phase only (the
+## menu's Factions tab); clients receive the table via lobby
+## data + the launch RPC and show it read-only.
 const WARLORD_SLOT_COUNT := 12
 const WARLORD_DIFFICULTIES: Array[String] = ["EASY", "NORMAL", "HARD", "EXTREME"]
 var warlord_slots: Array = default_warlord_slots()
@@ -122,11 +123,11 @@ static func default_warlord_slots() -> Array:
 	var slots: Array = []
 	for i in WARLORD_SLOT_COUNT:
 		if i == 0:
-			slots.append({"type": "human", "difficulty": "NORMAL"})
+			slots.append({"type": "human", "difficulty": "NORMAL", "team": 0})
 		elif i < 4:
-			slots.append({"type": "ai", "difficulty": "NORMAL"})
+			slots.append({"type": "ai", "difficulty": "NORMAL", "team": 0})
 		else:
-			slots.append({"type": "closed", "difficulty": "NORMAL"})
+			slots.append({"type": "closed", "difficulty": "NORMAL", "team": 0})
 	return slots
 
 
@@ -138,17 +139,26 @@ static func _normalize_warlord_slots(raw: Array) -> Array:
 	for i in WARLORD_SLOT_COUNT:
 		var type := "closed"
 		var difficulty := "NORMAL"
+		var team := 0
 		if i < raw.size() and raw[i] is Dictionary:
 			var d: Dictionary = raw[i]
 			type = str(d.get("type", "closed"))
 			difficulty = str(d.get("difficulty", "NORMAL"))
+			team = int(d.get("team", 0))
 		if type not in ["human", "ai", "closed"]:
 			type = "closed"
 		if difficulty not in WARLORD_DIFFICULTIES:
 			difficulty = "NORMAL"
+		if team < 0 or team > 4:
+			team = 0
+		if type == "closed":
+			# A closed slot is out of the match — its team is
+			# inert, and zeroing it keeps the codec total (the
+			# "C" token carries no team digit).
+			team = 0
 		if i == 0:
 			type = "human"
-		out.append({"type": type, "difficulty": difficulty})
+		out.append({"type": type, "difficulty": difficulty, "team": team})
 	return out
 
 
@@ -171,6 +181,26 @@ func warlord_slot_counts() -> Dictionary:
 		elif t == "ai":
 			ai += 1
 	return {"factions": humans + ai, "humans": humans, "ai": ai}
+
+
+## Issue #315 P3: the team grouping of the table — team number
+## (1..4) -> the slot indices (0-based) on it, non-closed slots
+## only. Empty when every slot is FFA. The menu's derived line,
+## the lobby summary and the co-op preset detection all read
+## this one grouping.
+func warlord_team_groups() -> Dictionary:
+	var groups := {}
+	for i in warlord_slots.size():
+		var d: Dictionary = warlord_slots[i]
+		if str(d.get("type", "closed")) == "closed":
+			continue
+		var team := int(d.get("team", 0))
+		if team <= 0:
+			continue
+		if not groups.has(team):
+			groups[team] = []
+		(groups[team] as Array).append(i)
+	return groups
 
 
 ## Issue #315: the Steam lobby member cap, decoupled from the
@@ -200,7 +230,7 @@ func _rebuild_warlord_slots_from_legacy() -> void:
 			type = "human"
 		elif i < warlord_faction_count:
 			type = "ai" if warlord_ai_fill else "human"
-		slots.append({"type": type, "difficulty": "NORMAL"})
+		slots.append({"type": type, "difficulty": "NORMAL", "team": 0})
 	warlord_slots = slots
 
 
@@ -208,13 +238,20 @@ func _rebuild_warlord_slots_from_legacy() -> void:
 ## token per slot, comma-joined: "H" human, "C" closed, "A"+tier
 ## letter for AI (EASY E, NORMAL N, HARD H, EXTREME X). Example
 ## (the default table): "H,AN,AN,AN,C,C,C,C,C,C,C,C".
+## Issue #315 P3: a slot on a team (1..4) appends the team digit
+## to its token ("H1", "AH2"); team 0 (FFA) appends nothing, so
+## every pre-P3 string parses to the identical table and the
+## default table's form is unchanged. Closed slots carry no
+## digit (normalize zeroes a closed slot's team).
 func serialize_warlord_slots() -> String:
 	var tokens: Array[String] = []
 	for s in warlord_slots:
 		var d: Dictionary = s
+		var team := int(d.get("team", 0))
+		var suffix := str(team) if team > 0 else ""
 		match str(d.get("type", "closed")):
 			"human":
-				tokens.append("H")
+				tokens.append("H" + suffix)
 			"ai":
 				var letter := "N"
 				match str(d.get("difficulty", "NORMAL")):
@@ -224,7 +261,7 @@ func serialize_warlord_slots() -> String:
 						letter = "H"
 					"EXTREME":
 						letter = "X"
-				tokens.append("A" + letter)
+				tokens.append("A" + letter + suffix)
 			_:
 				tokens.append("C")
 	return ",".join(tokens)
@@ -240,11 +277,16 @@ func apply_warlord_slots_string(serialized: String) -> bool:
 	var slots: Array = []
 	for tok in tokens:
 		var t := tok.strip_edges()
-		if t == "H":
-			slots.append({"type": "human", "difficulty": "NORMAL"})
-		elif t == "C":
-			slots.append({"type": "closed", "difficulty": "NORMAL"})
-		elif t.begins_with("A") and t.length() == 2:
+		if t == "C":
+			slots.append({"type": "closed", "difficulty": "NORMAL", "team": 0})
+		elif t.begins_with("H") and (t.length() == 1
+				or (t.length() == 2 and t[1] in "1234")):
+			var hteam := 0 if t.length() == 1 else int(t[1])
+			slots.append({"type": "human", "difficulty": "NORMAL",
+				"team": hteam})
+		elif t.begins_with("A") and (t.length() == 2 or t.length() == 3):
+			if t.length() == 3 and not (t[2] in "1234"):
+				return false
 			var difficulty := "NORMAL"
 			match t[1]:
 				"E":
@@ -257,7 +299,9 @@ func apply_warlord_slots_string(serialized: String) -> bool:
 					difficulty = "NORMAL"
 				_:
 					return false
-			slots.append({"type": "ai", "difficulty": difficulty})
+			var ateam := 0 if t.length() == 2 else int(t[2])
+			slots.append({"type": "ai", "difficulty": difficulty,
+				"team": ateam})
 		else:
 			return false
 	set_warlord_slots(slots)

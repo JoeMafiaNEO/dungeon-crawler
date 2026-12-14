@@ -631,9 +631,22 @@ func _attack(civ_id: String = "") -> void:
 			u.order_attack(target)
 
 
+## Issue #315 P3: enemy determination delegates to the
+## manager's one helper (team-aware: AI teammates never target
+## each other; the finders below keep their pre-P3 priority
+## order — townhall, building, unit). With no manager the
+## pre-P3 rule stands (any other faction).
+func _is_enemy(other_faction: int) -> bool:
+	if other_faction == faction_id:
+		return false
+	if manager != null:
+		return manager.are_enemies(faction_id, other_faction)
+	return true
+
+
 func _find_enemy_townhall() -> Node3D:
 	for b in get_tree().get_nodes_in_group("rts_buildings"):
-		if b.get("faction") != faction_id and b.get("building_type") == "town_hall":
+		if _is_enemy(int(b.get("faction"))) and b.get("building_type") == "town_hall":
 			return b as Node3D
 	return null
 
@@ -648,7 +661,7 @@ func _find_enemy_building() -> Node3D:
 			my_pos = b.global_position
 			break
 	for b in get_tree().get_nodes_in_group("rts_buildings"):
-		if b.get("faction") == faction_id:
+		if not _is_enemy(int(b.get("faction"))):
 			continue
 		var d: float = my_pos.distance_to(b.global_position)
 		if d < best_d:
@@ -667,7 +680,7 @@ func _find_enemy_unit() -> Node3D:
 			my_pos = b.global_position
 			break
 	for u in get_tree().get_nodes_in_group("rts_units"):
-		if int(u.get("faction")) == faction_id or not bool(u.get("alive")):
+		if not _is_enemy(int(u.get("faction"))) or not bool(u.get("alive")):
 			continue
 		var d: float = my_pos.distance_to((u as Node3D).global_position)
 		if d < best_d:

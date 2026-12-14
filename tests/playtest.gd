@@ -127,6 +127,7 @@ func _run() -> void:
 	_test_warlord_standalone_266()
 	_test_warlord_slots_315()
 	_test_warlord_tiers_315p2()
+	_test_warlord_teams_315p3()
 	_test_warlord_editor_266p2()
 	_test_editor_perf_267()
 	_test_splash_268()
@@ -16709,6 +16710,495 @@ func _test_warlord_tiers_315p2() -> void:
 	nm.set("warlord_map", saved_map)
 	nm.set("warlord_map_name", saved_map_name)
 	print("[Playtest] Warlord difficulty tiers (issue #315 P2) done.")
+
+
+## Issue #315 P3 helpers: clear the RTS groups between fixtures
+## (the F4 pattern) and build bare units/buildings whose hash
+## cell is seeded at the driven position (position is set BEFORE
+## add_child — a unit inserts into the spatial hash at _ready).
+func _p3_clear_rts_groups() -> void:
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_manager", "rts_camera"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+
+
+func _p3_unit(holder: Node, faction: int, utype: String, pos: Vector3):
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var u = UnitScript.new()
+	u.position = pos
+	holder.add_child(u)
+	u.setup(faction, utype, null)
+	return u
+
+
+func _p3_building(holder: Node, mgr, faction: int, btype: String,
+		pos: Vector3):
+	var CivDataScript: GDScript = load("res://scripts/rts/civ_data.gd")
+	var BuildingScript: GDScript = load("res://scripts/rts/building.gd")
+	var civ = CivDataScript.call("for_class", "warrior")
+	var b = BuildingScript.new()
+	b.set("building_type", btype)
+	b.set("civ", civ)
+	b.set("faction", faction)
+	b.set("rts_manager", mgr)
+	holder.add_child(b)
+	b.call("setup", faction, btype, civ)
+	b.global_position = pos
+	return b
+
+
+## Issue #315 P3 — Warlord teams + co-op (spec §4 + §5 P3).
+## Pins: the slot codec carries team (default string unchanged,
+## malformed team tokens refused, closed slots zero their team);
+## the manager's one enemy helper (teammates never enemies, FFA
+## factions enemies of all, the unregistered -99 raid hostile to
+## every registered faction and never to itself); setup passes
+## slot teams into the registry on the live scene; the winner
+## check is one-TEAM-alive in both directions with the FFA
+## reduction asserted explicitly; the results payload groups by
+## team and the screen titles the team outcome from the local
+## seat (FFA titles/labels byte-identical); targeting drives at
+## the sites themselves (unit auto-acquire skips a nearer
+## teammate for an enemy, then finds nothing; the AI townhall
+## finder likewise; monk conversion refuses a teammate and
+## takes an enemy; a -99 raider acquires a teamed victim and
+## never its fellow raider); the break vote's human-peers rule
+## holds in a team match (driven on the live scene) with its
+## outcome function source-pinned; the Factions-tab stepper and
+## presets write the table and the lobby summary names the
+## co-op teams Players/AI. Red-before: no team field, codec
+## digit, or are_enemies helper exists on the base — the
+## section's register/codec calls have no targets there.
+func _test_warlord_teams_315p3() -> void:
+	print("[Playtest] Warlord teams (issue #315 P3)...")
+	var nm: Node = root.get_node("NetworkManager")
+	var saved_mode: String = str(nm.get("host_mode"))
+	var saved_host: bool = bool(nm.get("is_host"))
+	var saved_slots: Array = (nm.get("warlord_slots") as Array).duplicate(true)
+	var saved_map: Dictionary = (nm.get("warlord_map") as Dictionary).duplicate(true)
+	var saved_map_name: String = str(nm.get("warlord_map_name"))
+	var saved_json: String = str(nm.get("warlord_map_json"))
+	var saved_hash: String = str(nm.get("warlord_map_hash"))
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	# (a) The codec carries team; the default form is unchanged.
+	var dflt: Array = nm.call("default_warlord_slots")
+	nm.call("set_warlord_slots", dflt)
+	_assert(str(nm.call("serialize_warlord_slots")) == "H,AN,AN,AN,C,C,C,C,C,C,C,C",
+		"315P3: the default table still serializes to the pre-P3 string (all teams FFA)")
+	var teamed: Array = []
+	for i in 12:
+		teamed.append({"type": "closed", "difficulty": "NORMAL", "team": 0})
+	teamed[0] = {"type": "human", "difficulty": "NORMAL", "team": 1}
+	teamed[1] = {"type": "ai", "difficulty": "NORMAL", "team": 2}
+	teamed[2] = {"type": "ai", "difficulty": "HARD", "team": 2}
+	teamed[4] = {"type": "human", "difficulty": "NORMAL", "team": 3}
+	nm.call("set_warlord_slots", teamed)
+	var tser: String = str(nm.call("serialize_warlord_slots"))
+	_assert(tser == "H1,AN2,AH2,C,H3,C,C,C,C,C,C,C",
+		"315P3: teamed slots serialize with the team digit (got %s)" % tser)
+	nm.call("set_warlord_slots", dflt)
+	_assert(bool(nm.call("apply_warlord_slots_string", tser)),
+		"315P3: the teamed string parses back")
+	_assert(str(nm.call("serialize_warlord_slots")) == tser,
+		"315P3: teamed serialize -> apply -> serialize is a fixed point")
+	var tback: Array = nm.get("warlord_slots")
+	_assert(int((tback[0] as Dictionary).get("team", -1)) == 1
+			and int((tback[1] as Dictionary).get("team", -1)) == 2
+			and int((tback[2] as Dictionary).get("team", -1)) == 2
+			and int((tback[4] as Dictionary).get("team", -1)) == 3,
+		"315P3: per-slot teams survive the round-trip")
+	_assert(not bool(nm.call("apply_warlord_slots_string",
+			"H9,AN,AN,AN,C,C,C,C,C,C,C,C")),
+		"315P3: a team digit outside 1..4 is refused (H9)")
+	_assert(not bool(nm.call("apply_warlord_slots_string",
+			"H,AN7,AN,AN,C,C,C,C,C,C,C,C")),
+		"315P3: a team digit outside 1..4 is refused (AN7)")
+	_assert(str(nm.call("serialize_warlord_slots")) == tser,
+		"315P3: the refused parses left the table untouched")
+	var clamped: Array = []
+	for i in 12:
+		clamped.append({"type": "closed", "difficulty": "NORMAL", "team": 0})
+	clamped[0] = {"type": "human", "difficulty": "NORMAL", "team": 0}
+	clamped[1] = {"type": "ai", "difficulty": "NORMAL", "team": 9}
+	clamped[2] = {"type": "closed", "difficulty": "NORMAL", "team": 3}
+	nm.call("set_warlord_slots", clamped)
+	var cback: Array = nm.get("warlord_slots")
+	_assert(int((cback[1] as Dictionary).get("team", -1)) == 0,
+		"315P3: an out-of-range team normalizes to FFA")
+	_assert(int((cback[2] as Dictionary).get("team", -1)) == 0,
+		"315P3: a closed slot's team is zeroed (inert, codec-total)")
+	# (b) The one enemy helper, on a bare manager.
+	var m1 = MgrScript.new()
+	root.add_child(m1)
+	m1.register_faction(0, 1, "warrior", "", 1)
+	m1.register_faction(1, -1, "rogue", "", 1)
+	m1.register_faction(2, -1, "mage", "", 2)
+	m1.register_faction(3, -1, "warrior")
+	_assert(int(m1.call("get_team", 0)) == 1
+			and int(m1.call("get_team", 3)) == 0,
+		"315P3: register_faction stores the team; the default is FFA (0)")
+	_assert(not bool(m1.call("are_enemies", 0, 1)),
+		"315P3: teammates are never enemies")
+	_assert(bool(m1.call("are_enemies", 0, 2)),
+		"315P3: different teams are enemies")
+	_assert(bool(m1.call("are_enemies", 0, 3))
+			and bool(m1.call("are_enemies", 3, 2)),
+		"315P3: an FFA faction is an enemy of every teamed faction")
+	_assert(not bool(m1.call("are_enemies", 0, 0)),
+		"315P3: a faction is never its own enemy")
+	_assert(bool(m1.call("are_enemies", -99, 0))
+			and bool(m1.call("are_enemies", 0, -99))
+			and not bool(m1.call("are_enemies", -99, -99)),
+		"315P3: the unregistered raid id is hostile to all registered factions, never to itself")
+	_assert(bool(m1.call("factions_on_same_team", 0, 1))
+			and not bool(m1.call("factions_on_same_team", 0, 3))
+			and bool(m1.call("factions_on_same_team", 3, 3)),
+		"315P3: same-team reads the effective key (FFA = own faction only)")
+	m1.free()
+	# (c) The winner check is one-TEAM-alive, both directions,
+	# driven through the real elimination path.
+	var wins1: Array = []
+	var fx1 := _p3_team_fixture([1, 1, 2, 2])
+	var mgr1 = fx1["mgr"]
+	mgr1.connect("winner_declared", func(w: int) -> void: wins1.append(w))
+	(fx1["units"][2] as Node).free()
+	mgr1.call("check_elimination")
+	_assert(wins1.is_empty(),
+		"315P3: no winner while both teams still stand (one Team 2 faction down)")
+	(fx1["units"][3] as Node).free()
+	mgr1.call("check_elimination")
+	_assert(wins1.size() == 1 and int(mgr1.call("get_team", int(wins1[0]))) == 1,
+		"315P3: Team 1 wins when Team 2 is fully eliminated (winner is a Team 1 faction)")
+	# (d) The results payload groups by team.
+	var payload1: Dictionary = mgr1.call("match_results", int(wins1[0]))
+	_assert(int(payload1.get("winner_team", -1)) == 1,
+		"315P3: the payload names the winning team")
+	var fteams1: Dictionary = payload1.get("faction_teams", {})
+	_assert(int(fteams1.get(0, -1)) == 1 and int(fteams1.get(1, -1)) == 1
+			and int(fteams1.get(2, -1)) == 2 and int(fteams1.get(3, -1)) == 2,
+		"315P3: the payload carries every faction's team")
+	var teams1: Dictionary = payload1.get("teams", {})
+	_assert((teams1.get(1, []) as Array) == [0, 1]
+			and (teams1.get(2, []) as Array) == [2, 3],
+		"315P3: the payload groups factions per team")
+	var tl1: Array = payload1.get("timeline", [])
+	var end1: Dictionary = tl1[tl1.size() - 1]
+	_assert(str(end1.get("event", "")) == "match_end"
+			and int(end1.get("winner_team", -1)) == 1,
+		"315P3: the match_end timeline event carries the winning team")
+	var places1: Array = payload1.get("placements", [])
+	var p1_by_fid := {}
+	for pe in places1:
+		p1_by_fid[int((pe as Dictionary).get("faction", -1))] = \
+			int((pe as Dictionary).get("placement", 0))
+	_assert(places1.size() == 4 and int(p1_by_fid.get(0, 0)) == 1
+			and int(p1_by_fid.get(1, 0)) == 1,
+		"315P3: the winner's surviving teammate places 1st alongside (co-winner, not dropped from the table)")
+	(fx1["holder"] as Node).free()
+	var wins2: Array = []
+	var fx2 := _p3_team_fixture([1, 1, 2, 2])
+	var mgr2 = fx2["mgr"]
+	mgr2.connect("winner_declared", func(w: int) -> void: wins2.append(w))
+	(fx2["units"][0] as Node).free()
+	mgr2.call("check_elimination")
+	_assert(wins2.is_empty(),
+		"315P3: no winner while both teams still stand (one Team 1 faction down)")
+	(fx2["units"][1] as Node).free()
+	mgr2.call("check_elimination")
+	_assert(wins2.size() == 1 and int(mgr2.call("get_team", int(wins2[0]))) == 2,
+		"315P3: Team 2 wins when Team 1 is fully eliminated")
+	(fx2["holder"] as Node).free()
+	# The FFA reduction, asserted explicitly: sole survivor only.
+	var wins3: Array = []
+	var fx3 := _p3_team_fixture([0, 0, 0])
+	var mgr3 = fx3["mgr"]
+	mgr3.connect("winner_declared", func(w: int) -> void: wins3.append(w))
+	(fx3["units"][0] as Node).free()
+	mgr3.call("check_elimination")
+	_assert(wins3.is_empty(),
+		"315P3: FFA — no winner at two survivors (the pre-P3 check, exactly)")
+	(fx3["units"][1] as Node).free()
+	mgr3.call("check_elimination")
+	_assert(wins3 == [2],
+		"315P3: FFA — the sole survivor wins, as before")
+	var payload3: Dictionary = mgr3.call("match_results", 2)
+	_assert(int(payload3.get("winner_team", -1)) == 0,
+		"315P3: an FFA win reports winner_team 0 (no team)")
+	var teams3: Dictionary = payload3.get("teams", {})
+	_assert(teams3.size() == 3,
+		"315P3: the FFA payload groups one faction per team key")
+	(fx3["holder"] as Node).free()
+	# The wipe: both factions fall in one pass; a winner check
+	# over the empty field afterwards emits nothing (the draw
+	# stays a draw, and its payload names no team).
+	var wins4: Array = []
+	var fx4 := _p3_team_fixture([1, 1])
+	var mgr4 = fx4["mgr"]
+	mgr4.connect("winner_declared", func(w: int) -> void: wins4.append(w))
+	(fx4["units"][0] as Node).free()
+	(fx4["units"][1] as Node).free()
+	mgr4.call("check_elimination")
+	_assert((mgr4.get("match_eliminations") as Array).size() == 2,
+		"315P3: the wipe eliminates both factions")
+	var wins4n := wins4.size()
+	mgr4.call("_check_winner")
+	_assert(wins4.size() == wins4n,
+		"315P3: _check_winner over an empty field emits nothing")
+	var draw_payload: Dictionary = mgr4.call("match_results", -1)
+	_assert(int(draw_payload.get("winner_team", -1)) == 0,
+		"315P3: the draw payload names no winning team")
+	(fx4["holder"] as Node).free()
+	# (e) The results screen titles the team outcome.
+	var ResScript = load("res://scripts/rts/warlord_results.gd")
+	var res1: Node = ResScript.new()
+	res1.set("local_faction", 0)
+	res1.call("setup", payload1, null)
+	root.add_child(res1)
+	_assert(_p3_label_texts(res1).has("VICTORY — Team 1"),
+		"315P3: the winning seat reads VICTORY — Team 1")
+	_assert(_p3_label_texts(res1).has("Faction 0 (Team 1)"),
+		"315P3: a teamed stats row names its team")
+	_assert(_p3_label_texts(res1).has("Faction 1 (Team 1)"),
+		"315P3: the surviving teammate has a stats row too")
+	_assert(_p3_label_texts(res1).has("Match ended — Team 1 wins"),
+		"315P3: the timeline names the winning team")
+	res1.free()
+	var res2: Node = ResScript.new()
+	res2.set("local_faction", 2)
+	res2.call("setup", payload1, null)
+	root.add_child(res2)
+	_assert(_p3_label_texts(res2).has("DEFEAT — Team 1 prevails"),
+		"315P3: the losing seat reads DEFEAT — Team 1 prevails")
+	res2.free()
+	var res3: Node = ResScript.new()
+	res3.call("setup", payload3, null)
+	root.add_child(res3)
+	_assert(_p3_label_texts(res3).has("VICTORY — Faction 2"),
+		"315P3: the FFA title is the pre-P3 per-faction title, exactly")
+	_assert(_p3_label_texts(res3).has("Faction 2"),
+		"315P3: FFA stats rows carry no team suffix")
+	res3.free()
+	# (f) Targeting at the sites themselves.
+	_p3_clear_rts_groups()
+	var tholder := Node3D.new()
+	tholder.name = "P3TargetHolder"
+	root.add_child(tholder)
+	var tmgr = MgrScript.new()
+	tholder.add_child(tmgr)
+	tmgr.register_faction(0, 1, "warrior", "", 1)
+	tmgr.register_faction(1, -1, "rogue", "", 1)
+	tmgr.register_faction(2, -1, "mage", "", 2)
+	var seeker = _p3_unit(tholder, 0, "spearman", Vector3(0, 0, 500))
+	var mate = _p3_unit(tholder, 1, "spearman", Vector3(2, 0, 500))
+	var foe = _p3_unit(tholder, 2, "spearman", Vector3(6, 0, 500))
+	_assert(seeker.call("_find_nearest_enemy", 30.0) == foe,
+		"315P3: auto-acquire skips the nearer teammate and takes the enemy")
+	var AIScript: GDScript = load("res://scripts/rts/ai_warlord.gd")
+	var ai = AIScript.new()
+	tholder.add_child(ai)
+	ai.set("manager", tmgr)
+	ai.set("faction_id", 0)
+	_assert(ai.call("_find_enemy_unit") == foe,
+		"315P3: the AI unit finder skips its teammate for the enemy")
+	foe.free()
+	_assert(seeker.call("_find_nearest_enemy", 30.0) == null,
+		"315P3: with only the teammate in range, auto-acquire finds nothing")
+	_assert(ai.call("_find_enemy_unit") == null,
+		"315P3: the AI unit finder likewise finds nothing")
+	var mate_th = _p3_building(tholder, tmgr, 1, "town_hall", Vector3(3, 0, 500))
+	var foe_th = _p3_building(tholder, tmgr, 2, "town_hall", Vector3(8, 0, 500))
+	_assert(seeker.call("_find_nearest_enemy", 30.0) == foe_th,
+		"315P3: auto-acquire takes the enemy town hall over the nearer teammate's")
+	_assert(ai.call("_find_enemy_townhall") == foe_th,
+		"315P3: the AI townhall finder skips its teammate's hall")
+	foe_th.free()
+	_assert(seeker.call("_find_nearest_enemy", 30.0) == null,
+		"315P3: a teammate's town hall is never auto-acquired")
+	_assert(ai.call("_find_enemy_townhall") == null,
+		"315P3: the AI townhall finder never returns a teammate's hall")
+	# Monk conversion: refused on a teammate, taken on an enemy.
+	var monk = _p3_unit(tholder, 0, "monk", Vector3(0, 0, 560))
+	var mate2 = _p3_unit(tholder, 1, "spearman", Vector3(2, 0, 560))
+	var foe2 = _p3_unit(tholder, 2, "spearman", Vector3(4, 0, 560))
+	monk.call("order_convert", monk.get_path_to(mate2))
+	_assert(monk.get("_convert_target") == null,
+		"315P3: monk conversion refuses a teammate")
+	monk.call("order_convert", monk.get_path_to(foe2))
+	_assert(monk.get("_convert_target") == foe2,
+		"315P3: monk conversion still takes an enemy")
+	# The teamless raid: a -99 raider acquires a teamed victim
+	# and never its fellow raider (the raid's hostility flows
+	# through this same acquire path).
+	var raider = _p3_unit(tholder, -99, "spearman", Vector3(0, 0, 620))
+	var raider2 = _p3_unit(tholder, -99, "spearman", Vector3(1, 0, 620))
+	var victim = _p3_unit(tholder, 0, "spearman", Vector3(3, 0, 620))
+	_assert(raider.call("_find_nearest_enemy", 20.0) == victim,
+		"315P3: a mercenary raider acquires a teamed faction's unit")
+	victim.free()
+	_assert(raider.call("_find_nearest_enemy", 20.0) == null,
+		"315P3: a raider never acquires its fellow raider")
+	tholder.free()
+	# (g) Setup consumption on the live scene + the break vote.
+	var WM = load("res://scripts/rts/warlord_map.gd")
+	var std_text := FileAccess.get_file_as_string(
+		"res://data/maps/standard.json")
+	var std: Dictionary = WM.parse_map(std_text).get("map", {})
+	nm.set("is_host", true)
+	nm.set("host_mode", "warlord")
+	nm.set("warlord_map", std)
+	nm.set("warlord_map_name", "standard")
+	nm.set("warlord_map_json", std_text)
+	nm.set("warlord_map_hash", WM.map_hash(std))
+	var coop: Array = []
+	for i in 12:
+		coop.append({"type": "closed", "difficulty": "NORMAL", "team": 0})
+	coop[0] = {"type": "human", "difficulty": "NORMAL", "team": 1}
+	coop[1] = {"type": "ai", "difficulty": "NORMAL", "team": 1}
+	coop[2] = {"type": "ai", "difficulty": "NORMAL", "team": 2}
+	coop[3] = {"type": "human", "difficulty": "NORMAL", "team": 2}
+	nm.call("set_warlord_slots", coop)
+	_p3_clear_rts_groups()
+	var match_scene: PackedScene = load(
+		"res://scenes/rts/warlord_match.tscn") as PackedScene
+	var wmatch: Node = match_scene.instantiate()
+	root.add_child(wmatch)
+	var prev_scene: Node = current_scene
+	current_scene = wmatch
+	wmatch.call("_do_faction_setup")
+	var smgr = wmatch.get("_rts_manager")
+	_assert(int(smgr.call("get_team", 0)) == 1
+			and int(smgr.call("get_team", 1)) == 1
+			and int(smgr.call("get_team", 2)) == 2
+			and int(smgr.call("get_team", 3)) == 2,
+		"315P3: setup registers each slot's team on its faction")
+	_assert((wmatch.call("_human_peers") as Array) == [1],
+		"315P3: in a team match only human peers vote (AI factions and the driverless seat cast none)")
+	_assert(int(wmatch.call("_break_vote_outcome", 1, 0, 1)) == 1
+			and int(wmatch.call("_break_vote_outcome", 0, 1, 1)) == -1
+			and int(wmatch.call("_break_vote_outcome", 1, 0, 2)) == 0,
+		"315P3: the break-vote majority rule is unchanged (majority of human peers)")
+	wmatch.free()
+	current_scene = prev_scene
+	# (h) The Factions tab: stepper, presets, summary.
+	nm.call("set_warlord_slots", nm.call("default_warlord_slots"))
+	var mm = load("res://scenes/ui/main_menu.tscn").instantiate()
+	root.add_child(mm)
+	if mm.get("_host_save_list") == null:
+		mm.call("_build_host_tabs")
+	mm.call("_refresh_faction_rows")
+	var rows: Array = mm.get("_host_faction_row_controls")
+	var team_btn = (rows[1] as Dictionary)["team"]
+	_assert(team_btn is Button and str((team_btn as Button).text) == "—"
+			and not (team_btn as Button).disabled,
+		"315P3: an AI row exposes a live team stepper (— at FFA)")
+	_assert(((rows[4] as Dictionary)["team"] as Button).disabled,
+		"315P3: a closed row's team stepper is inert")
+	mm.call("_on_faction_slot_team_pressed", 1)
+	var after_t: Array = nm.get("warlord_slots")
+	_assert(int((after_t[1] as Dictionary).get("team", -1)) == 1
+			and str((((mm.get("_host_faction_row_controls") as Array)[1]
+				as Dictionary)["team"] as Button).text) == "T1",
+		"315P3: one stepper press writes Team 1 into the table and re-renders T1")
+	mm.call("_on_faction_slot_team_pressed", 4)
+	var after_c: Array = nm.get("warlord_slots")
+	_assert(int((after_c[4] as Dictionary).get("team", -1)) == 0,
+		"315P3: the stepper ignores closed slots")
+	mm.call("_on_factions_preset_coop")
+	_assert(str(nm.call("serialize_warlord_slots")) == "H1,AN2,AN2,AN2,C,C,C,C,C,C,C,C",
+		"315P3: the Co-op vs AI preset sets humans Team 1 / AI Team 2")
+	var derived := str((mm.get("_host_factions_derived") as Label).text)
+	_assert(derived.contains("Team 1: 1") and derived.contains("Team 2: 3"),
+		"315P3: the derived line names the team sizes once teams are set")
+	mm.call("_ensure_lobby_slot_summary")
+	mm.call("_refresh_lobby_slot_summary")
+	var summary := str((mm.get("_lobby_slot_summary") as Label).text)
+	_assert(summary.contains("Teams: Players (Team 1) vs AI (Team 2)"),
+		"315P3: the lobby summary names the co-op teams Players / AI")
+	var custom: Array = []
+	for i in 12:
+		custom.append({"type": "closed", "difficulty": "NORMAL", "team": 0})
+	custom[0] = {"type": "human", "difficulty": "NORMAL", "team": 1}
+	custom[1] = {"type": "ai", "difficulty": "NORMAL", "team": 1}
+	custom[2] = {"type": "ai", "difficulty": "NORMAL", "team": 2}
+	nm.call("set_warlord_slots", custom)
+	mm.call("_refresh_lobby_slot_summary")
+	var summary2 := str((mm.get("_lobby_slot_summary") as Label).text)
+	_assert(summary2.contains("Team 1 — Slots 1, 2")
+			and summary2.contains("Team 2 — Slots 3"),
+		"315P3: a custom shape's summary lists slots per team")
+	nm.call("set_warlord_slots", nm.call("default_warlord_slots"))
+	mm.call("_on_factions_preset_coop")
+	mm.call("_on_factions_preset_ffa")
+	_assert(str(nm.call("serialize_warlord_slots")) == "H,AN,AN,AN,C,C,C,C,C,C,C,C",
+		"315P3: the Free-for-all preset clears every team (the default table's string is restored)")
+	var ffa_slots: Array = nm.get("warlord_slots")
+	var any_team := false
+	for s in ffa_slots:
+		if int((s as Dictionary).get("team", 0)) != 0:
+			any_team = true
+	_assert(not any_team,
+		"315P3: after Free-for-all every slot reads team 0")
+	mm.free()
+	# (i) Source pins: the shared helper at the sites, the raid
+	# seam, and the untouched break-vote rule.
+	var usrc := FileAccess.get_file_as_string("res://scripts/rts/unit.gd")
+	_assert(_body_of(usrc, "func _find_nearest_enemy(").contains("_is_enemy("),
+		"315P3: unit auto-acquire consults the team-aware helper")
+	_assert(_body_of(usrc, "func order_convert(").contains("_is_enemy("),
+		"315P3: monk conversion consults the team-aware helper")
+	var aisrc := FileAccess.get_file_as_string("res://scripts/rts/ai_warlord.gd")
+	_assert(_body_of(aisrc, "func _find_enemy_townhall(").contains("_is_enemy(")
+			and _body_of(aisrc, "func _find_enemy_unit(").contains("_is_enemy("),
+		"315P3: the AI finders consult the team-aware helper")
+	var ssrc := FileAccess.get_file_as_string("res://scripts/rts/season_manager.gd")
+	_assert(_body_of(ssrc, "func _do_mercenary_raid(").contains("_order_raid_attack")
+			and not _body_of(ssrc, "func _do_mercenary_raid(").contains("are_enemies"),
+		"315P3: raid victim choice stays teamless by design (hostility flows through the units' acquire)")
+	var wmsrc := FileAccess.get_file_as_string("res://scripts/rts/warlord_match.gd")
+	_assert(_body_of(wmsrc, "func _break_vote_outcome(").contains("humans / 2 + 1"),
+		"315P3: the break-vote outcome rule is untouched")
+	# Restore NM state.
+	nm.call("set_warlord_slots", saved_slots)
+	nm.set("host_mode", saved_mode)
+	nm.set("is_host", saved_host)
+	nm.set("warlord_map", saved_map)
+	nm.set("warlord_map_name", saved_map_name)
+	nm.set("warlord_map_json", saved_json)
+	nm.set("warlord_map_hash", saved_hash)
+	_p3_clear_rts_groups()
+	print("[Playtest] Warlord teams (issue #315 P3) done.")
+
+
+## Issue #315 P3 fixture: a bare manager + one spearman per
+## faction, registered with the given per-faction teams and a
+## begun match. Returns {mgr, units, holder}.
+func _p3_team_fixture(teams: Array) -> Dictionary:
+	_p3_clear_rts_groups()
+	var holder := Node3D.new()
+	holder.name = "P3TeamHolder"
+	root.add_child(holder)
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	var classes := ["warrior", "rogue", "mage", "warrior"]
+	var units: Array = []
+	var ids: Array = []
+	for i in teams.size():
+		mgr.register_faction(i, -1, classes[i % classes.size()], "",
+			int(teams[i]))
+		units.append(_p3_unit(holder, i, "spearman",
+			Vector3(400.0 + 30.0 * i, 0, 300)))
+		ids.append(i)
+	mgr.call("match_begin", ids)
+	return {"mgr": mgr, "units": units, "holder": holder}
+
+
+## Issue #315 P3: every Label text on a built results screen.
+func _p3_label_texts(res: Node) -> Array:
+	var out: Array = []
+	for l in res.find_children("*", "Label", true, false):
+		out.append((l as Label).text)
+	return out
 
 ## v1 tool writes the §5 format and round-trips; (ii) an unplayable
 ## map cannot be saved and cannot be hosted (the picker list names

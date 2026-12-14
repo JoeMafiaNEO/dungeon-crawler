@@ -368,6 +368,20 @@ func match_results(winner_faction: int) -> Dictionary:
 	var placements: Array = []
 	if winner_faction >= 0:
 		placements.append({"faction": winner_faction, "placement": 1})
+		# Issue #315 P3: the winner's surviving teammates are
+		# co-winners and place 1st alongside — without a row
+		# here they would vanish from the results table
+		# entirely. Pre-P3 the winner was always the sole
+		# survivor, so this set was empty by construction and
+		# FFA payloads are unchanged.
+		for fid in match_stats:
+			var fi := int(fid)
+			if fi == winner_faction or match_eliminations.has(fi):
+				continue
+			var frec: Dictionary = factions.get(fi, {})
+			if bool(frec.get("alive", false)) \
+					and faction_team(fi) == faction_team(winner_faction):
+				placements.append({"faction": fi, "placement": 1})
 	var elim_rev := match_eliminations.duplicate()
 	elim_rev.reverse()
 	var place := 2 if winner_faction >= 0 else 1
@@ -385,10 +399,32 @@ func match_results(winner_faction: int) -> Dictionary:
 		s["conversions"] = int(sim.get("conversions", 0))
 		s["fish_food"] = int(sim.get("fish_food", 0))
 		stats[fid] = s
+	# Issue #315 P3: team grouping rides ALONGSIDE the per-faction
+	# payload (extended, never replaced — FFA consumers read the
+	# same shape as before). "teams" maps each effective team key
+	# to its faction ids (FFA: one single-faction group each);
+	# "faction_teams" maps each faction to its raw team number
+	# (0 = FFA); "winner_team" is the winning faction's raw team
+	# number (0 for an FFA win or the draw).
+	var teams := {}
+	var faction_teams := {}
+	for fid in factions:
+		var fi := int(fid)
+		faction_teams[fi] = get_team(fi)
+		var key := faction_team(fi)
+		if not teams.has(key):
+			teams[key] = []
+		(teams[key] as Array).append(fi)
+	var winner_team := 0
+	if winner_faction >= 0:
+		winner_team = get_team(winner_faction)
 	var tl := match_timeline.duplicate()
-	tl.append({"event": "match_end", "t": match_clock_sec, "winner": winner_faction})
+	tl.append({"event": "match_end", "t": match_clock_sec,
+		"winner": winner_faction, "winner_team": winner_team})
 	return {"winner": winner_faction, "duration_sec": match_clock_sec,
-		"placements": placements, "stats": stats, "timeline": tl}
+		"placements": placements, "stats": stats, "timeline": tl,
+		"winner_team": winner_team, "teams": teams,
+		"faction_teams": faction_teams}
 
 
 func _ready() -> void:
@@ -712,8 +748,12 @@ func client_sync_army(faction_id: int, data: Dictionary) -> void:
 ## Issue #297 (F5): civ_id is the standalone civ pick (pick-derived
 ## registration, standalone only). Empty = class-mapped derivation,
 ## byte-identical to before — Warlord's Domain never passes a pick.
+## Issue #315 P3: team is the slot table's team number (1..4 shared
+## teams; 0 = free-for-all, every faction its own team). Callers
+## that never pass it (the dungeon loop, fixtures) register FFA —
+## the pre-P3 game, exactly.
 func register_faction(faction_id: int, peer_id: int, class_id: String,
-		civ_id: String = "") -> void:
+		civ_id: String = "", team: int = 0) -> void:
 	var civ := CivData.for_civ_id(civ_id) if civ_id != "" \
 		else CivData.for_class(class_id)
 	factions[faction_id] = {
@@ -728,6 +768,8 @@ func register_faction(faction_id: int, peer_id: int, class_id: String,
 		"alive": true,
 		# Issue #297: research state, tech_id -> "researching"/"done".
 		"techs": {},
+		# Issue #315 P3: the shared team number (0 = FFA).
+		"team": clampi(team, 0, 4),
 	}
 	sim_stats[faction_id] = {
 		"units_trained": {}, "conversions": 0,
@@ -735,6 +777,46 @@ func register_faction(faction_id: int, peer_id: int, class_id: String,
 	}
 	faction_peers[faction_id] = peer_id
 	_sync_resources(faction_id)
+
+
+## Issue #315 P3: the faction's raw team number (0 = FFA / not
+## registered with a team). The display + grouping value.
+func get_team(faction_id: int) -> int:
+	var f: Dictionary = factions.get(faction_id, {})
+	return int(f.get("team", 0))
+
+
+## Issue #315 P3: the EFFECTIVE team key two factions are
+## compared by. Teams 1..4 are shared keys; team 0 (FFA) maps to
+## a per-faction unique key in a range no real team can reach,
+## so an FFA faction is its own team — the pre-P3 semantics.
+func faction_team(faction_id: int) -> int:
+	var t := get_team(faction_id)
+	return t if t > 0 else faction_id + 1000
+
+
+## Issue #315 P3: same effective team (a faction is always on
+## its own team).
+func factions_on_same_team(a: int, b: int) -> bool:
+	return a == b or faction_team(a) == faction_team(b)
+
+
+## Issue #315 P3: THE enemy determination — every targeting
+## site (unit auto-acquire, order refusals, conversion, tower
+## fire, the AI's finders) consults this one helper so the
+## sites can never drift. Rules: a faction is never its own
+## enemy; registered factions are enemies unless they share a
+## team; an UNREGISTERED id (the -99 mercenary raid, event
+## units) is an enemy of every other id — the pre-P3
+## "faction != other" rule preserved for ids the registry does
+## not know, so the teamless raid stays hostile to all teams
+## and never to itself.
+func are_enemies(a: int, b: int) -> bool:
+	if a == b:
+		return false
+	if not factions.has(a) or not factions.has(b):
+		return true
+	return not factions_on_same_team(a, b)
 
 
 ## Sync resources to all peers (server -> clients).
@@ -1408,5 +1490,17 @@ func _check_winner() -> void:
 	for faction_id in factions:
 		if bool(factions[faction_id]["alive"]):
 			alive_factions.append(faction_id)
-	if alive_factions.size() == 1:
-		winner_declared.emit(alive_factions[0])
+	if alive_factions.is_empty():
+		return
+	# Issue #315 P3: one-TEAM-alive. The match ends when every
+	# surviving faction shares one effective team; the emitted
+	# winner is the first surviving faction (its team is the
+	# winning team — match_results derives the grouping). Under
+	# FFA every faction is its own team, so this reduces to the
+	# pre-P3 check exactly: it fires only at exactly one living
+	# faction, and the mutual wipe (zero alive) stays a draw.
+	var winning_team := faction_team(int(alive_factions[0]))
+	for fid in alive_factions:
+		if faction_team(int(fid)) != winning_team:
+			return
+	winner_declared.emit(alive_factions[0])

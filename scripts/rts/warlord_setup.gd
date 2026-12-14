@@ -31,10 +31,12 @@ static func spawn_pos(manager: RTSManager, faction_id: int, map_scale: float) ->
 ## dungeon's register-then-place order).
 static func register_and_place(manager: RTSManager, faction_id: int,
 		peer_id: int, class_id: String, map_scale: float,
-		civ_id: String = "") -> Vector3:
+		civ_id: String = "", team: int = 0) -> Vector3:
 	# Issue #297: civ_id is the standalone pick; the dungeon loop
 	# passes nothing and stays class-mapped.
-	manager.register_faction(faction_id, peer_id, class_id, civ_id)
+	# Issue #315 P3: team is the standalone slot's team number;
+	# the dungeon loop passes nothing and stays FFA (team 0).
+	manager.register_faction(faction_id, peer_id, class_id, civ_id, team)
 	return spawn_pos(manager, faction_id, map_scale)
 
 

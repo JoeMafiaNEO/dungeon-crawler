@@ -825,8 +825,14 @@ func _tower_shoot() -> void:
 	var t_range := _tower_range()
 	var best: Node3D = null
 	var best_d := t_range
+	# Issue #315 P3: tower fire is team-aware (the manager's one
+	# helper; pre-P3 rule when no manager resolves).
+	var mgr := _manager()
 	for u in get_tree().get_nodes_in_group("rts_units"):
-		if int(u.get("faction")) == faction:
+		var uf := int(u.get("faction"))
+		if uf == faction:
+			continue
+		if mgr != null and not mgr.are_enemies(faction, uf):
 			continue
 		var d: float = global_position.distance_to(u.global_position)
 		if d < best_d:

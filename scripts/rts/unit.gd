@@ -159,6 +159,18 @@ func _manager() -> RTSManager:
 	return m
 
 
+## Issue #315 P3: enemy determination delegates to the manager's
+## one helper (team-aware: a teammate is never a target). With
+## no manager the pre-P3 rule stands (any other faction).
+func _is_enemy(other_faction: int) -> bool:
+	if other_faction == faction:
+		return false
+	var mgr := _manager()
+	if mgr != null:
+		return mgr.are_enemies(faction, other_faction)
+	return true
+
+
 ## Issue #266: ground height at a position from the host terrain
 ## (0.0 when there is no manager — the flat dungeon floor).
 func _ground_height_at(pos: Vector3) -> float:
@@ -935,11 +947,14 @@ func rpc_order_attack(target_path: NodePath) -> void:
 	# forged or stale order must not land either. Enemy players
 	# stay targetable (designed PvP); _attack_tick's players
 	# branch is how that damage lands and is untouched.
+	# Issue #315 P3: the refusal is team-aware — a teammate's
+	# units/buildings (and a teammate player character) are not
+	# valid attack targets either.
 	if target.is_in_group("players"):
-		if int(target.get("rts_faction")) == faction:
+		if not _is_enemy(int(target.get("rts_faction"))):
 			return
 	elif target.is_in_group("rts_units") or target.is_in_group("rts_buildings"):
-		if int(target.get("faction")) == faction:
+		if not _is_enemy(int(target.get("faction"))):
 			return
 	order_attack(target)
 	# Issue #294: the player arrival path marks the target
@@ -965,7 +980,9 @@ func order_convert(target_path: NodePath) -> void:
 		return
 	if not target.is_in_group("rts_units"):
 		return
-	if int(target.get("faction")) == faction:
+	# Issue #315 P3: team-aware — a teammate is never a
+	# conversion target (pre-P3: own faction only).
+	if not _is_enemy(int(target.get("faction"))):
 		return
 	if not bool(target.get("alive")):
 		return
@@ -1290,11 +1307,11 @@ func rpc_queue_order(kind: String, pos: Vector3,
 			return
 	if kind == "attack" and target != null:
 		if target.is_in_group("players"):
-			if int(target.get("rts_faction")) == faction:
+			if not _is_enemy(int(target.get("rts_faction"))):
 				return
 		elif target.is_in_group("rts_units") \
 				or target.is_in_group("rts_buildings"):
-			if int(target.get("faction")) == faction:
+			if not _is_enemy(int(target.get("faction"))):
 				return
 	queue_order({"kind": kind, "pos": pos, "target": target,
 		"ordered": kind == "attack"})
@@ -1443,7 +1460,7 @@ func _execute_queued(entry: Dictionary) -> bool:
 			if unit_type == "monk" and target != null \
 					and is_instance_valid(target) \
 					and target.is_in_group("rts_units") \
-					and int(target.get("faction")) != faction \
+					and _is_enemy(int(target.get("faction"))) \
 					and bool(target.get("alive")) \
 					and str(target.get("unit_type")) != "monk" \
 					and str(target.get("unit_type")) != "trade_cart":
@@ -1465,12 +1482,14 @@ func _execute_queued(entry: Dictionary) -> bool:
 
 
 ## Issue #181's refusal, shared by queued execution.
+## Issue #315 P3: "own" reads team-aware — an allied (same-team)
+## target is refused exactly like an own-faction one.
 func _own_faction_target(target: Node3D) -> bool:
 	if target.is_in_group("players"):
-		return int(target.get("rts_faction")) == faction
+		return not _is_enemy(int(target.get("rts_faction")))
 	if target.is_in_group("rts_units") \
 			or target.is_in_group("rts_buildings"):
-		return int(target.get("faction")) == faction
+		return not _is_enemy(int(target.get("faction")))
 	return false
 
 
@@ -2432,7 +2451,8 @@ func _apply_attack_hit(target: Node3D, dmg: float) -> void:
 			and is_instance_valid(target):
 		_burst_cd = 5.0
 		for n in get_tree().get_nodes_in_group("rts_units"):
-			if n == target or int(n.get("faction")) == faction:
+			# Issue #315 P3: the burst spares teammates too.
+			if n == target or not _is_enemy(int(n.get("faction"))):
 				continue
 			if not bool(n.get("alive")):
 				continue
@@ -2541,7 +2561,9 @@ func _complete_conversion() -> void:
 	_cancel_convert()
 	if target == null or not is_instance_valid(target):
 		return
-	if int(target.get("faction")) == faction:
+	# Issue #315 P3: completion re-checks team-aware — a target
+	# that became a teammate mid-channel is not converted.
+	if not _is_enemy(int(target.get("faction"))):
 		return
 	if not bool(target.get("alive")):
 		return
@@ -2718,7 +2740,7 @@ func _find_nearest_enemy(max_dist: float) -> Node3D:
 		var u := n as RTSUnit
 		if u == null:
 			continue
-		if u.faction == faction:
+		if not _is_enemy(u.faction):
 			continue
 		if not u.alive or u._carried:
 			continue
@@ -2731,7 +2753,7 @@ func _find_nearest_enemy(max_dist: float) -> Node3D:
 			best = n
 	# Also check buildings.
 	for n in get_tree().get_nodes_in_group("rts_buildings"):
-		if int(n.get("faction")) == faction:
+		if not _is_enemy(int(n.get("faction"))):
 			continue
 		var d := global_position.distance_to(n.global_position)
 		if d < best_d:

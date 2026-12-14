@@ -28,6 +28,11 @@ func _ready() -> void:
 ## the exit reads "Return to Editor" and the menu button hides (both
 ## controller exits return to the editor in that mode).
 var playtest_mode := false
+## Issue #315 P3: the viewing peer's own faction (-1 = unset:
+## titles fall back to the neutral team wording). The match
+## controller sets this before setup(); it titles a team
+## outcome as victory or defeat from the local seat.
+var local_faction: int = -1
 
 
 func setup(payload: Dictionary, controller: Node) -> void:
@@ -63,7 +68,21 @@ func setup(payload: Dictionary, controller: Node) -> void:
 	panel.add_child(vbox)
 	var winner := int(payload.get("winner", -1))
 	var title := Label.new()
-	if winner >= 0:
+	# Issue #315 P3: team outcomes title the TEAM, team-neutrally
+	# ("VICTORY — Team 1" from the winning seat, "DEFEAT — Team 2
+	# prevails" from the losing one). FFA (winner_team 0) keeps
+	# the pre-P3 titles byte-for-byte; the draw title is unchanged.
+	var winner_team := int(payload.get("winner_team", 0))
+	if winner >= 0 and winner_team > 0:
+		var fteams: Dictionary = payload.get("faction_teams", {})
+		var local_team := int(fteams.get(local_faction, 0))
+		if local_faction >= 0 and local_team != winner_team:
+			title.text = "DEFEAT — Team %d prevails" % winner_team
+			title.add_theme_color_override("font_color", Color(0.85, 0.45, 0.40))
+		else:
+			title.text = "VICTORY — Team %d" % winner_team
+			title.add_theme_color_override("font_color", RTSManager.faction_color(winner))
+	elif winner >= 0:
 		title.text = "VICTORY — Faction %d" % winner
 		title.add_theme_color_override("font_color", RTSManager.faction_color(winner))
 	else:
@@ -165,7 +184,13 @@ func _build_stats_table(payload: Dictionary) -> GridContainer:
 		chip.custom_minimum_size = Vector2(14, 14)
 		grid.add_child(chip)
 		var fl := Label.new()
+		# Issue #315 P3: a teamed faction's row names its team;
+		# FFA rows keep the pre-P3 label exactly.
 		fl.text = "Faction %d" % fid
+		var fteams3: Dictionary = payload.get("faction_teams", {})
+		var fteam := int(fteams3.get(fid, 0))
+		if fteam > 0:
+			fl.text = "Faction %d (Team %d)" % [fid, fteam]
 		grid.add_child(fl)
 		var pl := Label.new()
 		pl.text = str(int(e.get("placement", 0)))
@@ -291,6 +316,9 @@ func _event_text(e: Dictionary) -> String:
 			return "Faction %d eliminated" % int(e.get("faction", -1))
 		"match_end":
 			var w := int(e.get("winner", -1))
+			# Issue #315 P3: a team win names the team.
+			if w >= 0 and int(e.get("winner_team", 0)) > 0:
+				return "Match ended — Team %d wins" % int(e["winner_team"])
 			if w >= 0:
 				return "Match ended — Faction %d wins" % w
 			return "Match ended — draw"

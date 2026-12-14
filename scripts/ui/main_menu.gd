@@ -1432,18 +1432,37 @@ func _build_host_tabs() -> void:
 	# The Warlord slot grid: 12 compact rows over the slot table.
 	# Host-phase editing only; the difficulty per AI slot is a
 	# cycle picker (P2 — it was a read-only label in P1) and the
-	# team column is a disabled placeholder (steppers land in
-	# P3). Fit: derived line + 12 rows x 23px + warning inside
-	# the 560x360 tab box, no scroll.
+	# team column is a per-slot stepper (P3) beside two preset
+	# buttons in the header row. Fit: header row + 12 rows x
+	# 23px + warning inside the 560x360 tab box, no scroll.
 	var t4 := VBoxContainer.new()
 	t4.name = "Factions"
 	t4.add_theme_constant_override("separation", 4)
 	tabs.add_child(t4)
+	var f_head := HBoxContainer.new()
+	f_head.name = "FactionsHeader"
+	f_head.add_theme_constant_override("separation", 6)
+	t4.add_child(f_head)
 	var f_derived := Label.new()
 	f_derived.name = "FactionsDerived"
 	f_derived.add_theme_font_size_override("font_size", 16)
-	t4.add_child(f_derived)
+	f_derived.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	f_head.add_child(f_derived)
 	_host_factions_derived = f_derived
+	var coop_btn := Button.new()
+	coop_btn.name = "CoopPreset"
+	coop_btn.text = "Co-op vs AI"
+	coop_btn.custom_minimum_size = Vector2(96, 24)
+	coop_btn.add_theme_font_size_override("font_size", 13)
+	coop_btn.pressed.connect(_on_factions_preset_coop)
+	f_head.add_child(coop_btn)
+	var ffa_btn := Button.new()
+	ffa_btn.name = "FfaPreset"
+	ffa_btn.text = "Free-for-all"
+	ffa_btn.custom_minimum_size = Vector2(96, 24)
+	ffa_btn.add_theme_font_size_override("font_size", 13)
+	ffa_btn.pressed.connect(_on_factions_preset_ffa)
+	f_head.add_child(ffa_btn)
 	var f_info := Label.new()
 	f_info.name = "FactionsInfo"
 	f_info.text = "Faction slots apply to Warlord Standalone matches. Pick Warlord Standalone on the Connection tab to edit them."
@@ -1485,12 +1504,12 @@ func _build_host_tabs() -> void:
 		diff.add_theme_font_size_override("font_size", 13)
 		diff.pressed.connect(_on_faction_slot_difficulty_pressed.bind(i))
 		row.add_child(diff)
-		var team := Label.new()
+		var team := Button.new()
 		team.name = "Team"
 		team.text = "—"
-		team.custom_minimum_size = Vector2(16, 0)
+		team.custom_minimum_size = Vector2(44, 22)
 		team.add_theme_font_size_override("font_size", 13)
-		team.add_theme_color_override("font_color", Color(0.55, 0.55, 0.55))
+		team.pressed.connect(_on_faction_slot_team_pressed.bind(i))
 		row.add_child(team)
 		var occ := Label.new()
 		occ.name = "Occupant"
@@ -1498,7 +1517,8 @@ func _build_host_tabs() -> void:
 		occ.add_theme_font_size_override("font_size", 13)
 		row.add_child(occ)
 		_host_faction_row_controls.append({
-			"chip": chip, "type": type_btn, "diff": diff, "occ": occ})
+			"chip": chip, "type": type_btn, "diff": diff,
+			"team": team, "occ": occ})
 	var f_warn := Label.new()
 	f_warn.name = "FactionsWarn"
 	f_warn.add_theme_color_override("font_color", Color(1.0, 0.7, 0.3))
@@ -1849,6 +1869,18 @@ func _refresh_faction_rows() -> void:
 	var counts := NetworkManager.warlord_slot_counts()
 	_host_factions_derived.text = "Factions: %d (%d human · %d AI) — need ≥2" % [
 		int(counts["factions"]), int(counts["humans"]), int(counts["ai"])]
+	# Issue #315 P3: the derived line names the team sizes once
+	# any team is set; the FFA line above is byte-identical to
+	# P1/P2 (a source pin guards the base format).
+	var groups := NetworkManager.warlord_team_groups()
+	if not groups.is_empty():
+		var keys: Array = groups.keys()
+		keys.sort()
+		var bits: Array[String] = []
+		for k in keys:
+			bits.append("Team %d: %d" % [int(k),
+				(groups[k] as Array).size()])
+		_host_factions_derived.text += " · " + " · ".join(bits)
 	var members: Array = NetworkManager.lobby_members
 	var fid := 0
 	var human_idx := 0
@@ -1870,6 +1902,12 @@ func _refresh_faction_rows() -> void:
 		var diff := ctrls["diff"] as Button
 		diff.visible = type == "ai"
 		diff.text = str(slot.get("difficulty", "NORMAL"))
+		# Issue #315 P3: the team stepper — live for Human/AI
+		# slots, "—" and inert on a closed slot.
+		var team_btn := ctrls["team"] as Button
+		var slot_team := int(slot.get("team", 0))
+		team_btn.text = "—" if slot_team == 0 else "T%d" % slot_team
+		team_btn.disabled = type == "closed"
 		var occ := ctrls["occ"] as Label
 		if i == 0:
 			occ.text = "Host"
@@ -1939,6 +1977,56 @@ func _on_faction_slot_difficulty_pressed(idx: int) -> void:
 	_refresh_faction_rows()
 
 
+## Issue #315 P3: cycle one slot's team (— -> 1 -> 2 -> 3 -> 4
+## -> —) through the same table write the other pickers use.
+## Closed slots never take a team (normalize zeroes it anyway).
+## Teams never change the faction counts, so no guard applies.
+func _on_faction_slot_team_pressed(idx: int) -> void:
+	AudioManager.sfx("ui_click")
+	if idx < 0 or idx >= NetworkManager.WARLORD_SLOT_COUNT:
+		return
+	var slots: Array = NetworkManager.warlord_slots.duplicate(true)
+	var slot: Dictionary = slots[idx]
+	if str(slot.get("type", "closed")) == "closed":
+		return
+	slot["team"] = (int(slot.get("team", 0)) + 1) % 5
+	NetworkManager.set_warlord_slots(slots)
+	_set_factions_warn("")
+	_refresh_faction_rows()
+
+
+## Issue #315 P3: the Co-op vs AI preset — every Human slot to
+## Team 1, every AI slot to Team 2 (the lobby names them
+## "Players" and "AI"; the engine stays team-neutral numbers).
+func _on_factions_preset_coop() -> void:
+	AudioManager.sfx("ui_click")
+	var slots: Array = NetworkManager.warlord_slots.duplicate(true)
+	for s in slots:
+		var d: Dictionary = s
+		match str(d.get("type", "closed")):
+			"human":
+				d["team"] = 1
+			"ai":
+				d["team"] = 2
+			_:
+				d["team"] = 0
+	NetworkManager.set_warlord_slots(slots)
+	_set_factions_warn("")
+	_refresh_faction_rows()
+
+
+## Issue #315 P3: the Free-for-all preset — every slot back to
+## "—" (each faction its own team, the pre-P3 game).
+func _on_factions_preset_ffa() -> void:
+	AudioManager.sfx("ui_click")
+	var slots: Array = NetworkManager.warlord_slots.duplicate(true)
+	for s in slots:
+		(s as Dictionary)["team"] = 0
+	NetworkManager.set_warlord_slots(slots)
+	_set_factions_warn("")
+	_refresh_faction_rows()
+
+
 ## Issue #315: the in-lobby read-only Warlord slot summary —
 ## built once (the KickButton pattern), refreshed on lobby show
 ## and on member changes. Every player sees the match's shape:
@@ -1978,6 +2066,52 @@ func _refresh_lobby_slot_summary() -> void:
 				str(slot.get("difficulty", "NORMAL"))])
 	if not ai_parts.is_empty():
 		text += "\nAI: " + " · ".join(ai_parts)
+	# Issue #315 P3: the summary reflects the team grouping once
+	# any team is set. The co-op preset's exact shape (all
+	# humans one team, all AI another, two distinct teams) is
+	# named per the fork-5 ruling — "Players"/"AI" live in this
+	# display only; custom shapes list their slots per team.
+	var groups := NetworkManager.warlord_team_groups()
+	if not groups.is_empty():
+		var keys: Array = groups.keys()
+		keys.sort()
+		var named := ""
+		if keys.size() == 2:
+			var t_humans := -1
+			var t_ai := -1
+			var mixed := false
+			for i in slots.size():
+				var sd: Dictionary = slots[i]
+				var st := str(sd.get("type", "closed"))
+				if st == "closed":
+					continue
+				var tm := int(sd.get("team", 0))
+				if tm == 0:
+					mixed = true
+				elif st == "human":
+					if t_humans == -1:
+						t_humans = tm
+					elif t_humans != tm:
+						mixed = true
+				elif st == "ai":
+					if t_ai == -1:
+						t_ai = tm
+					elif t_ai != tm:
+						mixed = true
+			if not mixed and t_humans > 0 and t_ai > 0 \
+					and t_humans != t_ai:
+				named = "Teams: Players (Team %d) vs AI (Team %d)" % [
+					t_humans, t_ai]
+		if named.is_empty():
+			var bits: Array[String] = []
+			for k in keys:
+				var idxs: Array[String] = []
+				for si in groups[k]:
+					idxs.append(str(int(si) + 1))
+				bits.append("Team %d — Slots %s" % [int(k),
+					", ".join(idxs)])
+			named = "Teams: " + " · ".join(bits)
+		text += "\n" + named
 	_lobby_slot_summary.text = text
 	_lobby_slot_summary.visible = true
 

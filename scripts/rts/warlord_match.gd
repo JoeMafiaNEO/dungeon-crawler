@@ -114,7 +114,7 @@ func _ready() -> void:
 					t = "human"
 				elif i < _faction_count:
 					t = "ai" if _ai_fill else "human"
-				_slots.append({"type": t, "difficulty": "NORMAL"})
+				_slots.append({"type": t, "difficulty": "NORMAL", "team": 0})
 	if _playtest:
 		# A playtest match may never end (the AI cannot reach the
 		# human on a disconnected map) — the exit must not wait for
@@ -223,23 +223,26 @@ func _do_faction_setup() -> void:
 	var humans: Array[int] = [1]
 	humans.append_array(peers)
 	# The faction plan, in slot order: {"peer", "ai"} per faction
-	# (AI entries also carry the slot's difficulty tier, #315 P2).
+	# (AI entries also carry the slot's difficulty tier, #315 P2;
+	# every entry carries the slot's team number, #315 P3 —
+	# overflow humans past the table carry no slot, team 0/FFA).
 	var plan: Array = []
 	var next_human := 0
 	for slot in _slots:
 		var st := str((slot as Dictionary).get("type", "closed"))
+		var slot_team := int((slot as Dictionary).get("team", 0))
 		if st == "human":
 			var peer := -1
 			if next_human < humans.size():
 				peer = humans[next_human]
 			next_human += 1
-			plan.append({"peer": peer, "ai": false})
+			plan.append({"peer": peer, "ai": false, "team": slot_team})
 		elif st == "ai":
-			plan.append({"peer": -1, "ai": true,
+			plan.append({"peer": -1, "ai": true, "team": slot_team,
 				"difficulty": str((slot as Dictionary).get(
 					"difficulty", "NORMAL"))})
 	while next_human < humans.size():
-		plan.append({"peer": humans[next_human], "ai": false})
+		plan.append({"peer": humans[next_human], "ai": false, "team": 0})
 		next_human += 1
 	var total := plan.size()
 	var nm: Node = get_tree().root.get_node_or_null("NetworkManager")
@@ -280,8 +283,10 @@ func _do_faction_setup() -> void:
 		# ring position is DISCARDED here: match bases sit at the
 		# map's starts (spec §3.4), not on the dungeon's flat ring.
 		# Issue #297: registration is pick-derived in standalone.
+		# Issue #315 P3: the slot's team registers with the faction.
 		WarlordSetup.register_and_place(_rts_manager, fid, peer, cls,
-			WarlordSetup.map_scale_for(total), civ_pick)
+			WarlordSetup.map_scale_for(total), civ_pick,
+			int(entry.get("team", 0)))
 		if is_ai:
 			var ai := AIWarlord.new()
 			ai.faction_id = fid
@@ -316,7 +321,8 @@ func _do_faction_setup() -> void:
 		if peer == 1:
 			continue
 		var civ: CivData = _rts_manager.get_civ(fid)
-		rpc_id(peer, "client_setup_warlord_match", fid, civ.civ_id)
+		rpc_id(peer, "client_setup_warlord_match", fid, civ.civ_id,
+			_rts_manager.get_team(fid))
 	_setup_local_presentation(_host_faction)
 	_rts_manager.match_begin(faction_ids)
 	_match_started = true
@@ -615,7 +621,8 @@ func _assign_late_joiner(peer: int, class_id: String,
 		if int(_rts_manager.faction_peers.get(fid, -2)) == -1:
 			_rts_manager.faction_peers[fid] = peer
 			var civ: CivData = _rts_manager.get_civ(fid)
-			rpc_id(peer, "client_setup_warlord_match", fid, civ.civ_id)
+			rpc_id(peer, "client_setup_warlord_match", fid, civ.civ_id,
+				_rts_manager.get_team(fid))
 			sync_warlord_state(peer)
 			return
 	if _rts_manager.factions.size() < _faction_count:
@@ -637,13 +644,14 @@ func _assign_late_joiner(peer: int, class_id: String,
 
 
 @rpc("any_peer", "call_local")
-func client_setup_warlord_match(my_faction: int, my_civ_id: String) -> void:
+func client_setup_warlord_match(my_faction: int, my_civ_id: String,
+		my_team: int = 0) -> void:
 	if multiplayer.is_server():
 		return
 	if multiplayer.get_remote_sender_id() != NetworkManager.server_peer_id:
 		return
 	var class_id := _class_from_civ(my_civ_id)
-	_rts_manager.register_faction(my_faction, multiplayer.get_unique_id(), class_id, my_civ_id)
+	_rts_manager.register_faction(my_faction, multiplayer.get_unique_id(), class_id, my_civ_id, my_team)
 	if _civ_select != null:
 		_civ_select.visible = false
 	_setup_complete = true
@@ -665,7 +673,7 @@ func sync_warlord_state(target_peer: int) -> void:
 			civ.civ_id if civ else "iron_vanguard",
 			int(res.get("wood", 0)), int(res.get("food", 0)),
 			int(res.get("gold", 0)), int(res.get("stone", 0)),
-			int(f.get("age", 0)))
+			int(f.get("age", 0)), int(f.get("team", 0)))
 		# Issue #297: replay research state to the late joiner.
 		var techs: Dictionary = f.get("techs", {})
 		for tech_id in techs:
@@ -702,16 +710,19 @@ func sync_warlord_state(target_peer: int) -> void:
 
 
 @rpc("any_peer", "call_local")
-func client_sync_warlord_faction(faction_id: int, peer_id: int, civ_id: String, wood: int, food: int, gold: int, stone: int, age: int) -> void:
+func client_sync_warlord_faction(faction_id: int, peer_id: int, civ_id: String, wood: int, food: int, gold: int, stone: int, age: int, team: int = 0) -> void:
 	if multiplayer.is_server():
 		return
 	if _rts_manager == null:
 		return
 	if not _rts_manager.factions.has(faction_id):
-		_rts_manager.register_faction(faction_id, peer_id, _class_from_civ(civ_id), civ_id)
+		_rts_manager.register_faction(faction_id, peer_id, _class_from_civ(civ_id), civ_id, team)
 	var f: Dictionary = _rts_manager.factions[faction_id]
 	f["resources"] = {"wood": wood, "food": food, "gold": gold, "stone": stone}
 	f["age"] = age
+	# Issue #315 P3: the client's registry carries the same team
+	# (its local enemy determination reads the same helper).
+	f["team"] = team
 	_rts_manager.resources_changed.emit(faction_id)
 
 
@@ -936,6 +947,9 @@ func client_show_results(results: Dictionary) -> void:
 		return
 	_results_screen = load("res://scripts/rts/warlord_results.gd").new()
 	_results_screen.playtest_mode = _playtest
+	# Issue #315 P3: the screen reads the local faction to title
+	# a team outcome as victory or defeat from this peer's seat.
+	_results_screen.local_faction = _local_faction
 	add_child(_results_screen)
 	_results_screen.setup(results, self)
 
