@@ -333,6 +333,12 @@ func _ready() -> void:
 	_build_charge_meter()
 	_build_ascension_indicator()
 	_build_ascend_banner()
+	# Issue #312 P3: in the scene tree the toast label sits
+	# BEFORE the pause panel, so a refusal spoken from the
+	# pause menu (every ASCEND refusal) rendered hidden
+	# behind the panel. Toasts are transient and global;
+	# they draw above the panel.
+	%ToastLabel.z_index = 50
 	_apply_healthbar_art()
 
 

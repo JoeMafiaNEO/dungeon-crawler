@@ -236,6 +236,7 @@ func _run() -> void:
 	_test_ascension()
 	_test_ascend_trigger_312()
 	_test_ascend_vote_312()
+	_test_ascend_edges_312()
 	_test_warlord_seasons()
 	_test_warlord_seasons_phase2()
 	_test_issue86_fixes()
@@ -26737,6 +26738,175 @@ func _test_ascend_vote_312() -> void:
 	NM.set("_ascend_execute_hook", Callable())
 	NM.set("_ascend_living_override", [])
 	print("[Playtest] Ascend vote (issue #312 P2) done.")
+
+
+## Issue #312 P3: eligibility edges — the ruled contexts driven
+## at the sites P1/P2 never reached: the Act 2 half of the
+## transition statics (no half-state post-reveal), the press
+## gate's own refusal branches (Warlord mode, dead sender) and
+## its LAN acceptance, the local press entry, two vote-table
+## edges (initiator withdraw keeps the others' votes; a
+## non-voter's departure disturbs nothing), the dead-but-
+## connected peer's execution, and the final label/banner
+## wording, exact.
+func _test_ascend_edges_312() -> void:
+	print("[Playtest] Ascend edges (issue #312 P3)...")
+	var NM: Node = root.get_node("NetworkManager")
+	var SM: Node = root.get_node("SaveManager")
+	var DungeonScript: GDScript = load(
+		"res://scripts/dungeon/dungeon.gd")
+	# Act 2 transition fullness: dirty every reveal / Act 2
+	# static, reset, and read each one back cleared — the
+	# post-reveal ascend must leave no half-state behind.
+	var keep_revealed: bool = DungeonScript.revealed
+	var keep_cleared: int = DungeonScript.buildings_cleared
+	var keep_anchor: Dictionary = DungeonScript.home_anchor
+	var keep_ctx: String = DungeonScript.act2_context
+	var keep_act2_cleared: Array = DungeonScript.act2_cleared
+	var keep_act2_anchor: String = DungeonScript.act2_anchor_building
+	var keep_positions: Dictionary = DungeonScript.act2_positions
+	var keep_cities: Array = DungeonScript.act2_train_cities
+	DungeonScript.revealed = true
+	DungeonScript.buildings_cleared = 3
+	DungeonScript.home_anchor = {"building": "x"}
+	DungeonScript.act2_context = "world"
+	DungeonScript.act2_cleared = ["a"]
+	DungeonScript.act2_anchor_building = "b"
+	DungeonScript.act2_positions = {1: [1.0, 2.0]}
+	DungeonScript.act2_train_cities = ["c"]
+	NM.call("ascend_reset_statics")
+	_assert(not DungeonScript.revealed
+		and DungeonScript.buildings_cleared == 0
+		and DungeonScript.home_anchor.is_empty(),
+		"312P3: the transition resets the reveal statics "
+		+ "(revealed / cleared / home anchor)")
+	_assert(DungeonScript.act2_context == ""
+		and DungeonScript.act2_cleared.is_empty()
+		and DungeonScript.act2_anchor_building == ""
+		and DungeonScript.act2_positions.is_empty()
+		and DungeonScript.act2_train_cities.is_empty(),
+		"312P3: the transition resets the Act 2 statics "
+		+ "(context / cleared / anchor / positions / train)")
+	DungeonScript.revealed = keep_revealed
+	DungeonScript.buildings_cleared = keep_cleared
+	DungeonScript.home_anchor = keep_anchor
+	DungeonScript.act2_context = keep_ctx
+	DungeonScript.act2_cleared = keep_act2_cleared
+	DungeonScript.act2_anchor_building = keep_act2_anchor
+	DungeonScript.act2_positions = keep_positions
+	DungeonScript.act2_train_cities = keep_cities
+	# The press gate at its own site (rpc_ascend_press driven
+	# directly; the suite's sender resolves to the server's own
+	# peer, the same resolution a host press takes).
+	var keep_mode: String = NM.get("active_run_mode")
+	var spoken: Array = []
+	var on_spoken := func(reason: String) -> void:
+		spoken.append(reason)
+	NM.connect("ascend_refusal_spoken", on_spoken)
+	NM.set("active_run_mode", "warlord")
+	NM.call("rpc_ascend_press")
+	_assert(spoken.size() == 1
+		and str(spoken[0]) == str(SM.call(
+			"ascend_refusal", "warlord"))
+		and not bool(NM.get("_ascend_vote_open")),
+		"312P3: a Warlord press is refused speaking at the "
+		+ "gate and opens no vote")
+	spoken.clear()
+	NM.set("active_run_mode", "mp")
+	NM.set("_ascend_living_override", [2])
+	NM.call("rpc_ascend_press")
+	_assert(spoken.size() == 1
+		and str(spoken[0]) == "You must be living to vote on ASCEND."
+		and not bool(NM.get("_ascend_vote_open")),
+		"312P3: a dead peer's press is refused speaking at "
+		+ "the gate and casts nothing")
+	spoken.clear()
+	# LAN acceptance + the local entry site: a LAN press opens
+	# the vote; pressing again through ascend_press_local
+	# withdraws it.
+	var exec_calls := [0]
+	NM.set("_ascend_execute_hook",
+		func() -> void: exec_calls[0] += 1)
+	NM.set("active_run_mode", "lan")
+	NM.set("_ascend_living_override", [1, 2])
+	NM.call("rpc_ascend_press")
+	_assert(bool(NM.get("_ascend_vote_open"))
+		and spoken.is_empty() and exec_calls[0] == 0,
+		"312P3: a LAN press is accepted at the gate — the "
+		+ "vote opens, nothing refused, nothing executed")
+	NM.call("ascend_press_local")
+	_assert(not bool(NM.get("_ascend_vote_open"))
+		and exec_calls[0] == 0,
+		"312P3: the local entry withdraws the standing vote")
+	NM.disconnect("ascend_refusal_spoken", on_spoken)
+	NM.set("active_run_mode", keep_mode)
+	# Initiator withdraw keeps the others' votes standing.
+	NM.set("_ascend_living_override", [1, 2, 3])
+	NM.call("_ascend_cast", 1)
+	NM.call("_ascend_cast", 2)
+	NM.call("_ascend_cast", 1)
+	_assert(bool(NM.get("_ascend_vote_open"))
+		and (NM.get("_ascend_votes") as Dictionary).has(2)
+		and exec_calls[0] == 0,
+		"312P3: the initiator's withdraw removes only their "
+		+ "own vote — the vote stands open on the others'")
+	NM.call("_ascend_cast", 3)
+	_assert(exec_calls[0] == 0,
+		"312P3: with the initiator withdrawn, two of three "
+		+ "is not unanimity")
+	NM.call("_ascend_cast", 1)
+	_assert(exec_calls[0] == 1,
+		"312P3: the initiator re-voting completes unanimity")
+	# A non-voter's departure disturbs nothing.
+	NM.set("_ascend_living_override", [1, 2, 3])
+	NM.call("_ascend_cast", 1)
+	NM.set("_ascend_living_override", [1, 2])
+	NM.call("ascend_on_peer_disconnected", 3)
+	_assert(bool(NM.get("_ascend_vote_open"))
+		and (NM.get("_ascend_votes") as Dictionary).has(1)
+		and exec_calls[0] == 1,
+		"312P3: a non-voter's departure leaves the vote "
+		+ "exactly as it stood")
+	NM.call("_ascend_cast", 2)
+	_assert(exec_calls[0] == 2,
+		"312P3: the undisturbed vote still completes")
+	# A dead-but-connected peer still executes: the broadcast
+	# execute site carries no living gate.
+	NM.call("client_ascend_execute")
+	_assert(exec_calls[0] == 3,
+		"312P3: the execute broadcast reaches a peer "
+		+ "regardless of living state (own-profile execution)")
+	# Label wording, final and exact: the button names the
+	# RESULTING bonus for the profile's current count.
+	var hud = load("res://scenes/ui/hud.tscn").instantiate()
+	root.add_child(hud)
+	var count_now := int(SM.call("get_ascension_count"))
+	hud.call("_refresh_ascend_label")
+	var abtn = hud.get("_ascend_btn")
+	_assert(abtn != null and abtn.text
+		== "ASCEND — Reset to Cycle 1 (+%d%% XP)" % [(count_now + 1) * 5],
+		"312P3: the ASCEND label's final wording names the "
+		+ "resulting bonus exactly")
+	hud.call("show_ascend_vote", ["A"], ["B"], true)
+	var banner = hud.get_node_or_null("AscendVoteBanner")
+	var blabel = banner.get_child(0) as Label
+	_assert(blabel != null and blabel.text.contains(
+		"your vote is in — press ASCEND again to withdraw"),
+		"312P3: the banner's voted wording names the withdraw")
+	# The refusal toast must render ABOVE the pause panel —
+	# in the scene tree it precedes the panel, so without the
+	# z-lift a pause-menu refusal is spoken into occlusion
+	# (the P3 frame caught exactly this).
+	var toast_label = hud.get_node("%ToastLabel")
+	var pause_panel = hud.get_node("%PausePanel")
+	_assert(toast_label != null and pause_panel != null
+		and toast_label.z_index > pause_panel.z_index,
+		"312P3: the refusal toast draws above the pause panel")
+	root.remove_child(hud)
+	hud.free()
+	NM.set("_ascend_execute_hook", Callable())
+	NM.set("_ascend_living_override", [])
+	print("[Playtest] Ascend edges (issue #312 P3) done.")
 
 
 func _test_warlord_seasons() -> void:
