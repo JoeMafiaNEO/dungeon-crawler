@@ -43,6 +43,17 @@ var _results_screen: WarlordResults = null
 
 var _faction_count: int = 4
 var _ai_fill: bool = true
+## Issue #315: the slot table this match was launched with
+## (from NetworkManager — lobby data / launch RPC on clients,
+## the host's Factions tab on the host). _faction_count/_ai_fill
+## above stay as the derived mirrors the legacy paths read
+## (late-join headroom); setup itself consumes the table.
+var _slots: Array = []
+## Faction id -> joined peer, for the factions a joined human
+## drives (host included). Built by _do_faction_setup from the
+## table; driverless Human slots and AI slots are absent.
+var _setup_human_peers: Dictionary = {}
+var _host_faction: int = 0
 ## Issue #266 P2: true when this match is the editor's solo-skirmish
 ## playtest — teardown returns to the editor scene (the map is
 ## stashed in NM), and an Exit Playtest button rides the match.
@@ -79,6 +90,31 @@ func _ready() -> void:
 		_faction_count = int(nm.get("warlord_faction_count"))
 		_ai_fill = bool(nm.get("warlord_ai_fill"))
 		_playtest = bool(nm.get("warlord_editor_playtest"))
+		# Issue #315: the slot table, with the derived mirrors
+		# re-derived from it. A malformed/empty table (never
+		# stamped) falls back to the legacy count/fill shape.
+		var table: Array = nm.get("warlord_slots") as Array
+		if table != null and table.size() == 12:
+			_slots = table.duplicate(true)
+			var fc := 0
+			var any_ai := false
+			for s in _slots:
+				var t := str((s as Dictionary).get("type", "closed"))
+				if t != "closed":
+					fc += 1
+				if t == "ai":
+					any_ai = true
+			_faction_count = fc
+			_ai_fill = any_ai
+		else:
+			_slots = []
+			for i in 12:
+				var t := "closed"
+				if i == 0:
+					t = "human"
+				elif i < _faction_count:
+					t = "ai" if _ai_fill else "human"
+				_slots.append({"type": t, "difficulty": "NORMAL"})
 	if _playtest:
 		# A playtest match may never end (the AI cannot reach the
 		# human on a disconnected map) — the exit must not wait for
@@ -168,9 +204,15 @@ func _all_factions_dead() -> bool:
 	return true
 
 
-## Server: register factions in join order (host first, then sorted
-## peers), fill with AI per the host's choice, spawn bases + clusters
-## + map nodes, then start the match clock.
+## Server: register factions from the slot table, in slot order
+## (issue #315): Human slots claim joined peers in join order
+## (host first, then sorted peers); an unclaimed Human slot
+## registers DRIVERLESS (a real faction, peer -1, no AIWarlord —
+## a late joiner can reclaim it); AI slots spawn one AIWarlord
+## each; closed slots register nothing. Joined humans beyond the
+## Human slots keep factions, appended after the table (the
+## pre-#315 rule: the count was a target, not a cap on humans).
+## Then spawn bases + clusters + map nodes and start the clock.
 func _do_faction_setup() -> void:
 	_setup_pending = false
 	_setup_complete = true
@@ -180,32 +222,56 @@ func _do_faction_setup() -> void:
 	peers.sort()
 	var humans: Array[int] = [1]
 	humans.append_array(peers)
-	var human_count := humans.size()
-	var ai_count := 0
-	if _ai_fill:
-		ai_count = maxi(0, _faction_count - human_count)
-	var total := human_count + ai_count
+	# The faction plan, in slot order: {"peer", "ai"} per faction.
+	var plan: Array = []
+	var next_human := 0
+	for slot in _slots:
+		var st := str((slot as Dictionary).get("type", "closed"))
+		if st == "human":
+			var peer := -1
+			if next_human < humans.size():
+				peer = humans[next_human]
+			next_human += 1
+			plan.append({"peer": peer, "ai": false})
+		elif st == "ai":
+			plan.append({"peer": -1, "ai": true})
+	while next_human < humans.size():
+		plan.append({"peer": humans[next_human], "ai": false})
+		next_human += 1
+	var total := plan.size()
 	var nm: Node = get_tree().root.get_node_or_null("NetworkManager")
+	_setup_human_peers = {}
+	_host_faction = 0
 	var faction_ids: Array[int] = []
 	for i in total:
 		var fid := i
-		var peer := -1
+		var entry: Dictionary = plan[i]
+		var peer: int = int(entry["peer"])
+		var is_ai: bool = bool(entry["ai"])
 		var cls := "warrior"
 		var civ_pick := ""
-		if i < human_count:
-			peer = humans[i]
-			if i == 0:
-				if nm != null:
-					cls = str(nm.get("selected_class_id"))
-				civ_pick = _local_civ_pick
-			else:
-				cls = str(_peer_classes.get(peer, "warrior"))
-				civ_pick = str(_peer_civs.get(peer, ""))
-			_human_factions.append(fid)
-		else:
+		if is_ai:
 			# Issue #297: AI civ random from the 4 (ruled §9.6).
 			civ_pick = AI_CIVS[_rng.randi() % AI_CIVS.size()]
 			cls = _class_from_civ(civ_pick)
+		elif peer == 1:
+			if nm != null:
+				cls = str(nm.get("selected_class_id"))
+			civ_pick = _local_civ_pick
+			_human_factions.append(fid)
+			_setup_human_peers[fid] = peer
+			_host_faction = fid
+		elif peer != -1:
+			cls = str(_peer_classes.get(peer, "warrior"))
+			civ_pick = str(_peer_civs.get(peer, ""))
+			_human_factions.append(fid)
+			_setup_human_peers[fid] = peer
+		else:
+			# Driverless Human slot: registered with peer -1 but
+			# NO AIWarlord — _human_factions membership is what
+			# lets a late joiner reclaim it (see _assign_late_
+			# joiner), exactly like a departed player's faction.
+			_human_factions.append(fid)
 		# Registration follows the dungeon's register-then-place order
 		# (WarlordSetup.spawn_pos is order-dependent). The returned
 		# ring position is DISCARDED here: match bases sit at the
@@ -213,12 +279,13 @@ func _do_faction_setup() -> void:
 		# Issue #297: registration is pick-derived in standalone.
 		WarlordSetup.register_and_place(_rts_manager, fid, peer, cls,
 			WarlordSetup.map_scale_for(total), civ_pick)
-		if peer == -1:
+		if is_ai:
 			var ai := AIWarlord.new()
 			ai.faction_id = fid
 			add_child(ai)
 		faction_ids.append(fid)
-	# Spawn bases + starting clusters + map nodes.
+	# Spawn bases + starting clusters + map nodes. Starts are
+	# consumed in slot order (faction_ids are in plan order).
 	var starts: Array = _map.get("starts", [])
 	for fid in faction_ids:
 		if fid >= starts.size():
@@ -233,19 +300,18 @@ func _do_faction_setup() -> void:
 		var npos := Vector3(npos2.x, ground_height_at(Vector3(npos2.x, 0, npos2.y)), npos2.y)
 		rpc("spawn_rts_node", str(n.get("type", "wood")), npos,
 			_rts_manager.alloc_node_id(), int(n.get("amount", -1)))
-	# Tell each client its faction, then replay the match state.
-	for i in human_count:
-		var peer := humans[i]
+	# Tell each joined client its faction, then replay the state.
+	for fid in _setup_human_peers:
+		var peer: int = int(_setup_human_peers[fid])
 		if peer == 1:
 			continue
-		var fid := i
 		var civ: CivData = _rts_manager.get_civ(fid)
 		rpc_id(peer, "client_setup_warlord_match", fid, civ.civ_id)
-	_setup_local_presentation(0)
+	_setup_local_presentation(_host_faction)
 	_rts_manager.match_begin(faction_ids)
 	_match_started = true
-	for i in human_count:
-		var peer := humans[i]
+	for fid in _setup_human_peers:
+		var peer: int = int(_setup_human_peers[fid])
 		if peer == 1:
 			continue
 		sync_warlord_state(peer)

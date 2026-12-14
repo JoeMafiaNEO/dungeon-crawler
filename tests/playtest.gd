@@ -125,6 +125,7 @@ func _run() -> void:
 	_test_threaded_bundle_264()
 	_test_chart_train_live_265()
 	_test_warlord_standalone_266()
+	_test_warlord_slots_315()
 	_test_warlord_editor_266p2()
 	_test_editor_perf_267()
 	_test_splash_268()
@@ -15751,10 +15752,13 @@ func _test_warlord_standalone_266() -> void:
 		"res://scripts/ui/main_menu.gd")
 	_assert(msrc.contains("Warlord Standalone"),
 		"266(i): the host tab offers Warlord Standalone")
-	_assert(msrc.contains("Fill empty factions with AI"),
-		"266(ii): the host tab offers AI fill (default on)")
-	_assert(msrc.contains("Faction Count (2-12, default 4)"),
-		"266(ii): the host tab re-ranges the cap slider as a faction count")
+	# Issue #315 supersedes the two #266(ii) UI pins below their
+	# original form: the AI-fill toggle and the cap-slider faction
+	# coupling are RETIRED (per-slot types + a derived cap now).
+	_assert(not msrc.contains("Fill empty factions with AI"),
+		"266(ii)/315: the AI-fill toggle is retired — AI membership is a per-slot type")
+	_assert(not msrc.contains("Faction Count (2-12, default 4)"),
+		"266(ii)/315: the cap slider no longer doubles as the faction count")
 	_assert(_bughunt_body(msrc, "_refresh_host_tabs").contains(
 			"set_tab_disabled(1"),
 		"266(ii): picking Warlord disables Tab 2")
@@ -15773,9 +15777,15 @@ func _test_warlord_standalone_266() -> void:
 		"266(ii): the faction-count default is 4")
 	_assert(nsrc.contains("warlord_ai_fill: bool = true"),
 		"266(ii): AI fill defaults on")
-	_assert(_bughunt_body(nsrc, "start_warlord_match").contains(
+	# Issue #315: the guards moved into warlord_launch_refusal
+	# (start_warlord_match is the check + broadcast shell) — the
+	# exact >=2 message is pinned where it now lives.
+	_assert(_bughunt_body(nsrc, "warlord_launch_refusal").contains(
 			"a match needs at least 2 factions"),
 		"266(iii): the launch refusal carries the exact >=2 message")
+	_assert(_bughunt_body(nsrc, "start_warlord_match").contains(
+			"warlord_launch_refusal"),
+		"266(iii)/315: the launch runs the slot-table guards first")
 	_assert(_bughunt_body(nsrc, "start_warlord_match").contains(
 			"load_warlord_match"),
 		"266(iii): the AI-fill launch path routes to load_warlord_match")
@@ -16060,6 +16070,245 @@ func _test_warlord_standalone_266() -> void:
 	_assert(_bughunt_body(msrc2, "quit_to_menu").contains("leave_lobby"),
 		"266(viii): Quit to Menu leaves the lobby")
 	print("[Playtest] Warlord standalone mode (issue #266) done.")
+
+
+## Issue #315 — Warlord PvAI P1: the slot model. Pins: the
+## default table reproduces the legacy default; the table
+## serializes compactly and round-trips (lobby data + launch RPC
+## share the one codec); the legacy count/fill vars are derived
+## mirrors (a legacy write rebuilds the equivalent table); the
+## launch guards refuse per-slot shapes with named messages;
+## _do_faction_setup consumes the table exactly (join-order
+## humans, one AIWarlord per AI slot, driverless unclaimed Human
+## slots, closed slots register nothing, starts in slot order);
+## transport + Factions-tab surface source pins. Red-before: no
+## slot concept exists on the base — the section's first NM call
+## (default_warlord_slots) has no target there.
+func _test_warlord_slots_315() -> void:
+	print("[Playtest] Warlord slot model (issue #315)...")
+	var WM = load("res://scripts/rts/warlord_map.gd")
+	var nm: Node = root.get_node("NetworkManager")
+	# Saved NM state (restored at the end, table included).
+	var saved_mode: String = str(nm.get("host_mode"))
+	var saved_host: bool = bool(nm.get("is_host"))
+	var saved_slots: Array = (nm.get("warlord_slots") as Array).duplicate(true)
+	var saved_map: Dictionary = (nm.get("warlord_map") as Dictionary).duplicate(true)
+	var saved_map_name: String = str(nm.get("warlord_map_name"))
+	var saved_json: String = str(nm.get("warlord_map_json"))
+	var saved_hash: String = str(nm.get("warlord_map_hash"))
+	var saved_err: String = str(nm.get("warlord_launch_error"))
+	var saved_cap: int = int(nm.get("lobby_player_cap"))
+	var saved_run_mode: String = str(nm.get("active_run_mode"))
+	var std_text := FileAccess.get_file_as_string(
+		"res://data/maps/standard.json")
+	var std: Dictionary = WM.parse_map(std_text).get("map", {})
+	# (a) The default table IS today's default match.
+	var dflt: Array = nm.call("default_warlord_slots")
+	_assert(dflt.size() == 12,
+		"315: the slot table has 12 slots")
+	var dtypes: Array = []
+	for s in dflt:
+		dtypes.append(str((s as Dictionary).get("type", "?")))
+	_assert(dtypes == ["human", "ai", "ai", "ai", "closed", "closed",
+			"closed", "closed", "closed", "closed", "closed", "closed"],
+		"315: the default table is 1 Human + 3 AI + 8 closed")
+	nm.call("set_warlord_slots", dflt)
+	var counts: Dictionary = nm.call("warlord_slot_counts")
+	_assert(int(counts["factions"]) == 4 and int(counts["humans"]) == 1
+			and int(counts["ai"]) == 3,
+		"315: the default table derives 4 factions (1 human, 3 AI)")
+	_assert(int(nm.get("warlord_faction_count")) == 4
+			and bool(nm.get("warlord_ai_fill")),
+		"315: the derived mirrors read count 4 / fill on for the default table")
+	_assert(int(nm.call("warlord_member_cap")) == 2,
+		"315: the member cap clamps a 1-Human table to the 2-seat floor")
+	_assert(str(nm.call("serialize_warlord_slots")) == "H,AN,AN,AN,C,C,C,C,C,C,C,C",
+		"315: the default table serializes to the compact form")
+	# (b) Round-trip: a mixed table survives serialize -> apply.
+	var custom: Array = []
+	for i in 12:
+		custom.append({"type": "closed", "difficulty": "NORMAL"})
+	custom[0] = {"type": "human", "difficulty": "NORMAL"}
+	custom[1] = {"type": "ai", "difficulty": "HARD"}
+	custom[3] = {"type": "ai", "difficulty": "EASY"}
+	custom[4] = {"type": "human", "difficulty": "NORMAL"}
+	custom[5] = {"type": "ai", "difficulty": "EXTREME"}
+	nm.call("set_warlord_slots", custom)
+	var ser: String = str(nm.call("serialize_warlord_slots"))
+	_assert(ser == "H,AH,C,AE,H,AX,C,C,C,C,C,C",
+		"315: the mixed table serializes token-per-slot (got %s)" % ser)
+	nm.call("set_warlord_slots", dflt)
+	_assert(bool(nm.call("apply_warlord_slots_string", ser)),
+		"315: the serialized table parses back")
+	_assert(str(nm.call("serialize_warlord_slots")) == ser,
+		"315: serialize -> apply -> serialize is a fixed point")
+	var back: Array = nm.get("warlord_slots")
+	_assert(str((back[1] as Dictionary).get("difficulty", "")) == "HARD"
+			and str((back[3] as Dictionary).get("difficulty", "")) == "EASY"
+			and str((back[5] as Dictionary).get("difficulty", "")) == "EXTREME",
+		"315: per-slot difficulties survive the round-trip")
+	_assert(not bool(nm.call("apply_warlord_slots_string", "H,AN")),
+		"315: a malformed table string is refused, table untouched")
+	_assert(str(nm.call("serialize_warlord_slots")) == ser,
+		"315: the refused parse left the table as it was")
+	# (c) Legacy derivation: count/fill writes rebuild the table.
+	nm.set("warlord_faction_count", 6)
+	counts = nm.call("warlord_slot_counts")
+	_assert(int(counts["factions"]) == 6 and int(counts["ai"]) == 5
+			and bool(nm.get("warlord_ai_fill")),
+		"315: a legacy count write rebuilds [host + AI fill to 6]")
+	nm.set("warlord_ai_fill", false)
+	counts = nm.call("warlord_slot_counts")
+	_assert(int(counts["factions"]) == 6 and int(counts["humans"]) == 6
+			and int(counts["ai"]) == 0
+			and int(nm.call("warlord_member_cap")) == 6,
+		"315: a legacy fill-off write rebuilds 6 Human slots; cap follows")
+	# (d) Launch guards against the table (behavioral).
+	nm.set("is_host", true)
+	nm.set("host_mode", "warlord")
+	nm.set("warlord_map", std)
+	nm.set("warlord_map_name", "standard")
+	nm.set("warlord_map_json", std_text)
+	nm.set("warlord_map_hash", WM.map_hash(std))
+	var one: Array = []
+	for i in 12:
+		one.append({"type": "human" if i == 0 else "closed",
+			"difficulty": "NORMAL"})
+	nm.call("set_warlord_slots", one)
+	_assert(str(nm.call("warlord_launch_refusal")) == "a match needs at least 2 factions — open another slot in the Factions tab",
+		"315: all-but-one-closed refuses, naming the Factions tab")
+	_assert(not bool(nm.call("start_warlord_match"))
+			and str(nm.get("warlord_launch_error")) == "a match needs at least 2 factions — open another slot in the Factions tab",
+		"315: the refusal surfaces through start_warlord_match + warlord_launch_error")
+	var two_h: Array = []
+	for i in 12:
+		two_h.append({"type": "human" if i < 2 else "closed",
+			"difficulty": "NORMAL"})
+	nm.call("set_warlord_slots", two_h)
+	_assert(str(nm.call("warlord_launch_refusal")) == "a match needs at least 2 factions — turn AI fill on or wait for another player",
+		"315: 1 joined human + 0 AI refuses with the legacy >=2 message (a second human has not joined)")
+	var one_ai: Array = []
+	for i in 12:
+		one_ai.append({"type": "closed", "difficulty": "NORMAL"})
+	one_ai[0] = {"type": "human", "difficulty": "NORMAL"}
+	one_ai[1] = {"type": "ai", "difficulty": "NORMAL"}
+	nm.call("set_warlord_slots", one_ai)
+	_assert(str(nm.call("warlord_launch_refusal")) == "",
+		"315: 1 Human + 1 AI launches (the PvAI/co-op shape)")
+	var probe_map := {
+		"format_version": 1, "name": "probe",
+		"display_name": "Probe", "size_m": 160, "seed": 1,
+		"zones": [{"center": [0, 0], "radius": 40.0, "height": 6,
+			"phase1": 0.0, "phase2": 0.0}],
+		"ramps": [], "ponds": [],
+		"starts": [{"faction": 0, "pos": [-20, 0]},
+			{"faction": 1, "pos": [20, 0]}],
+		"nodes": [{"type": "wood", "pos": [-10, 10], "amount": 1000},
+			{"type": "food", "pos": [10, 10], "amount": 800},
+			{"type": "gold", "pos": [-10, -10], "amount": 800},
+			{"type": "stone", "pos": [10, -10], "amount": 800}],
+	}
+	nm.call("set_warlord_slots", dflt)
+	nm.set("warlord_map", probe_map)
+	nm.set("warlord_map_name", "probe")
+	_assert(str(nm.call("warlord_launch_refusal")) == "The probe map has 2 starts — fewer than the 4 factions chosen.",
+		"315: factions beyond the map's starts refuse with the starts message")
+	nm.set("warlord_map", std)
+	nm.set("warlord_map_name", "standard")
+	# (e) Setup consumption, on the #266 live-scene pattern.
+	for g in ["rts_units", "rts_buildings", "rts_resources",
+			"rts_manager", "rts_camera"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			n.free()
+	var mixed: Array = []
+	for i in 12:
+		mixed.append({"type": "closed", "difficulty": "NORMAL"})
+	mixed[0] = {"type": "human", "difficulty": "NORMAL"}
+	mixed[1] = {"type": "ai", "difficulty": "NORMAL"}
+	mixed[2] = {"type": "human", "difficulty": "NORMAL"}
+	mixed[3] = {"type": "ai", "difficulty": "HARD"}
+	nm.call("set_warlord_slots", mixed)
+	var match_scene: PackedScene = load(
+		"res://scenes/rts/warlord_match.tscn") as PackedScene
+	var wmatch: Node = match_scene.instantiate()
+	root.add_child(wmatch)
+	var prev_scene: Node = current_scene
+	current_scene = wmatch
+	wmatch.call("_do_faction_setup")
+	var mgr = wmatch.get("_rts_manager")
+	_assert(int((mgr.get("factions") as Dictionary).size()) == 4,
+		"315: the mixed table registers exactly its 4 non-closed factions (8 closed register nothing)")
+	var ai_nodes: Array = wmatch.find_children("*", "AIWarlord", true, false)
+	var ai_fids: Array = []
+	for a in ai_nodes:
+		ai_fids.append(int(a.get("faction_id")))
+	_assert(ai_nodes.size() == 2 and ai_fids.has(1) and ai_fids.has(3),
+		"315: exactly one AIWarlord per AI slot (factions 1 and 3)")
+	var peers_map: Dictionary = mgr.get("faction_peers")
+	_assert(int(peers_map.get(0, -2)) == 1,
+		"315: the host takes the first Human slot (faction 0, join order)")
+	_assert(int(peers_map.get(2, -2)) == -1
+			and (wmatch.get("_human_factions") as Array).has(2)
+			and not ai_fids.has(2),
+		"315: the unclaimed Human slot stands driverless (peer -1, human faction, no AIWarlord)")
+	_assert(int((wmatch.get("_setup_human_peers") as Dictionary).get(0, -2)) == 1
+			and (wmatch.get("_setup_human_peers") as Dictionary).size() == 1,
+		"315: only the joined human is told a faction at setup")
+	_assert(root.get_tree().get_nodes_in_group("rts_buildings").size() == 4,
+		"315: 4 town halls stand (driverless factions included)")
+	_assert(root.get_tree().get_nodes_in_group("rts_units").size() == 12,
+		"315: 4 bases x 3 villagers are on the field")
+	var starts: Array = std.get("starts", [])
+	var starts_ok := true
+	for b in root.get_tree().get_nodes_in_group("rts_buildings"):
+		var bf: int = int(b.get("faction"))
+		if bf < 0 or bf >= starts.size():
+			starts_ok = false
+			break
+		var sp: Array = (starts[bf] as Dictionary).get("pos", [])
+		var bp: Vector3 = b.global_position
+		if Vector2(bp.x, bp.z).distance_to(Vector2(float(sp[0]), float(sp[1]))) > 1.0:
+			starts_ok = false
+	_assert(starts_ok,
+		"315: bases consume the map starts in slot order")
+	wmatch.free()
+	current_scene = prev_scene
+	# (f) Transport + surface source pins.
+	var nsrc := FileAccess.get_file_as_string(
+		"res://scripts/autoload/network_manager.gd")
+	_assert(nsrc.contains("setLobbyData(lobby_id, \"warlord_slots\""),
+		"315: the slot table is published in lobby data at creation")
+	_assert(_bughunt_body(nsrc, "_on_lobby_joined").contains(
+			"warlord_slots"),
+		"315: the join-side read reads the slot key for the first time")
+	_assert(_bughunt_body(nsrc, "load_warlord_match").contains(
+			"apply_warlord_slots_string"),
+		"315: the launch RPC applies the carried table authoritatively")
+	_assert(_bughunt_body(nsrc, "host_lobby").contains(
+			"warlord_member_cap")
+			and _bughunt_body(nsrc, "host_lan").contains(
+			"warlord_member_cap"),
+		"315: the member cap derives from the Human slots where it is consumed")
+	var msrc := FileAccess.get_file_as_string(
+		"res://scripts/ui/main_menu.gd")
+	_assert(msrc.contains("\"Factions\"")
+			and msrc.contains("Factions: %d (%d human · %d AI) — need ≥2"),
+		"315: the Factions tab + derived-count line exist")
+	_assert(_bughunt_body(msrc, "_refresh_lobby_slot_summary").contains(
+			"Slot %d %s"),
+		"315: the in-lobby summary names each AI slot's tier")
+	# Restore NM state.
+	nm.call("set_warlord_slots", saved_slots)
+	nm.set("host_mode", saved_mode)
+	nm.set("is_host", saved_host)
+	nm.set("warlord_map", saved_map)
+	nm.set("warlord_map_name", saved_map_name)
+	nm.set("warlord_map_json", saved_json)
+	nm.set("warlord_map_hash", saved_hash)
+	nm.set("warlord_launch_error", saved_err)
+	nm.set("lobby_player_cap", saved_cap)
+	nm.set("active_run_mode", saved_run_mode)
+	print("[Playtest] Warlord slot model (issue #315) done.")
 
 
 ## Issue #266 P2 — RTS level editor (spec §4 + §6 P2). Pins: (i) every

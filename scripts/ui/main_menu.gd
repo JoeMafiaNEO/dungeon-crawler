@@ -284,16 +284,30 @@ var _host_vis_buttons: Dictionary = {}
 var _host_cap_slider: HSlider = null
 var _host_cap_val: Label = null
 ## Issue #266: Warlord Standalone host controls. The mode picker
-## writes NetworkManager.host_mode; the cap slider doubles as the
-## faction count in warlord mode (lobby cap == faction count by
-## construction); the map picker lists Standard first, then every
-## map in user://maps/ (invalid ones greyed with their failure).
+## writes NetworkManager.host_mode; the map picker lists Standard
+## first, then every map in user://maps/ (invalid ones greyed
+## with their failure). Issue #315 retired the two pre-slot
+## controls in Warlord mode: the cap slider no longer doubles as
+## the faction count (the member cap derives from the Human
+## slots) and the AI-fill toggle is gone (AI membership is a
+## per-slot type now) — both live on the Factions tab instead.
 var _host_mode_buttons: Dictionary = {}
 var _host_cap_label: Label = null
+var _host_cap_row: HBoxContainer = null
 var _host_warlord_section: VBoxContainer = null
 var _host_warlord_map_picker: OptionButton = null
 var _host_warlord_warn: Label = null
-var _host_ai_fill_toggle: CheckButton = null
+## Issue #315: the Factions tab (HostPhase tab 4) — 12 slot rows
+## over NetworkManager.warlord_slots, plus the derived-count line
+## and the tab's own warning label. Row control refs are kept in
+## slot order: {"chip", "type", "diff", "occ"} per row.
+var _host_factions_rows_box: VBoxContainer = null
+var _host_factions_info: Label = null
+var _host_factions_derived: Label = null
+var _host_factions_warn: Label = null
+var _host_faction_row_controls: Array = []
+## Issue #315: the in-lobby read-only Warlord slot summary.
+var _lobby_slot_summary: Label = null
 ## Picker items after "Standard", in order: the list_user_maps()
 ## entries they were built from (valid and invalid alike).
 var _warlord_map_entries: Array = []
@@ -331,6 +345,8 @@ func _ready() -> void:
 	NetworkManager.saved_class_notice_received.connect(_on_saved_class_notice)
 	NetworkManager.lobby_members_changed.connect(_refresh_staging_roster)
 	NetworkManager.lobby_members_changed.connect(_refresh_lobby_strip)
+	# Issue #315: Factions-tab occupant names track the roster.
+	NetworkManager.lobby_members_changed.connect(_refresh_faction_rows)
 	# Issue #9 Phase 1: refresh the leaderboard rows when downloads land.
 	Leaderboard.entries_updated.connect(_on_leaderboard_entries)
 	_select_class("warrior")
@@ -452,6 +468,10 @@ func _show_lobby(title: String, can_start: bool) -> void:
 	_build_lobby_ready_button()
 	# Issue #70: kick button for LAN host (kicks selected member).
 	_ensure_kick_button()
+	# Issue #315: the read-only Warlord slot summary (hidden in
+	# dungeon lobbies).
+	_ensure_lobby_slot_summary()
+	_refresh_lobby_slot_summary()
 	_refresh_members()
 	_refresh_lobby_start()
 	# Issue #152: lobby chain (tree order is the panel's visual order);
@@ -1342,6 +1362,7 @@ func _build_host_tabs() -> void:
 	var cap_row := HBoxContainer.new()
 	cap_row.add_theme_constant_override("separation", 12)
 	t3.add_child(cap_row)
+	_host_cap_row = cap_row
 	var cap_slider := HSlider.new()
 	cap_slider.min_value = 4
 	cap_slider.max_value = 12
@@ -1396,12 +1417,8 @@ func _build_host_tabs() -> void:
 	map_picker.item_selected.connect(_on_warlord_map_selected)
 	map_row.add_child(map_picker)
 	_host_warlord_map_picker = map_picker
-	var ai_toggle := CheckButton.new()
-	ai_toggle.text = "Fill empty factions with AI"
-	ai_toggle.button_pressed = NetworkManager.warlord_ai_fill
-	ai_toggle.toggled.connect(_on_host_ai_fill_toggled)
-	_host_warlord_section.add_child(ai_toggle)
-	_host_ai_fill_toggle = ai_toggle
+	# Issue #315: no AI-fill CheckButton here anymore — AI
+	# membership is a per-slot type on the Factions tab.
 	var wl_warn := Label.new()
 	wl_warn.name = "WarlordWarn"
 	wl_warn.add_theme_color_override("font_color", Color(1.0, 0.7, 0.3))
@@ -1411,6 +1428,85 @@ func _build_host_tabs() -> void:
 	_host_warlord_section.add_child(wl_warn)
 	_host_warlord_warn = wl_warn
 	_refresh_warlord_map_picker()
+	# --- Tab 4: Factions (issue #315) ---
+	# The Warlord slot grid: 12 compact rows over the slot table.
+	# Host-phase editing only; the difficulty shown per AI slot is
+	# a read-only label in P1 (the picker lands with the tiers in
+	# P2) and the team column is a disabled placeholder (steppers
+	# land in P3). Fit: derived line + 12 rows x 23px + warning
+	# inside the 560x360 tab box, no scroll.
+	var t4 := VBoxContainer.new()
+	t4.name = "Factions"
+	t4.add_theme_constant_override("separation", 4)
+	tabs.add_child(t4)
+	var f_derived := Label.new()
+	f_derived.name = "FactionsDerived"
+	f_derived.add_theme_font_size_override("font_size", 16)
+	t4.add_child(f_derived)
+	_host_factions_derived = f_derived
+	var f_info := Label.new()
+	f_info.name = "FactionsInfo"
+	f_info.text = "Faction slots apply to Warlord Standalone matches. Pick Warlord Standalone on the Connection tab to edit them."
+	f_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	f_info.custom_minimum_size = Vector2(500, 0)
+	t4.add_child(f_info)
+	_host_factions_info = f_info
+	var rows_box := VBoxContainer.new()
+	rows_box.name = "FactionRows"
+	rows_box.add_theme_constant_override("separation", 1)
+	t4.add_child(rows_box)
+	_host_factions_rows_box = rows_box
+	_host_faction_row_controls = []
+	for i in NetworkManager.WARLORD_SLOT_COUNT:
+		var row := HBoxContainer.new()
+		row.name = "FactionSlot%d" % (i + 1)
+		row.custom_minimum_size = Vector2(0, 23)
+		row.add_theme_constant_override("separation", 6)
+		rows_box.add_child(row)
+		var num := Label.new()
+		num.text = str(i + 1)
+		num.custom_minimum_size = Vector2(22, 0)
+		num.add_theme_font_size_override("font_size", 13)
+		row.add_child(num)
+		var chip := ColorRect.new()
+		chip.name = "Chip"
+		chip.custom_minimum_size = Vector2(16, 16)
+		chip.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		row.add_child(chip)
+		var type_btn := Button.new()
+		type_btn.name = "TypeButton"
+		type_btn.custom_minimum_size = Vector2(118, 22)
+		type_btn.add_theme_font_size_override("font_size", 13)
+		type_btn.pressed.connect(_on_faction_slot_type_pressed.bind(i))
+		row.add_child(type_btn)
+		var diff := Label.new()
+		diff.name = "Difficulty"
+		diff.custom_minimum_size = Vector2(64, 0)
+		diff.add_theme_font_size_override("font_size", 13)
+		row.add_child(diff)
+		var team := Label.new()
+		team.name = "Team"
+		team.text = "—"
+		team.custom_minimum_size = Vector2(16, 0)
+		team.add_theme_font_size_override("font_size", 13)
+		team.add_theme_color_override("font_color", Color(0.55, 0.55, 0.55))
+		row.add_child(team)
+		var occ := Label.new()
+		occ.name = "Occupant"
+		occ.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		occ.add_theme_font_size_override("font_size", 13)
+		row.add_child(occ)
+		_host_faction_row_controls.append({
+			"chip": chip, "type": type_btn, "diff": diff, "occ": occ})
+	var f_warn := Label.new()
+	f_warn.name = "FactionsWarn"
+	f_warn.add_theme_color_override("font_color", Color(1.0, 0.7, 0.3))
+	f_warn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	f_warn.custom_minimum_size = Vector2(500, 0)
+	f_warn.text = ""
+	f_warn.visible = false
+	t4.add_child(f_warn)
+	_host_factions_warn = f_warn
 	# --- Bottom buttons ---
 	var bot_row := HBoxContainer.new()
 	bot_row.add_theme_constant_override("separation", 16)
@@ -1451,14 +1547,15 @@ func _refresh_host_tabs() -> void:
 			_set_save_row_disabled(c, warlord)
 	if _host_warlord_section != null:
 		_host_warlord_section.visible = warlord
-	# The cap slider doubles as the faction count in Warlord mode:
-	# range 2-12 (dungeon: 4-12) with the matching label text.
-	if _host_cap_slider != null:
-		_host_cap_slider.min_value = 2.0 if warlord else 4.0
-		_host_cap_slider.max_value = 12.0
+	# Issue #315: the cap slider is retired in Warlord mode — the
+	# member cap derives from the Human slots (see the Factions
+	# tab), so the slider + its label hide rather than double as
+	# a faction count. Dungeon mode keeps the 4-12 player cap.
 	if _host_cap_label != null:
-		_host_cap_label.text = "Faction Count (2-12, default 4)" if warlord \
-			else "Player Cap (4-12, default 4)"
+		_host_cap_label.visible = not warlord
+	if _host_cap_row != null:
+		_host_cap_row.visible = not warlord
+	_refresh_faction_rows()
 	_refresh_host_button()
 	_refresh_host_lobby_controls()
 
@@ -1493,10 +1590,10 @@ func _refresh_host_lobby_controls() -> void:
 		return
 	var warlord := NetworkManager.host_mode == "warlord"
 	var vis := NetworkManager.lobby_visibility
-	# Issue #266: in Warlord mode the slider shows the faction
-	# count (its own sticky value, default 4) — never a save's
-	# cap, since a Warlord host never comes from a save.
-	var cap := NetworkManager.warlord_faction_count if warlord \
+	# Issue #315: in Warlord mode the (hidden) slider shows the
+	# derived member cap — never a save's cap, since a Warlord
+	# host never comes from a save.
+	var cap := NetworkManager.warlord_member_cap() if warlord \
 		else NetworkManager.lobby_player_cap
 	var pw := NetworkManager.lobby_password
 	if not warlord and NetworkManager.host_save_slot >= 0:
@@ -1517,8 +1614,6 @@ func _refresh_host_lobby_controls() -> void:
 	if _host_pw_field != null:
 		_host_pw_field.text = pw
 		_host_pw_field.editable = not pw.is_empty()
-	if _host_ai_fill_toggle != null:
-		_host_ai_fill_toggle.set_pressed_no_signal(NetworkManager.warlord_ai_fill)
 
 
 func _refresh_host_button() -> void:
@@ -1722,9 +1817,145 @@ func _on_warlord_map_selected(idx: int) -> void:
 	_apply_warlord_map_selection(idx, false)
 
 
-func _on_host_ai_fill_toggled(pressed: bool) -> void:
+## Issue #315: the Factions tab warning line (the Tab 3 warning
+## label's pattern, on the tab where the refusal happens).
+func _set_factions_warn(message: String) -> void:
+	if _host_factions_warn == null:
+		return
+	_host_factions_warn.text = message
+	_host_factions_warn.visible = message != ""
+
+
+## Issue #315: re-derive every Factions row from the slot table:
+## the derived-count line, each slot's faction color chip (the
+## color of the faction the slot becomes — closed slots dim),
+## type button, AI difficulty label, and occupant text. Occupant
+## names come from the lobby roster when one exists (slot 1 is
+## always the host); host-phase before hosting shows "Host" and
+## dashes only.
+func _refresh_faction_rows() -> void:
+	if _host_factions_rows_box == null:
+		return
+	var warlord := NetworkManager.host_mode == "warlord"
+	_host_factions_rows_box.visible = warlord
+	if _host_factions_info != null:
+		_host_factions_info.visible = not warlord
+	if _host_factions_derived != null:
+		_host_factions_derived.visible = warlord
+	if not warlord:
+		return
+	var slots: Array = NetworkManager.warlord_slots
+	var counts := NetworkManager.warlord_slot_counts()
+	_host_factions_derived.text = "Factions: %d (%d human · %d AI) — need ≥2" % [
+		int(counts["factions"]), int(counts["humans"]), int(counts["ai"])]
+	var members: Array = NetworkManager.lobby_members
+	var fid := 0
+	var human_idx := 0
+	for i in _host_faction_row_controls.size():
+		var ctrls: Dictionary = _host_faction_row_controls[i]
+		var slot: Dictionary = slots[i]
+		var type := str(slot.get("type", "closed"))
+		var chip := ctrls["chip"] as ColorRect
+		if type == "closed":
+			chip.color = Color(0.22, 0.22, 0.22)
+		else:
+			chip.color = RTSManager.faction_color(fid)
+			fid += 1
+		var type_btn := ctrls["type"] as Button
+		type_btn.text = {"human": "Human", "ai": "AI",
+			"closed": "Open (Closed)"}[type]
+		# Slot 1 is the host's seat: Human, locked.
+		type_btn.disabled = i == 0
+		var diff := ctrls["diff"] as Label
+		diff.visible = type == "ai"
+		diff.text = str(slot.get("difficulty", "NORMAL"))
+		var occ := ctrls["occ"] as Label
+		if i == 0:
+			occ.text = "Host"
+		elif type == "human":
+			human_idx += 1
+			if human_idx < members.size():
+				occ.text = NetworkManager.member_name(int(members[human_idx]))
+			else:
+				occ.text = "—"
+		else:
+			occ.text = "—"
+
+
+## Issue #315: cycle one slot's type (Human -> AI -> Open
+## (Closed) -> Human). Slot 1 never cycles (locked). An edit
+## that would leave fewer than 2 factions, or more factions
+## than the picked map has starts, is refused on the tab's
+## warning line and the table is left untouched.
+func _on_faction_slot_type_pressed(idx: int) -> void:
 	AudioManager.sfx("ui_click")
-	NetworkManager.warlord_ai_fill = pressed
+	if idx <= 0 or idx >= NetworkManager.WARLORD_SLOT_COUNT:
+		return
+	var slots: Array = NetworkManager.warlord_slots.duplicate(true)
+	var cur := str((slots[idx] as Dictionary).get("type", "closed"))
+	var nxt: String = str({"human": "ai", "ai": "closed",
+		"closed": "human"}[cur])
+	(slots[idx] as Dictionary)["type"] = nxt
+	var factions := 0
+	for s in slots:
+		if str((s as Dictionary).get("type", "closed")) != "closed":
+			factions += 1
+	if factions < 2:
+		_set_factions_warn("A match needs at least 2 factions — at least 2 slots must stay open.")
+		AudioManager.sfx("ui_error")
+		return
+	var starts := WarlordMap.start_count(NetworkManager.warlord_map)
+	if starts > 0 and factions > starts:
+		_set_factions_warn("The %s map has %d starts — fewer than the %d factions chosen." % [NetworkManager.warlord_map_name, starts, factions])
+		AudioManager.sfx("ui_error")
+		return
+	NetworkManager.set_warlord_slots(slots)
+	_set_factions_warn("")
+	_refresh_faction_rows()
+	_refresh_warlord_count_warn()
+
+
+## Issue #315: the in-lobby read-only Warlord slot summary —
+## built once (the KickButton pattern), refreshed on lobby show
+## and on member changes. Every player sees the match's shape:
+## mode, map, the human/AI breakdown, and each AI slot's tier.
+func _ensure_lobby_slot_summary() -> void:
+	if %LobbyPanel.get_node_or_null("WarlordSlotSummary") != null:
+		return
+	var lab := Label.new()
+	lab.name = "WarlordSlotSummary"
+	lab.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lab.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lab.custom_minimum_size = Vector2(500, 0)
+	%LobbyPanel.add_child(lab)
+	%LobbyPanel.move_child(lab, %LobbyPanel.get_children().find(%MemberList) + 1)
+	_lobby_slot_summary = lab
+
+
+func _refresh_lobby_slot_summary() -> void:
+	if _lobby_slot_summary == null:
+		return
+	if NetworkManager.host_mode != "warlord":
+		_lobby_slot_summary.visible = false
+		return
+	var counts := NetworkManager.warlord_slot_counts()
+	var map_label := NetworkManager.warlord_map_name
+	if not NetworkManager.warlord_map.is_empty():
+		map_label = WarlordMap.display_name(NetworkManager.warlord_map)
+	var text := "Warlord — Map: %s · Factions: %d (%d human · %d AI)" % [
+		map_label, int(counts["factions"]), int(counts["humans"]),
+		int(counts["ai"])]
+	var ai_parts: Array[String] = []
+	var slots: Array = NetworkManager.warlord_slots
+	for i in slots.size():
+		var slot: Dictionary = slots[i]
+		if str(slot.get("type", "closed")) == "ai":
+			ai_parts.append("Slot %d %s" % [i + 1,
+				str(slot.get("difficulty", "NORMAL"))])
+	if not ai_parts.is_empty():
+		text += "\nAI: " + " · ".join(ai_parts)
+	_lobby_slot_summary.text = text
+	_lobby_slot_summary.visible = true
 
 
 func _on_host_diff_preset(pressed: bool, preset: String) -> void:
@@ -1937,12 +2168,11 @@ func _on_host_visibility(pressed: bool, vis: String) -> void:
 
 
 func _on_host_cap_changed(value: float) -> void:
+	# Issue #315: the slider is a pure player cap again — the
+	# Warlord faction-count coupling it carried (#266) is retired
+	# (the control hides in Warlord mode; the cap derives from
+	# the slot table at host time).
 	NetworkManager.lobby_player_cap = int(value)
-	# Issue #266: in Warlord mode the slider IS the faction count
-	# (lobby cap == faction count by construction).
-	if NetworkManager.host_mode == "warlord":
-		NetworkManager.warlord_faction_count = int(value)
-		_refresh_warlord_count_warn()
 	if _host_tab_container != null:
 		var lab := _host_tab_container.find_child("CapVal", true, false) as Label
 		if lab != null:
@@ -2951,6 +3181,8 @@ func _refresh_members() -> void:
 	for sid in NetworkManager.lobby_members:
 		var marker := " (host)" if sid == NetworkManager.server_id else ""
 		%MemberList.add_item(NetworkManager.member_name(sid) + marker)
+	# Issue #315: the slot summary rides the member refresh.
+	_refresh_lobby_slot_summary()
 	# Issue #70: show kick button only for LAN host.
 	_update_kick_button()
 

@@ -76,8 +76,181 @@ var host_mode: String = "dungeon"  # dungeon, warlord
 var warlord_map_name: String = "standard"
 var warlord_map_json: String = ""
 var warlord_map_hash: String = ""
-var warlord_faction_count: int = 4
-var warlord_ai_fill: bool = true
+var warlord_faction_count: int = 4:
+	set(value):
+		warlord_faction_count = value
+		if not _warlord_slots_syncing:
+			_rebuild_warlord_slots_from_legacy()
+var warlord_ai_fill: bool = true:
+	set(value):
+		warlord_ai_fill = value
+		if not _warlord_slots_syncing:
+			_rebuild_warlord_slots_from_legacy()
+## Issue #315 (PvAI P1): the Warlord slot table — the source of
+## truth the two vars above are DERIVED from (count = non-closed
+## slots, fill = any AI slot; the setters on those vars rebuild
+## the table from a legacy count/fill pair, so the editor's
+## count/fill writes and the table can never disagree). 12 slots,
+## each {"type": "human"|"ai"|"closed", "difficulty": tier name}.
+## Slot 0 is the host's — Human, locked. The initial table
+## reproduces the legacy default exactly: 1 Human + 3 AI at
+## NORMAL + 8 closed == 4 factions, AI fill on. Difficulty is
+## data only in P1 (tiers apply in P2); there is no team field
+## (P3). Slot editing is host-phase only (the menu's Factions
+## tab); clients receive the table via lobby data + the launch
+## RPC and show it read-only.
+const WARLORD_SLOT_COUNT := 12
+const WARLORD_DIFFICULTIES: Array[String] = ["EASY", "NORMAL", "HARD", "EXTREME"]
+var warlord_slots: Array = default_warlord_slots()
+var _warlord_slots_syncing := false
+
+
+## Issue #315: the default slot table — today's default match
+## (host + 3 AI-filled factions) expressed per-slot.
+static func default_warlord_slots() -> Array:
+	var slots: Array = []
+	for i in WARLORD_SLOT_COUNT:
+		if i == 0:
+			slots.append({"type": "human", "difficulty": "NORMAL"})
+		elif i < 4:
+			slots.append({"type": "ai", "difficulty": "NORMAL"})
+		else:
+			slots.append({"type": "closed", "difficulty": "NORMAL"})
+	return slots
+
+
+## Issue #315: normalize an arbitrary table into the stored
+## shape: exactly 12 slots, valid types/difficulties, slot 0
+## forced Human (the host's seat is locked).
+static func _normalize_warlord_slots(raw: Array) -> Array:
+	var out: Array = []
+	for i in WARLORD_SLOT_COUNT:
+		var type := "closed"
+		var difficulty := "NORMAL"
+		if i < raw.size() and raw[i] is Dictionary:
+			var d: Dictionary = raw[i]
+			type = str(d.get("type", "closed"))
+			difficulty = str(d.get("difficulty", "NORMAL"))
+		if type not in ["human", "ai", "closed"]:
+			type = "closed"
+		if difficulty not in WARLORD_DIFFICULTIES:
+			difficulty = "NORMAL"
+		if i == 0:
+			type = "human"
+		out.append({"type": type, "difficulty": difficulty})
+	return out
+
+
+## Issue #315: replace the slot table and re-derive the legacy
+## mirrors (faction count / AI fill) from it.
+func set_warlord_slots(slots: Array) -> void:
+	warlord_slots = _normalize_warlord_slots(slots)
+	_sync_warlord_mirrors()
+
+
+## Issue #315: the derived counts the guards, the lobby cap and
+## the menu's derived line all read.
+func warlord_slot_counts() -> Dictionary:
+	var humans := 0
+	var ai := 0
+	for s in warlord_slots:
+		var t := str((s as Dictionary).get("type", "closed"))
+		if t == "human":
+			humans += 1
+		elif t == "ai":
+			ai += 1
+	return {"factions": humans + ai, "humans": humans, "ai": ai}
+
+
+## Issue #315: the Steam lobby member cap, decoupled from the
+## faction count — one seat per Human slot, clamped to the
+## lobby's own 2..12 range.
+func warlord_member_cap() -> int:
+	return clampi(int(warlord_slot_counts()["humans"]), 2, 12)
+
+
+func _sync_warlord_mirrors() -> void:
+	var counts := warlord_slot_counts()
+	_warlord_slots_syncing = true
+	warlord_faction_count = int(counts["factions"])
+	warlord_ai_fill = int(counts["ai"]) > 0
+	_warlord_slots_syncing = false
+
+
+## Issue #315: legacy count/fill writes (the editor's playtest
+## prep, older call sites) rebuild the equivalent table: slot 0
+## Human, then AI-filled or Human slots up to the count, the
+## rest closed — the pre-#315 meaning of the pair, exactly.
+func _rebuild_warlord_slots_from_legacy() -> void:
+	var slots: Array = []
+	for i in WARLORD_SLOT_COUNT:
+		var type := "closed"
+		if i == 0:
+			type = "human"
+		elif i < warlord_faction_count:
+			type = "ai" if warlord_ai_fill else "human"
+		slots.append({"type": type, "difficulty": "NORMAL"})
+	warlord_slots = slots
+
+
+## Issue #315: the compact lobby-data / launch-RPC form — one
+## token per slot, comma-joined: "H" human, "C" closed, "A"+tier
+## letter for AI (EASY E, NORMAL N, HARD H, EXTREME X). Example
+## (the default table): "H,AN,AN,AN,C,C,C,C,C,C,C,C".
+func serialize_warlord_slots() -> String:
+	var tokens: Array[String] = []
+	for s in warlord_slots:
+		var d: Dictionary = s
+		match str(d.get("type", "closed")):
+			"human":
+				tokens.append("H")
+			"ai":
+				var letter := "N"
+				match str(d.get("difficulty", "NORMAL")):
+					"EASY":
+						letter = "E"
+					"HARD":
+						letter = "H"
+					"EXTREME":
+						letter = "X"
+				tokens.append("A" + letter)
+			_:
+				tokens.append("C")
+	return ",".join(tokens)
+
+
+## Issue #315: parse the serialized form back into the table
+## (through the same normalize + mirror sync as any other
+## write). False on a malformed string — the table is untouched.
+func apply_warlord_slots_string(serialized: String) -> bool:
+	var tokens := serialized.split(",")
+	if tokens.size() != WARLORD_SLOT_COUNT:
+		return false
+	var slots: Array = []
+	for tok in tokens:
+		var t := tok.strip_edges()
+		if t == "H":
+			slots.append({"type": "human", "difficulty": "NORMAL"})
+		elif t == "C":
+			slots.append({"type": "closed", "difficulty": "NORMAL"})
+		elif t.begins_with("A") and t.length() == 2:
+			var difficulty := "NORMAL"
+			match t[1]:
+				"E":
+					difficulty = "EASY"
+				"H":
+					difficulty = "HARD"
+				"X":
+					difficulty = "EXTREME"
+				"N":
+					difficulty = "NORMAL"
+				_:
+					return false
+			slots.append({"type": "ai", "difficulty": difficulty})
+		else:
+			return false
+	set_warlord_slots(slots)
+	return true
 ## Joined clients that acked the map (peer id -> true). Cleared on
 ## every fresh host / leave — a stale ack must never satisfy the
 ## launch guard for a new peer reusing the id.
@@ -259,6 +432,10 @@ func host_lobby(slot: int = 0) -> void:
 		_ensure_warlord_map()
 		warlord_map_acks = {}
 		warlord_launch_error = ""
+		# Issue #315: the member cap decouples from the faction
+		# count — one Steam seat per Human slot, written here
+		# where lobby_player_cap is consumed (createLobby).
+		lobby_player_cap = warlord_member_cap()
 	active_run_slot = slot
 	_reset_peer()
 	peer = SteamMultiplayerPeer.new()
@@ -303,6 +480,9 @@ func _on_lobby_created(connect_result: int, new_lobby_id: int) -> void:
 		Steam.setLobbyData(lobby_id, "warlord_map_hash", warlord_map_hash)
 		Steam.setLobbyData(lobby_id, "warlord_faction_count", str(warlord_faction_count))
 		Steam.setLobbyData(lobby_id, "warlord_ai_fill", "1" if warlord_ai_fill else "0")
+		# Issue #315: the slot table, published at creation so a
+		# joiner can show the match's shape before launch.
+		Steam.setLobbyData(lobby_id, "warlord_slots", serialize_warlord_slots())
 	if not lobby_password.is_empty():
 		Steam.setLobbyData(lobby_id, "has_password", "1")
 	if host_difficulty_preset == "advanced":
@@ -335,6 +515,8 @@ func host_lan(port: int = LAN_PORT) -> void:
 		_ensure_warlord_map()
 		warlord_map_acks = {}
 		warlord_launch_error = ""
+		# Issue #315: same cap decoupling as the Steam path.
+		lobby_player_cap = warlord_member_cap()
 	active_run_slot = 0
 	_reset_peer()
 	var enet := ENetMultiplayerPeer.new()
@@ -605,38 +787,52 @@ func _ensure_warlord_map() -> void:
 	warlord_map_hash = WarlordMap.map_hash(std)
 
 
-## Host-only Warlord launch. Guards in order; each refusal sets
-## warlord_launch_error and returns false (the menu presents it).
-## On pass the match load broadcasts with the map.
-func start_warlord_match() -> bool:
+## Issue #315: the Warlord launch guards, evaluated against the
+## slot table. Returns "" when the match may launch, else the
+## refusal the menu presents. Factored out of start_warlord_match
+## so the guard shapes are drivable without the broadcast (the
+## broadcast itself changes scene on every peer).
+func warlord_launch_refusal() -> String:
 	if not is_host:
-		warlord_launch_error = "only the host can start the match"
-		return false
+		return "only the host can start the match"
 	if host_mode != "warlord":
-		warlord_launch_error = "not a Warlord lobby"
-		return false
+		return "not a Warlord lobby"
+	var counts := warlord_slot_counts()
+	var factions := int(counts["factions"])
+	var ai_slots := int(counts["ai"])
+	if factions < 2:
+		return "a match needs at least 2 factions — open another slot in the Factions tab"
+	# The pre-#315 >=2 rule restated per-slot: the factions that
+	# will actually take the field are the joined humans plus the
+	# AI slots (an unclaimed Human slot stands driverless, so a
+	# lone host with no AI has a one-faction match).
 	var humans := 1 + multiplayer.get_peers().size()
-	var ai := 0
-	if warlord_ai_fill:
-		ai = maxi(0, warlord_faction_count - humans)
-	if humans + ai < 2:
-		warlord_launch_error = "a match needs at least 2 factions — turn AI fill on or wait for another player"
-		return false
+	if humans + ai_slots < 2:
+		return "a match needs at least 2 factions — turn AI fill on or wait for another player"
 	for pid in multiplayer.get_peers():
 		if not warlord_map_acks.has(pid):
-			warlord_launch_error = "waiting for all players to receive the map"
-			return false
+			return "waiting for all players to receive the map"
 	var err := WarlordMap.validate(warlord_map)
 	if err != "":
-		warlord_launch_error = err
-		return false
+		return err
 	var starts := WarlordMap.start_count(warlord_map)
-	if starts < warlord_faction_count:
-		warlord_launch_error = "The %s map has %d starts — fewer than the %d factions chosen." % [warlord_map_name, starts, warlord_faction_count]
+	if starts < factions:
+		return "The %s map has %d starts — fewer than the %d factions chosen." % [warlord_map_name, starts, factions]
+	return ""
+
+
+## Host-only Warlord launch. Guards in order (warlord_launch_
+## refusal); each refusal sets warlord_launch_error and returns
+## false (the menu presents it). On pass the match load
+## broadcasts with the map + the slot table.
+func start_warlord_match() -> bool:
+	var refusal := warlord_launch_refusal()
+	if refusal != "":
+		warlord_launch_error = refusal
 		return false
 	if transport == Transport.STEAM and lobby_id != 0:
 		Steam.setLobbyJoinable(lobby_id, false)
-	rpc("load_warlord_match", warlord_map_json, warlord_map_hash, warlord_faction_count, warlord_ai_fill)
+	rpc("load_warlord_match", warlord_map_json, warlord_map_hash, warlord_faction_count, warlord_ai_fill, serialize_warlord_slots())
 	return true
 
 
@@ -664,7 +860,7 @@ func _validate_warlord_map(map_json: String, map_hash: String) -> Dictionary:
 ## (the baked_version_mismatch pattern) and the peer never loads
 ## an unverifiable map.
 @rpc("any_peer", "call_local")
-func load_warlord_match(map_json: String, map_hash: String, faction_count: int, ai_fill: bool) -> void:
+func load_warlord_match(map_json: String, map_hash: String, faction_count: int, ai_fill: bool, slots_serialized: String = "") -> void:
 	var res := _validate_warlord_map(map_json, map_hash)
 	if not bool(res.get("ok", false)):
 		push_error("[Net] %s" % str(res.get("error", "?")))
@@ -673,8 +869,14 @@ func load_warlord_match(map_json: String, map_hash: String, faction_count: int, 
 	warlord_map_json = map_json
 	warlord_map_hash = map_hash
 	warlord_map = res["map"]
-	warlord_faction_count = faction_count
-	warlord_ai_fill = ai_fill
+	# Issue #315: the slot table travels authoritatively with the
+	# launch. The count/fill params remain for older callers; when
+	# no table rides along they rebuild it (the legacy setters).
+	if slots_serialized != "":
+		apply_warlord_slots_string(slots_serialized)
+	else:
+		warlord_faction_count = faction_count
+		warlord_ai_fill = ai_fill
 	active_run_mode = "warlord"
 	get_tree().change_scene_to_file("res://scenes/rts/warlord_match.tscn")
 
@@ -1480,6 +1682,17 @@ func _on_lobby_joined(joined_id: int, _permissions: int, _locked: bool, response
 	host_loot_mult = float(loot_str) if loot_str != "" else 1.0
 	host_fresh_builds_only = Steam.getLobbyData(
 		lobby_id, "fresh_builds_only") == "1"
+	# Issue #315: a Warlord lobby's joiner reads the warlord keys
+	# for the first time — mode, map name, and the slot table —
+	# so the in-lobby panel can show the match's shape. (The map
+	# itself still travels by RPC on peer connect; the launch RPC
+	# re-stamps the table authoritatively.)
+	if Steam.getLobbyData(lobby_id, "mode") == "warlord":
+		host_mode = "warlord"
+		warlord_map_name = Steam.getLobbyData(lobby_id, "warlord_map_name")
+		var slots_str := Steam.getLobbyData(lobby_id, "warlord_slots")
+		if slots_str != "":
+			apply_warlord_slots_string(slots_str)
 
 
 func _on_connected_to_server() -> void:
