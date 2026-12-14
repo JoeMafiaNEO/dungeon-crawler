@@ -353,6 +353,7 @@ func _run() -> void:
 	_test_proc_effects_287()
 	_test_build_portability_290()
 	_test_building_theme_289()
+	_test_radial_uniques_310()
 	_print_results()
 	quit()
 
@@ -46285,3 +46286,112 @@ func _test_act2_presence_309() -> void:
 	DungeonScript.restore_act2_state({"act2": saved_act2,
 		"world_time": saved_wt})
 	print("[Playtest] Act 2 presence sync (issue #309) done.")
+
+## Issue #310: radial train lists carry the 4 civ uniques.
+## Census: RTSRadialMenu.derive_slices hardcoded a mirror of
+## RTSBuilding.PRODUCTION that omitted spellblade (town_hall),
+## legionary + golem_engineer (barracks) and ranger
+## (archery_range; it appeared only via the hideout). The
+## radial now derives from PRODUCTION itself, so the lists
+## cannot drift apart again; queue_unit's civ/age gates are
+## unchanged (the doubled types already showed to every civ).
+func _test_radial_uniques_310() -> void:
+	print("[Playtest] Radial civ uniques (issue #310)...")
+	var Radial: GDScript = load("res://scripts/rts/radial_menu.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var CamScript: GDScript = load("res://scripts/rts/rts_camera.gd")
+	var ids := func(slices: Array) -> Array:
+		var out: Array = []
+		for s in slices:
+			out.append(str((s as Dictionary).get("id", "")))
+		return out
+	var civ_ids: Array = ["iron_vanguard", "shadow_covenant",
+		"arcane_dominion", "architect"]
+	var classes: Array = ["warrior", "rogue", "mage", "architect"]
+	var uniques: Array = ["legionary", "ranger", "spellblade",
+		"golem_engineer"]
+	var prod_bldg: Array = ["barracks", "archery_range", "town_hall",
+		"barracks"]
+	# (i) Each civ's unique is on its home building's radial.
+	for i in 4:
+		var home: Array = ids.call(Radial.call("derive_slices",
+			["building:" + prod_bldg[i]], "ground"))
+		_assert(home.has("train:" + uniques[i]),
+			"310(i): %s radial lists its unique %s"
+			% [prod_bldg[i], uniques[i]])
+	# (ii) Parity: radial train ids == PRODUCTION per building,
+	# so a future production type cannot silently miss the wheel.
+	var production: Dictionary = BldScript.get_script_constant_map() \
+		.get("PRODUCTION", {})
+	for btype in production:
+		var want: Array = []
+		for t in production[btype]:
+			want.append("train:" + str(t))
+		var got: Array = []
+		for id in ids.call(Radial.call("derive_slices",
+				["building:" + str(btype)], "ground")):
+			if str(id).begins_with("train:"):
+				got.append(id)
+		want.sort()
+		got.sort()
+		_assert(got == want,
+			"310(ii): %s radial train list == PRODUCTION" % btype)
+	# (iii) Training each unique through the radial path queues
+	# it and spends its cost, like the other entries.
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS310Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	for i in 4:
+		mgr.call("register_faction", i, -1, classes[i], civ_ids[i])
+		var f: Dictionary = mgr.factions[i]
+		f["resources"] = {"wood": 100000, "food": 100000,
+			"gold": 100000, "stone": 100000}
+		f["age"] = 2
+	var cam = CamScript.new()
+	holder.add_child(cam)
+	cam.set("faction_id", 0)
+	var next_id := [31000]
+	for i in 4:
+		next_id[0] += 1
+		var b = BldScript.new()
+		b.call("setup", i, prod_bldg[i], mgr.call("get_civ", i))
+		b.name = "RTSBuilding_%d" % next_id[0]
+		b.set("building_id", next_id[0])
+		holder.add_child(b)
+		b.set("rts_manager", mgr)
+		b.global_position = Vector3(i * 30, 0, 0)
+		b.set_process(false)
+		var before: Dictionary = (mgr.factions[i]["resources"]
+			as Dictionary).duplicate()
+		cam.set("_selected", [b])
+		cam.call("_issue_slice", "train:" + uniques[i], false)
+		var queue: Array = b.get("production_queue")
+		var spent := false
+		for key in before:
+			if int(mgr.factions[i]["resources"][key]) \
+					< int(before[key]):
+				spent = true
+		_assert(queue == [uniques[i]] and spent,
+			"310(iii): radial train:%s queues + spends for %s"
+			% [uniques[i], civ_ids[i]])
+		b.free()
+	cam.free()
+	current_scene = prev_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("rts_manager")
+	print("[Playtest] Radial civ uniques (issue #310) done.")

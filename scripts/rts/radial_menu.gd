@@ -32,23 +32,11 @@ static func derive_slices(kinds: Array, cursor: String) -> Array:
 		var btype := str(kinds[0]).substr(9)
 		# Issue #298 (F6): production mirrors RTSBuilding.
 		# PRODUCTION (queue_unit enforces civ/age gates).
-		var production := {
-			"town_hall": ["villager", "knight", "scout_cavalry",
-				"lancer", "engineer"],
-			"barracks": ["spearman", "swordsman", "pikeman",
-				"berserker", "standard_bearer", "war_hound"],
-			"archery_range": ["archer", "crossbowman",
-				"javelin_thrower"],
-			"market": ["trade_cart"],
-			"siege_workshop": ["catapult", "ram", "ballista",
-				"trebuchet", "siege_tower"],
-			"monastery": ["monk", "medic", "battle_mage"],
-			"dock": ["fishing_ship", "war_galley",
-				"transport_ship", "fire_ship"],
-			"hideout": ["ranger", "berserker"],
-			"spire": ["monk", "medic", "battle_mage"],
-		}
-		for t in production.get(btype, []):
+		# Issue #310: read PRODUCTION itself instead of a
+		# hardcoded mirror — the mirror omitted the four civ
+		# uniques (spellblade, legionary, golem_engineer,
+		# ranger) and could drift again on the next type.
+		for t in RTSBuilding.PRODUCTION.get(btype, []):
 			add.call("train:" + str(t), "Train " + str(t), "")
 		add.call("rally", "Rally", "Y")
 		return out
