@@ -666,6 +666,41 @@ func get_ascension_xp_mult() -> float:
 	return 1.0 + 0.05 * minf(float(get_ascension_count()), 10.0)
 
 
+## Issue #312 (ASCEND P1): the refusal reason for an ascend in
+## this mode, "" when the mode may ascend. Every refusal speaks —
+## the #11 bad_theme lesson: no silent no-op path. Warlord matches
+## are match-scoped (no run slot to reset); solo/mp clear their
+## slot; LAN is eligible under the explicit mapping that LAN runs
+## hold no slot file (#70), so there is nothing to clear.
+func ascend_refusal(mode: String) -> String:
+	if mode == "warlord":
+		return "ASCEND is not available in a Warlord match."
+	if mode == MODE_SOLO or mode == MODE_MP or mode == "lan":
+		return ""
+	return "ASCEND is not available here."
+
+
+## Issue #312 (ASCEND P1): validate -> increment -> wipe, in
+## that order — no path increments without the wipe (the old
+## _do_ascend LAN trap: it would have errored, cleared nothing,
+## and still incremented). The wipe is the RUN SLOT ONLY
+## (Jesse's clarification, 2026-12-13): the portable character
+## build record (#290) is profile-level and is NOT touched —
+## build, Deep Tree, family collection and vault specials all
+## survive, and the fresh run ports the build back in at spawn.
+## LAN clears no file (no slot file exists, #70); the wipe cost
+## there is the transition itself. Returns {ok, reason, count}.
+func ascend_execute(mode: String, slot: int) -> Dictionary:
+	var reason := ascend_refusal(mode)
+	if reason != "":
+		return {"ok": false, "reason": reason,
+			"count": get_ascension_count()}
+	var n := add_ascension()
+	if mode == MODE_SOLO or mode == MODE_MP:
+		clear_run(mode, slot)
+	return {"ok": true, "reason": "", "count": n}
+
+
 func set_deepest_cycle(cycle: int) -> void:
 	if cycle > get_deepest_cycle():
 		_profile.set_value("meta", "deepest_cycle", cycle)

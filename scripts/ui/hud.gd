@@ -90,6 +90,11 @@ var _pause_tab_members: Array = []
 ## Action buttons moved outside the scroll area (stored refs avoid % lookup issues).
 var _class_btn: Button
 var _save_quit_btn: Button
+## Issue #312 (ASCEND P1): the gold ASCEND pause action, and the
+## suite seam that replaces its execution so pins can drive the
+## confirm wiring without a scene change.
+var _ascend_btn: Button = null
+var _ascend_test_hook := Callable()
 
 
 ## Issue #152 (2A-2): prompt labels that carry PromptText tokens,
@@ -645,6 +650,22 @@ func _build_pause_tabs() -> void:
 				_class_btn = b
 			elif nn == "SaveQuitButton":
 				_save_quit_btn = b
+	# Issue #312 (ASCEND P1): the gold ASCEND action — a fifth
+	# fixed action at the bottom of PauseActions, separated from
+	# Resume/Class/Quit/SaveQuit. Always visible; eligibility is
+	# answered with speech, never a silent no-op.
+	var ascend_sep := HSeparator.new()
+	ascend_sep.name = "AscendSeparator"
+	actions.add_child(ascend_sep)
+	_ascend_btn = Button.new()
+	_ascend_btn.name = "AscendButton"
+	_ascend_btn.add_theme_color_override("font_color",
+		Color(1.0, 0.85, 0.3))
+	_ascend_btn.add_theme_color_override("font_hover_color",
+		Color(1.0, 0.92, 0.5))
+	_ascend_btn.pressed.connect(_on_ascend_pressed)
+	actions.add_child(_ascend_btn)
+	_refresh_ascend_label()
 	# Remove the now-empty old VBox (scroll was moved, vbox is orphaned).
 	# Note: vbox is still a child of scroll; scroll was reparented with it.
 
@@ -1836,6 +1857,8 @@ func show_pause() -> void:
 	# Class switching is solo-only.
 	if _class_btn != null:
 		_class_btn.visible = multiplayer.get_peers().size() == 0
+	# Issue #312: the ASCEND label carries the live count.
+	_refresh_ascend_label()
 	# Save & Quit label depends on host/client role.
 	if _save_quit_btn != null:
 		if NetworkManager.transport == NetworkManager.Transport.LAN \
@@ -1879,6 +1902,62 @@ func hide_pause() -> void:
 func _on_resume_pressed() -> void:
 	hide_pause()
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+## Issue #312 (ASCEND P1): the label states the RESULTING XP
+## bonus (the old gold row's shape): the bonus this ascend
+## would leave the account at, capped at +50%.
+func _refresh_ascend_label() -> void:
+	if _ascend_btn == null:
+		return
+	var next_pct := int(minf(
+		float(SaveManager.get_ascension_count() + 1), 10.0) * 5.0)
+	_ascend_btn.text = "ASCEND — Reset to Cycle 1 (+%d%% XP)" % next_pct
+
+
+## Issue #312 (ASCEND P1): solo (or a host alone, LAN included)
+## confirms; anything refused speaks its reason. With peers
+## connected the press names the unanimous-vote requirement —
+## the vote itself lands in P2 and replaces this refusal.
+func _on_ascend_pressed() -> void:
+	var refusal := SaveManager.ascend_refusal(
+		NetworkManager.active_run_mode)
+	if refusal != "":
+		toast(refusal)
+		return
+	if multiplayer.get_peers().size() > 0:
+		toast("ASCEND needs every living player to agree"
+			+ " — a unanimous vote.")
+		return
+	var next_pct := int(minf(
+		float(SaveManager.get_ascension_count() + 1), 10.0) * 5.0)
+	_show_quit_confirm(
+		"Reset this run to Cycle 1? This slot restarts at"
+		+ " village level 1 and its save is cleared. Build,"
+		+ " Deep Tree, family collection and vault are kept."
+		+ " XP bonus becomes +%d%%." % next_pct,
+		Callable(self, "_execute_ascend"))
+
+
+## Issue #312 (ASCEND P1): validate -> increment -> wipe (in
+## SaveManager.ascend_execute), refresh the HUD indicator, then
+## the fresh-run transition into village level 1.
+func _execute_ascend() -> void:
+	if _ascend_test_hook.is_valid():
+		_ascend_test_hook.call()
+		return
+	var res: Dictionary = SaveManager.ascend_execute(
+		NetworkManager.active_run_mode,
+		NetworkManager.active_run_slot)
+	if not bool(res.get("ok", false)):
+		toast(str(res.get("reason",
+			"ASCEND is not available here.")))
+		return
+	_update_ascension_indicator()
+	_refresh_ascend_label()
+	NetworkManager.ascend_reset_statics()
+	get_tree().change_scene_to_file(
+		"res://scenes/dungeon/dungeon.tscn")
 
 
 func _on_quit_pressed() -> void:

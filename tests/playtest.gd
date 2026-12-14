@@ -233,6 +233,7 @@ func _run() -> void:
 	_test_sprite_orientation()
 	_test_yaw_edge_cases()
 	_test_ascension()
+	_test_ascend_trigger_312()
 	_test_warlord_seasons()
 	_test_warlord_seasons_phase2()
 	_test_issue86_fixes()
@@ -25992,11 +25993,11 @@ func _test_ascension() -> void:
 	_assert(sm_src.contains("get_ascension_xp_mult"), "SaveManager has get_ascension_xp_mult")
 	# Board ASCEND row.
 	var hud_src := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
-	_assert(not hud_src.contains("ASCEND"), "281: ASCEND row gone with the destination popup")
+	_assert(hud_src.contains("ASCEND"), "312: ASCEND restored as the pause-menu action")
 	_assert(hud_src.contains("_update_ascension_indicator"), "HUD has ascension indicator")
 	# Station handles ASCEND vote.
 	var st_src := FileAccess.get_file_as_string("res://scripts/station/station.gd")
-	_assert(not st_src.contains("_do_ascend"), "281: _do_ascend gone with the vote (new surface is Jesse's call)")
+	_assert(not st_src.contains("_do_ascend"), "312: no _do_ascend resurrection — trigger is the pause menu, execution in SaveManager")
 	# Player applies the buff.
 	var pl_src := FileAccess.get_file_as_string("res://scripts/player/player.gd")
 	_assert(pl_src.contains("get_ascension_xp_mult"), "player applies ascension buff")
@@ -26005,6 +26006,223 @@ func _test_ascension() -> void:
 
 func _asc_mult(count: int) -> float:
 	return 1.0 + 0.05 * minf(float(count), 10.0)
+
+
+## Issue #312 P1: the ASCEND trigger — behavioral pins (the
+## #11 lesson: no source-shape-only pin for a trigger again).
+## (i) confirm-cancel no-op, (ii) confirm executes: increment
+## once, run slot cleared, lands in fresh village level 1 with
+## reset statics, HUD shows the new count, (iii) ineligible
+## refuses speaking and increments nothing, (iv) the XP
+## multiplier driven through gain_xp with literal expectations.
+## Jesse's clarification (2026-12-13): the wipe is the RUN SLOT
+## ONLY — the portable build record (#290), Deep Tree, family
+## collection and vault all survive, pinned explicitly.
+func _test_ascend_trigger_312() -> void:
+	print("[Playtest] Ascend trigger (issue #312 P1)...")
+	# Autoloads via root locals and Dungeon statics via the
+	# loaded script — the suite's compile-chain discipline.
+	var SM: Node = root.get_node("SaveManager")
+	var NM: Node = root.get_node("NetworkManager")
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	# (iii) refusal truth table — every refusal speaks.
+	_assert(str(SM.call("ascend_refusal", "solo")) == "",
+		"312: solo may ascend (iii)")
+	_assert(str(SM.call("ascend_refusal", "mp")) == "",
+		"312: mp may ascend (iii)")
+	_assert(str(SM.call("ascend_refusal", "lan")) == "",
+		"312: LAN may ascend — explicit mapping, no slot file (iii)")
+	_assert(str(SM.call("ascend_refusal", "warlord")) != "",
+		"312: warlord refuses with a spoken reason (iii)")
+	_assert(str(SM.call("ascend_refusal", "bogus")) != "",
+		"312: an unknown mode refuses with a spoken reason (iii)")
+	# Execution legs on a scratch SaveManager (the #290 pattern).
+	var scratch := "user://runs_312_scratch"
+	if DirAccess.dir_exists_absolute(scratch):
+		for f in DirAccess.get_files_at(scratch):
+			DirAccess.remove_absolute(scratch.path_join(f))
+		DirAccess.remove_absolute(scratch)
+	var mgr = load("res://scripts/autoload/save_manager.gd").new()
+	mgr.set("_test_runs_dir", scratch)
+	mgr.set("_test_account_pin", "test312")
+	var fam := {"ember": {"traits": ["t1"], "signature": false}}
+	mgr.call("save_character_record", "rogue", {
+		"level": 25, "xp": 40, "xp_next": 900,
+		"tree_seed": 20261025, "tree_owned": [123],
+		"tree_lifetime": {"basic_attack": 500.0},
+		"inventory": [{"id": "worn_dagger", "count": 1,
+			"slot": "", "upgrade_level": 0}],
+		"family_collection": fam.duplicate(true)})
+	mgr.call("save_collections", "rogue", fam.duplicate(true))
+	mgr.call("set_vault_specials", ["sun_sigil"])
+	var seed_run := {"class_id": "rogue", "theme_id": "village",
+		"level_number": 3, "player_state": {"run_kills": 5}}
+	mgr.call("save_run", seed_run, "solo", 2)
+	mgr.call("save_run", seed_run, "solo", 3)
+	mgr.call("save_run", seed_run, "mp", 1)
+	var rec_before: Dictionary = mgr.call(
+		"load_character_record", "rogue")
+	# (ii) solo ascend: increment once, own slot cleared only,
+	# the portable build record byte-identical afterwards.
+	var res: Dictionary = mgr.call("ascend_execute", "solo", 2)
+	_assert(bool(res.get("ok", false))
+		and int(res.get("count", 0)) == 1,
+		"312: solo ascend executes, count exactly 1 (ii)")
+	_assert(not bool(mgr.call("has_run", "solo", 2)),
+		"312: the ascended slot's run is cleared (ii)")
+	_assert(bool(mgr.call("has_run", "solo", 3))
+		and bool(mgr.call("has_run", "mp", 1)),
+		"312: other slots untouched by the ascend (ii)")
+	_assert(JSON.stringify(mgr.call(
+			"load_character_record", "rogue"))
+		== JSON.stringify(rec_before),
+		"312: portable build record intact — level, inventory"
+		+ " and Deep Tree survive (ii, Jesse's clarification)")
+	_assert(not (mgr.call("load_collections", "rogue")
+			as Dictionary).is_empty(),
+		"312: family collection kept (ii)")
+	_assert((mgr.call("get_vault_specials")
+			as Array).has("sun_sigil"),
+		"312: vault specials kept (ii)")
+	_assert(abs(float(mgr.call("get_ascension_xp_mult"))
+			- 1.05) < 0.001,
+		"312: multiplier is 1.05 after one ascend (ii)")
+	# (iii) warlord execute refuses speaking, increments nothing.
+	var res_w: Dictionary = mgr.call("ascend_execute", "warlord", 0)
+	_assert(not bool(res_w.get("ok", true))
+		and str(res_w.get("reason", "")) != ""
+		and int(mgr.call("get_ascension_count")) == 1,
+		"312: warlord ascend refuses, count unchanged (iii)")
+	# LAN ascend: executes, increments, clears NO slot file
+	# (fork 1 mapping (a) — mp/solo saves survive a LAN ascend).
+	var res_l: Dictionary = mgr.call("ascend_execute", "lan", 0)
+	_assert(bool(res_l.get("ok", false))
+		and int(mgr.call("get_ascension_count")) == 2,
+		"312: LAN ascend executes and increments (fork 1)")
+	_assert(bool(mgr.call("has_run", "mp", 1))
+		and bool(mgr.call("has_run", "solo", 3)),
+		"312: LAN ascend clears no slot file (fork 1 mapping)")
+	# MP ascend clears its own slot only.
+	var res_m: Dictionary = mgr.call("ascend_execute", "mp", 1)
+	_assert(bool(res_m.get("ok", false))
+		and not bool(mgr.call("has_run", "mp", 1))
+		and bool(mgr.call("has_run", "solo", 3)),
+		"312: mp ascend clears the mp slot only (ii)")
+	mgr.free()
+	# (ii) the transition statics reset (snapshot / restore).
+	var keep_state: Dictionary = DungeonScript.saved_player_state
+	var keep_step: int = DungeonScript.act1_step
+	var keep_theme: String = DungeonScript.next_theme_id
+	var keep_seed: int = DungeonScript.next_seed
+	var keep_level: int = DungeonScript.next_level_number
+	var keep_vault: String = DungeonScript.vault_return_theme
+	DungeonScript.saved_player_state = {"level": 9}
+	DungeonScript.act1_step = 4
+	DungeonScript.next_theme_id = "apex"
+	DungeonScript.next_level_number = 6
+	DungeonScript.vault_return_theme = "apex"
+	NM.call("ascend_reset_statics")
+	_assert(DungeonScript.saved_player_state.is_empty()
+		and DungeonScript.act1_step == 0
+		and DungeonScript.next_theme_id == "village"
+		and DungeonScript.next_level_number == 1
+		and DungeonScript.vault_return_theme == "",
+		"312: ascend transition lands in fresh village level 1"
+		+ " with reset statics (ii)")
+	DungeonScript.saved_player_state = keep_state
+	DungeonScript.act1_step = keep_step
+	DungeonScript.next_theme_id = keep_theme
+	DungeonScript.next_seed = keep_seed
+	DungeonScript.next_level_number = keep_level
+	DungeonScript.vault_return_theme = keep_vault
+	# HUD legs: the pause action, the confirm wiring, the
+	# indicator refresh — on a real hud.tscn instance.
+	var HudScene: PackedScene = load("res://scenes/ui/hud.tscn")
+	var hud = HudScene.instantiate()
+	root.add_child(hud)
+	var abtn := hud.get_node_or_null(
+		"PausePanel/PauseMain/PauseActions/AscendButton") as Button
+	_assert(abtn != null,
+		"312: the pause menu carries the ASCEND action (i)")
+	if abtn != null:
+		_assert(abtn.text.begins_with(
+				"ASCEND — Reset to Cycle 1 (+"),
+			"312: ASCEND label carries the resulting bonus (i)")
+		_assert(abtn.get_theme_color("font_color")
+				== Color(1.0, 0.85, 0.3),
+			"312: the ASCEND action is gold (i)")
+		var calls := [0]
+		hud.set("_ascend_test_hook",
+			func() -> void: calls[0] += 1)
+		var keep_mode: String = str(NM.get("active_run_mode"))
+		NM.set("active_run_mode", "solo")
+		var count0: int = int(SM.call("get_ascension_count"))
+		abtn.pressed.emit()
+		var dlg: ConfirmationDialog = null
+		for c in hud.get_children():
+			if c is ConfirmationDialog:
+				dlg = c
+		_assert(dlg != null,
+			"312: the ASCEND press opens the confirm (i)")
+		if dlg != null:
+			dlg.canceled.emit()
+			_assert(calls[0] == 0
+				and int(SM.call("get_ascension_count")) == count0,
+				"312: confirm-cancel is a no-op (i)")
+			abtn.pressed.emit()
+			var dlg2: ConfirmationDialog = null
+			for c in hud.get_children():
+				if c is ConfirmationDialog:
+					dlg2 = c
+			if dlg2 != null:
+				dlg2.confirmed.emit()
+			_assert(calls[0] == 1,
+				"312: confirm executes exactly once (ii)")
+		hud.set("_ascend_test_hook", Callable())
+		NM.set("active_run_mode", keep_mode)
+	# Indicator refresh: the new count shows, zero hides.
+	var prof = SM.get("_profile")
+	var keep_count: int = int(SM.call("get_ascension_count"))
+	prof.set_value("meta", "ascension_count", 3)
+	hud.call("_update_ascension_indicator")
+	var asc_label = hud.get("_asc_label")
+	_assert(asc_label != null and asc_label.visible
+		and asc_label.text == "» 3",
+		"312: HUD indicator shows the new count (ii)")
+	prof.set_value("meta", "ascension_count", 0)
+	hud.call("_update_ascension_indicator")
+	_assert(asc_label != null and not asc_label.visible,
+		"312: HUD indicator hides again at zero (ii)")
+	prof.set_value("meta", "ascension_count", keep_count)
+	hud.call("_update_ascension_indicator")
+	# Synchronous cleanup, NOT queue_free: a deferred free would
+	# fire mid–later-section and strand their HUD lookups.
+	root.remove_child(hud)
+	hud.free()
+	# (iv) the multiplier through gain_xp, literal expectations.
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var player = load(
+		"res://scenes/player/player.tscn").instantiate()
+	player.class_id = "warrior"
+	holder.add_child(player)
+	player.set("xp", 0)
+	player.set("xp_next", 1000000)
+	player.set("xp_mult", 1.0)
+	prof.set_value("meta", "ascension_count", 1)
+	player.call("gain_xp", 100, false)
+	_assert(int(player.get("xp")) == 105,
+		"312: gain_xp applies the literal 1.05x at count 1 (iv)")
+	prof.set_value("meta", "ascension_count", 15)
+	player.call("gain_xp", 100, false)
+	_assert(int(player.get("xp")) == 255,
+		"312: gain_xp applies the capped 1.5x at count 15 (iv)")
+	prof.set_value("meta", "ascension_count", keep_count)
+	root.remove_child(holder)
+	holder.free()
+	print("[Playtest] Ascend trigger (issue #312 P1) done.")
+
+
 func _test_warlord_seasons() -> void:
 	print("[Playtest] Warlord Seasons (issue #10 Phase 1)...")
 	# Tuning config has [seasons] section.

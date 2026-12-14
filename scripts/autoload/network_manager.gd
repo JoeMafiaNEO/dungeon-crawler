@@ -1929,6 +1929,26 @@ func play_solo(slot: int = 0) -> void:
 	get_tree().change_scene_to_file("res://scenes/dungeon/dungeon.tscn")
 
 
+## Issue #312 (ASCEND P1): the fresh-run statics reset for an
+## ascend — the play_solo recipe minus the lobby / mode / slot /
+## scene parts. An ascend keeps its mode and slot (a LAN ascend
+## stays a LAN run, still never saved, #70) and restarts the run
+## at village level 1; the player state resets by construction
+## at the fresh spawn, and the portable build (#290) ports back
+## in there. The scene change is the caller's step, so the suite
+## can drive this reset alone.
+func ascend_reset_statics() -> void:
+	Dungeon.saved_player_state = {}
+	# Issue #201: a fresh run opens the Act 1 axis at step 0.
+	Dungeon.act1_step = 0
+	Dungeon.reset_reveal_state()
+	Dungeon.reset_act2_state()
+	Dungeon.vault_return_theme = ""
+	Dungeon.next_theme_id = "village"
+	Dungeon.next_seed = Dungeon.fresh_seed_for("village", 1, randi())
+	Dungeon.next_level_number = 1
+
+
 ## Start today's daily challenge run (deterministic seed).
 func play_daily() -> void:
 	leave_lobby()
