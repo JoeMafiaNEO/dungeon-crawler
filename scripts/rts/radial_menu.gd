@@ -6,6 +6,16 @@ extends Control
 
 const RADIUS := 110.0
 const INNER := 34.0
+# Issue #316: slice labels render OUTSIDE the wheel on the
+# wedge bisector (Jesse: 9-slice in-wedge text failed his
+# eye — "Train golem_engineer" at wheel font is ~150 px
+# wide in a ~49 px wedge chord, so neighbours overlapped
+# and clipped). Anchored at LABEL_R with side-aware
+# alignment on a dark backing pill: every label fully
+# readable at the full 9-slice count, zero overlap.
+const LABEL_R := RADIUS + 16.0
+const LABEL_FONT := 14
+const LABEL_H := 18.0
 
 var _slices: Array = []  # [{id, label, key}]
 var _center := Vector2.ZERO
@@ -105,14 +115,66 @@ static func derive_slices(kinds: Array, cursor: String) -> Array:
 	return out
 
 
+## Issue #316: the full text drawn for a slice (label +
+## hotkey), shared by the draw pass, the label layout and
+## the open clamp so all three measure the same string.
+func _slice_text(s: Dictionary) -> String:
+	var text := str(s.get("label", ""))
+	var key := str(s.get("key", ""))
+	if key != "":
+		text += " [" + key + "]"
+	return text
+
+
+## Issue #316: label boxes in wheel order. Each box sits
+## on its wedge bisector at LABEL_R, aligned away from
+## the wheel (left/right by bisector sign, centred when
+## near-vertical), so boxes can never overlap each other
+## or clip into a neighbour's wedge text — there is no
+## in-wedge text anymore.
+func _label_rects() -> Array:
+	var out: Array = []
+	if _slices.is_empty():
+		return out
+	var font := get_theme_default_font()
+	var n := _slices.size()
+	var step := TAU / float(n)
+	for i in n:
+		var mid := -PI / 2.0 + step * (float(i) + 0.5)
+		var dir := Vector2(cos(mid), sin(mid))
+		var anchor := _center + dir * LABEL_R
+		var ts := font.get_string_size(_slice_text(_slices[i]),
+			HORIZONTAL_ALIGNMENT_LEFT, -1, LABEL_FONT)
+		var x := anchor.x - ts.x / 2.0
+		if dir.x > 0.01:
+			x = anchor.x
+		elif dir.x < -0.01:
+			x = anchor.x - ts.x
+		out.append(Rect2(x, anchor.y - LABEL_H / 2.0,
+			ts.x, LABEL_H))
+	return out
+
+
 func open_at(pos: Vector2, slices: Array, queue_count: int) -> void:
 	_slices = slices
 	_queue_count = queue_count
 	var vp := get_viewport_rect().size
-	# Fit-to-screen: clamp the wheel fully inside.
+	# Fit-to-screen: clamp the wheel fully inside, with
+	# room for the external labels (Issue #316) — the
+	# widest label sets the horizontal margin.
+	var font := get_theme_default_font()
+	var max_w := 170.0
+	if font != null:
+		max_w = 0.0
+		for s in _slices:
+			max_w = maxf(max_w, font.get_string_size(
+				_slice_text(s), HORIZONTAL_ALIGNMENT_LEFT,
+				-1, LABEL_FONT).x)
+	var mx := LABEL_R + max_w + 8.0
+	var my := LABEL_R + LABEL_H / 2.0 + 8.0
 	_center = Vector2(
-		clampf(pos.x, RADIUS + 4.0, maxf(RADIUS + 4.0, vp.x - RADIUS - 4.0)),
-		clampf(pos.y, RADIUS + 4.0, maxf(RADIUS + 4.0, vp.y - RADIUS - 4.0)))
+		clampf(pos.x, mx, maxf(mx, vp.x - mx)),
+		clampf(pos.y, my, maxf(my, vp.y - my)))
 	_hover = -1
 	visible = true
 	queue_redraw()
@@ -182,26 +244,29 @@ func _draw() -> void:
 		draw_colored_polygon(pts, col)
 		draw_polyline(pts + PackedVector2Array([pts[0]]),
 			Color(0.6, 0.75, 0.9, 0.9), 1.5)
-		var mid := (a0 + a1) / 2.0
-		var lp := _center + Vector2(cos(mid), sin(mid)) \
-			* ((RADIUS + INNER) / 2.0)
-		var s: Dictionary = _slices[i]
-		var text := str(s.get("label", ""))
-		var key := str(s.get("key", ""))
-		if key != "":
-			text += " [" + key + "]"
-		var font := get_theme_default_font()
-		var ts := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT,
-			-1, 14)
-		draw_string(font, lp - Vector2(ts.x / 2.0, -5.0), text,
-			HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color.WHITE)
 	# Center: queue state.
 	draw_circle(_center, INNER - 2.0, Color(0.08, 0.1, 0.14, 0.92))
+	var font := get_theme_default_font()
 	if _queue_count > 0:
-		var font := get_theme_default_font()
 		var text := "Q:" + str(_queue_count)
 		var ts := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT,
 			-1, 16)
 		draw_string(font, _center - Vector2(ts.x / 2.0, -6.0), text,
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 16,
 			Color(0.5, 1.0, 0.6))
+	# Issue #316: external labels (see _label_rects) — a
+	# dark pill behind each full label keeps it legible
+	# over the 3D world; the hovered slice's label warms.
+	var rects := _label_rects()
+	for i in _slices.size():
+		var r: Rect2 = rects[i]
+		var bg := Color(0.05, 0.07, 0.1, 0.78)
+		var col := Color.WHITE
+		if i == _hover:
+			bg = Color(0.16, 0.3, 0.5, 0.92)
+			col = Color(1.0, 0.95, 0.6)
+		draw_rect(r.grow(4.0), bg)
+		draw_string(font, Vector2(r.position.x,
+			r.position.y + LABEL_H / 2.0 + 5.0),
+			_slice_text(_slices[i]),
+			HORIZONTAL_ALIGNMENT_LEFT, -1, LABEL_FONT, col)

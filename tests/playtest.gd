@@ -361,6 +361,7 @@ func _run() -> void:
 	_test_build_portability_290()
 	_test_building_theme_289()
 	_test_radial_uniques_310()
+	_test_radial_labels_316()
 	_print_results()
 	quit()
 
@@ -48119,3 +48120,75 @@ func _test_radial_uniques_310() -> void:
 		if is_instance_valid(n):
 			(n as Node).add_to_group("rts_manager")
 	print("[Playtest] Radial civ uniques (issue #310) done.")
+
+
+## Issue #316: radial labels readable at 9 slices.
+## Jesse failed the #310 gate frame ("Radial label fail"):
+## in-wedge text overlapped and clipped ("Train
+## golem_engineer" is ~150 px in a ~49 px wedge chord).
+## Labels now render outside the wheel (see
+## RTSRadialMenu._label_rects); these pins assert the
+## layout contract the after-frame shows: one full-text
+## box per slice, no two boxes overlapping, every box
+## inside the viewport — at a centre open and at a corner
+## open (fit-to-screen with labels).
+func _test_radial_labels_316() -> void:
+	print("[Playtest] Radial labels (issue #316)...")
+	var Radial: GDScript = load("res://scripts/rts/radial_menu.gd")
+	var BldScript: GDScript = load("res://scripts/rts/building.gd")
+	var production: Dictionary = BldScript.get_script_constant_map() \
+		.get("PRODUCTION", {})
+	var menu = Radial.new()
+	root.add_child(menu)
+	menu.set_anchors_preset(Control.PRESET_FULL_RECT)
+	var vp: Rect2 = menu.get_viewport_rect()
+	# (i) Every production radial: one label box per
+	# slice, no overlaps, all boxes on screen (centre).
+	for btype in production:
+		var slices: Array = Radial.call("derive_slices",
+			["building:" + str(btype)], "ground")
+		menu.call("open_at", vp.get_center(), slices, 0)
+		var rects: Array = menu.call("_label_rects")
+		_assert(rects.size() == slices.size(),
+			"316(i): %s one label box per slice" % btype)
+		var clean := true
+		for i in rects.size():
+			if not vp.encloses(rects[i]):
+				clean = false
+			for j in range(i + 1, rects.size()):
+				if (rects[i] as Rect2).intersects(rects[j]):
+					clean = false
+		_assert(clean,
+			"316(i): %s labels overlap-free + on screen"
+			% btype)
+	# (ii) The 9-slice barracks wheel at a corner open:
+	# fit-to-screen still holds with external labels.
+	var barracks: Array = Radial.call("derive_slices",
+		["building:barracks"], "ground")
+	_assert(barracks.size() == 9,
+		"316(ii): barracks radial is 9 slices")
+	menu.call("open_at", Vector2(5, 5), barracks, 0)
+	var crects: Array = menu.call("_label_rects")
+	var cfit := crects.size() == 9
+	for r in crects:
+		if not vp.encloses(r):
+			cfit = false
+	_assert(cfit,
+		"316(ii): corner open keeps all 9 labels on screen")
+	# (iii) Identifiability: every barracks slice's full
+	# text present exactly once (nothing truncated).
+	menu.call("open_at", vp.get_center(), barracks, 0)
+	var texts: Array = []
+	for s in barracks:
+		texts.append(menu.call("_slice_text", s))
+	texts.sort()
+	var want: Array = ["Rally [Y]", "Train berserker",
+		"Train golem_engineer", "Train legionary",
+		"Train pikeman", "Train spearman",
+		"Train standard_bearer", "Train swordsman",
+		"Train war_hound"]
+	want.sort()
+	_assert(texts == want,
+		"316(iii): all 9 barracks labels present in full")
+	menu.free()
+	print("[Playtest] Radial labels (issue #316) done.")
