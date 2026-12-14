@@ -6274,6 +6274,9 @@ func notify_player_died() -> void:
 	DockEconomy.reset_peer(dead_peer)
 	FarmPlot.clear_ledger(dead_peer)
 	_death_reset_peers[dead_peer] = true
+	# Issue #312 P2: a death shrinks the ASCEND vote's required
+	# set (living-only) — the vote re-evaluates on the server.
+	NetworkManager.ascend_on_player_died(dead_peer)
 	# Defer one frame so the death flag settles.
 	await get_tree().process_frame
 	check_party_wipe()

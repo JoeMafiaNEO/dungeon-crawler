@@ -235,6 +235,7 @@ func _run() -> void:
 	_test_yaw_edge_cases()
 	_test_ascension()
 	_test_ascend_trigger_312()
+	_test_ascend_vote_312()
 	_test_warlord_seasons()
 	_test_warlord_seasons_phase2()
 	_test_issue86_fixes()
@@ -26616,6 +26617,126 @@ func _test_ascend_trigger_312() -> void:
 	root.remove_child(holder)
 	holder.free()
 	print("[Playtest] Ascend trigger (issue #312 P1) done.")
+
+
+## Issue #312 P2: the MP unanimous vote — the resolver truth
+## table driven directly (pin i), then the server vote flow
+## driven at its own sites with the living-override and
+## execution-hook seams: non-unanimous never executes (ii),
+## unanimous executes exactly once (iii), a departed voter's
+## vote is removed and unanimity re-evaluated (iv), withdraw
+## blocks execution (v), and a death completing the living set
+## executes. The per-peer execution itself (own profile +1,
+## own slot) is P1's ascend_execute, pinned in the P1 section;
+## the two-peer leg is hardware-held (testing prohibition).
+func _test_ascend_vote_312() -> void:
+	print("[Playtest] Ascend vote (issue #312 P2)...")
+	var NM: Node = root.get_node("NetworkManager")
+	# (i) resolver truth table — pure statics, literal outcomes.
+	_assert(bool(NM.call("ascend_resolve", {1: true, 2: true}, [1, 2])),
+		"312P2: unanimous living votes resolve (i)")
+	_assert(not bool(NM.call("ascend_resolve", {1: true}, [1, 2])),
+		"312P2: a missing living vote does not resolve (i)")
+	_assert(not bool(NM.call("ascend_resolve", {}, [1, 2])),
+		"312P2: no votes do not resolve (i)")
+	_assert(not bool(NM.call("ascend_resolve", {1: true, 2: true}, [])),
+		"312P2: an empty living set never resolves (i)")
+	_assert(bool(NM.call("ascend_resolve", {1: true, 2: true}, [1, 2])),
+		"312P2: a dead peer is not required — living [1,2] "
+		+ "resolves without peer 3 (i)")
+	_assert(not bool(NM.call("ascend_resolve", {3: true}, [1, 2])),
+		"312P2: a dead peer's vote alone counts for nothing (i)")
+	# Vote application is pure: set, withdraw, no input mutation.
+	var applied: Dictionary = NM.call("ascend_apply_vote", {}, 7, true)
+	_assert(applied.has(7),
+		"312P2: apply_vote records the vote (i)")
+	var withdrawn: Dictionary = NM.call(
+		"ascend_apply_vote", applied, 7, false)
+	_assert(not withdrawn.has(7) and applied.has(7),
+		"312P2: apply_vote withdraws without mutating its input (i)")
+	_assert(not bool(NM.call("ascend_resolve",
+			NM.call("ascend_apply_vote",
+				{1: true, 2: true}, 2, false), [1, 2])),
+		"312P2: a withdrawn vote dissents — no resolve (i)")
+	# Server flow at its own sites, seams in place.
+	var exec_calls := [0]
+	NM.set("_ascend_execute_hook",
+		func() -> void: exec_calls[0] += 1)
+	NM.set("_ascend_living_override", [1, 2])
+	NM.call("_ascend_cast", 1)
+	_assert(bool(NM.get("_ascend_vote_open"))
+		and exec_calls[0] == 0,
+		"312P2: one of two votes opens the vote, no execution (ii)")
+	NM.call("_ascend_cast", 1)
+	_assert(not bool(NM.get("_ascend_vote_open"))
+		and exec_calls[0] == 0,
+		"312P2: pressing again withdraws and closes the vote (v)")
+	NM.call("_ascend_cast", 2)
+	NM.call("_ascend_cast", 1)
+	_assert(exec_calls[0] == 1
+		and not bool(NM.get("_ascend_vote_open")),
+		"312P2: unanimity executes exactly once and clears (iii)")
+	NM.call("_ascend_evaluate_or_publish")
+	_assert(exec_calls[0] == 1,
+		"312P2: a stray re-evaluation never re-executes (iii)")
+	# (iv) departed voter: vote removed, re-evaluated over the
+	# remaining living set.
+	NM.set("_ascend_living_override", [1, 2, 3])
+	NM.call("_ascend_cast", 1)
+	NM.call("_ascend_cast", 2)
+	_assert(exec_calls[0] == 1,
+		"312P2: two of three votes do not execute (ii)")
+	NM.set("_ascend_living_override", [1, 3])
+	NM.call("ascend_on_peer_disconnected", 2)
+	_assert(not (NM.get("_ascend_votes") as Dictionary).has(2)
+		and exec_calls[0] == 1,
+		"312P2: the departed voter's vote is removed; the "
+		+ "remaining set has not yet resolved (iv)")
+	NM.call("_ascend_cast", 3)
+	_assert(exec_calls[0] == 2,
+		"312P2: unanimity over the remaining living executes (iv)")
+	# The initiator's departure clears the vote outright.
+	NM.set("_ascend_living_override", [1, 2, 3])
+	NM.call("_ascend_cast", 1)
+	NM.call("_ascend_cast", 2)
+	NM.call("ascend_on_peer_disconnected", 1)
+	_assert(not bool(NM.get("_ascend_vote_open"))
+		and (NM.get("_ascend_votes") as Dictionary).is_empty()
+		and exec_calls[0] == 2,
+		"312P2: the initiator's departure clears the vote (iv)")
+	# Death completes the set: the dead peer stops being
+	# required, and the standing votes resolve.
+	NM.set("_ascend_living_override", [1, 2, 3])
+	NM.call("_ascend_cast", 1)
+	NM.call("_ascend_cast", 2)
+	NM.set("_ascend_living_override", [1, 2])
+	NM.call("ascend_on_player_died", 3)
+	_assert(exec_calls[0] == 3,
+		"312P2: a death shrinking the living set executes "
+		+ "the standing unanimous vote")
+	# Banner leg: a snapshot renders voted / outstanding and
+	# hides when the vote closes. Synchronous cleanup (the P1
+	# deferred-free lesson).
+	var hud = load("res://scenes/ui/hud.tscn").instantiate()
+	root.add_child(hud)
+	hud.call("show_ascend_vote", ["Alice"], ["Bob"], false)
+	var banner = hud.get_node_or_null("AscendVoteBanner")
+	_assert(banner != null and banner.visible,
+		"312P2: the vote banner shows mid-vote")
+	var blabel = banner.get_child(0) as Label
+	_assert(blabel != null
+		and blabel.text.contains("Alice")
+		and blabel.text.contains("waiting on: Bob"),
+		"312P2: the banner names who agreed and who is outstanding")
+	hud.call("_on_ascend_vote_changed", false, [], [], 0)
+	_assert(not banner.visible,
+		"312P2: a closed vote hides the banner")
+	root.remove_child(hud)
+	hud.free()
+	# Seams and state restored — nothing leaks into later sections.
+	NM.set("_ascend_execute_hook", Callable())
+	NM.set("_ascend_living_override", [])
+	print("[Playtest] Ascend vote (issue #312 P2) done.")
 
 
 func _test_warlord_seasons() -> void:

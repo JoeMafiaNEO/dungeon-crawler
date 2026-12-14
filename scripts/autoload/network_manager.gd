@@ -24,6 +24,17 @@ signal baked_version_mismatch(message: String)
 ## by the main menu, mirroring baked_version_mismatch; the loading
 ## peer does NOT change scene.
 signal warlord_map_rejected(message: String)
+## Issue #312 (ASCEND P2): the server broadcast a new vote
+## snapshot (open, voted peer ids, living peer ids, initiator).
+## The HUD renders the banner from it; emitted locally on every
+## peer by client_ascend_vote_state.
+signal ascend_vote_changed(open: bool, votes: Array, living: Array, initiator: int)
+## Issue #312 (ASCEND P2): a refusal that must reach the
+## pressing player's ears (vote refused / local execute refused).
+signal ascend_refusal_spoken(reason: String)
+## Issue #312 (ASCEND P2): this peer just executed its own
+## ascend — the HUD refreshes its ascension indicator.
+signal ascend_execution_done
 
 const GAME_TAG := "dungeon-crawler"
 const MAX_PLAYERS := 12
@@ -1797,6 +1808,9 @@ func _on_peer_disconnected(id: int) -> void:
 	# dungeon's FishingDirector force-ends it (visuals clear on every
 	# peer via the fx broadcast).
 	if multiplayer.is_server():
+		# Issue #312 P2: a departure can complete or clear an
+		# open ASCEND vote (departed-voter cleanup).
+		ascend_on_peer_disconnected(id)
 		for n in get_tree().get_nodes_in_group("fishing_director"):
 			if n.has_method("force_end_peer"):
 				n.call("force_end_peer", id)
@@ -1949,7 +1963,212 @@ func ascend_reset_statics() -> void:
 	Dungeon.next_level_number = 1
 
 
-## Start today's daily challenge run (deterministic seed).
+## --- Issue #312 (ASCEND P2): the MP unanimous vote ------------
+## Server-authoritative vote state over the P1 execution path.
+## Pressing ASCEND with peers connected casts a vote; pressing
+## again withdraws it. Voters are the LIVING players only: a
+## dead (or downed) player can neither vote nor block, but a
+## dead-but-connected peer still executes when unanimity lands.
+## On unanimity every connected peer executes on its OWN
+## profile (own +1, own slot cleared — the host's count is
+## never inherited). No vote timer. A departed voter's vote is
+## removed and unanimity re-evaluated; the initiator's
+## departure clears the vote. The resolver and the vote
+## application are pure statics so the suite drives them
+## scene-tree-free; _ascend_living_override is the test seam
+## for the living set (empty = compute from the scene), and
+## _ascend_execute_hook is the test seam for the per-peer
+## execution (mirrors the P1 HUD hook).
+
+var _ascend_vote_open := false
+var _ascend_votes: Dictionary = {}
+var _ascend_initiator := 0
+var _ascend_living_override: Array = []
+var _ascend_execute_hook := Callable()
+
+
+## Pure: unanimity = a non-empty living set whose every peer
+## has a vote recorded. Votes from non-living peers (dead,
+## departed leftovers) never count toward or against it.
+static func ascend_resolve(votes: Dictionary, living: Array) -> bool:
+	if living.is_empty():
+		return false
+	for peer in living:
+		if not votes.has(int(peer)):
+			return false
+	return true
+
+
+## Pure: returns a NEW dict with peer_id's vote set (want) or
+## withdrawn (not want); the input dict is never mutated.
+static func ascend_apply_vote(votes: Dictionary, peer_id: int, want: bool) -> Dictionary:
+	var out := votes.duplicate()
+	if want:
+		out[peer_id] = true
+	else:
+		out.erase(peer_id)
+	return out
+
+
+## The living electorate: connected peers whose player node is
+## alive. A peer with no player node yet (mid-join) is not
+## required — it inherits nothing and blocks nothing.
+func ascend_living_peers() -> Array:
+	if not _ascend_living_override.is_empty():
+		return _ascend_living_override.duplicate()
+	var connected: Array = [multiplayer.get_unique_id()]
+	for p in multiplayer.get_peers():
+		connected.append(int(p))
+	var alive_by_peer: Dictionary = {}
+	for n in get_tree().get_nodes_in_group("players"):
+		alive_by_peer[int(n.get_multiplayer_authority())] = bool(n.get("alive"))
+	var living: Array = []
+	for peer in connected:
+		if bool(alive_by_peer.get(int(peer), false)):
+			living.append(int(peer))
+	return living
+
+
+## HUD entry (any peer): my press toggles my vote on the server.
+func ascend_press_local() -> void:
+	if multiplayer.is_server():
+		_ascend_cast(multiplayer.get_unique_id())
+	else:
+		rpc_id(server_peer_id, "rpc_ascend_press")
+
+
+@rpc("any_peer")
+func rpc_ascend_press() -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender == 0:
+		sender = multiplayer.get_unique_id()
+	var refusal := SaveManager.ascend_refusal(active_run_mode)
+	if refusal != "":
+		rpc_id(sender, "client_ascend_refused", refusal)
+		return
+	if not ascend_living_peers().has(sender):
+		rpc_id(sender, "client_ascend_refused",
+			"You must be living to vote on ASCEND.")
+		return
+	_ascend_cast(sender)
+
+
+## Server: toggle one living peer's vote, then publish and
+## re-evaluate. The first cast opens the vote (and names its
+## initiator); withdrawing the last vote closes it.
+func _ascend_cast(peer_id: int) -> void:
+	if _ascend_votes.has(peer_id):
+		_ascend_votes = ascend_apply_vote(_ascend_votes, peer_id, false)
+		if _ascend_votes.is_empty():
+			_ascend_vote_open = false
+			_ascend_initiator = 0
+	else:
+		if not _ascend_vote_open:
+			_ascend_vote_open = true
+			_ascend_initiator = peer_id
+		_ascend_votes = ascend_apply_vote(_ascend_votes, peer_id, true)
+	_ascend_evaluate_or_publish()
+
+
+func _ascend_evaluate_or_publish() -> void:
+	if _ascend_vote_open and ascend_resolve(
+			_ascend_votes, ascend_living_peers()):
+		_ascend_execute_party()
+	else:
+		_ascend_publish()
+
+
+func _ascend_publish() -> void:
+	var voted: Array = []
+	for peer in _ascend_votes:
+		voted.append(int(peer))
+	rpc("client_ascend_vote_state", _ascend_vote_open, voted,
+		ascend_living_peers(), _ascend_initiator)
+
+
+## Server: unanimity landed — clear the vote, close the banner
+## everywhere, then every connected peer executes its own
+## ascend (P1 path, own profile / own slot).
+func _ascend_execute_party() -> void:
+	_ascend_vote_open = false
+	_ascend_votes = {}
+	_ascend_initiator = 0
+	rpc("client_ascend_vote_state", false, [], [], 0)
+	rpc("client_ascend_execute")
+
+
+## Server cleanup (the Warlord break vote's departed-voter
+## rule, which the old ASCEND vote lacked): a departed voter's
+## vote is removed and unanimity re-evaluated over who remains;
+## the initiator's departure clears the vote outright.
+func ascend_on_peer_disconnected(peer_id: int) -> void:
+	if not multiplayer.is_server() or not _ascend_vote_open:
+		return
+	if peer_id == _ascend_initiator:
+		_ascend_vote_open = false
+		_ascend_votes = {}
+		_ascend_initiator = 0
+		_ascend_publish()
+		return
+	if _ascend_votes.has(peer_id):
+		_ascend_votes = ascend_apply_vote(_ascend_votes, peer_id, false)
+	_ascend_evaluate_or_publish()
+
+
+## Server: a death shrinks the required set (living-only), so
+## unanimity is re-evaluated — a vote can complete on a death.
+## The dead peer's recorded vote stays on the books (it counts
+## again if they are revived) but the resolver only ever reads
+## the living set.
+func ascend_on_player_died(_peer_id: int) -> void:
+	if not multiplayer.is_server() or not _ascend_vote_open:
+		return
+	_ascend_evaluate_or_publish()
+
+
+@rpc("any_peer", "call_local")
+func client_ascend_vote_state(open: bool, votes: Array, living: Array, initiator: int) -> void:
+	# Server-originated only (the #277 guard shape): sender 0 =
+	# the server's own call_local execution.
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != server_peer_id:
+		return
+	ascend_vote_changed.emit(open, votes, living, initiator)
+
+
+@rpc("any_peer", "call_local")
+func client_ascend_refused(reason: String) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != server_peer_id:
+		return
+	ascend_refusal_spoken.emit(reason)
+
+
+## Every peer, server included: execute MY ascend on MY
+## profile (validate -> increment -> wipe my run slot), then
+## the fresh-run transition. Refusal speaks and changes
+## nothing (the server validated the run before the vote, so
+## a refusal here means divergent state — never a silent +1).
+@rpc("any_peer", "call_local")
+func client_ascend_execute() -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != server_peer_id:
+		return
+	if _ascend_execute_hook.is_valid():
+		_ascend_execute_hook.call()
+		return
+	var res: Dictionary = SaveManager.ascend_execute(
+		active_run_mode, active_run_slot)
+	if not bool(res.get("ok", false)):
+		ascend_refusal_spoken.emit(str(res.get("reason",
+			"ASCEND is not available here.")))
+		return
+	ascend_execution_done.emit()
+	ascend_reset_statics()
+	get_tree().change_scene_to_file(
+		"res://scenes/dungeon/dungeon.tscn")
 func play_daily() -> void:
 	leave_lobby()
 	is_host = true

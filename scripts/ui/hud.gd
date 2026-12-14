@@ -95,6 +95,11 @@ var _save_quit_btn: Button
 ## confirm wiring without a scene change.
 var _ascend_btn: Button = null
 var _ascend_test_hook := Callable()
+## Issue #312 (ASCEND P2): the vote banner — lives outside the
+## pause panel (pause is local; the world keeps running) and
+## renders the server's vote snapshot.
+var _ascend_banner: PanelContainer = null
+var _ascend_banner_label: Label = null
 
 
 ## Issue #152 (2A-2): prompt labels that carry PromptText tokens,
@@ -316,12 +321,18 @@ func _ready() -> void:
 	# notice (NetworkManager detects; the HUD presents).
 	NetworkManager.session_lost.connect(_on_session_lost)
 	NetworkManager.baked_version_mismatch.connect(_on_baked_version_mismatch)
+	# Issue #312 P2: ASCEND vote snapshots, spoken refusals, and
+	# the own-execution refresh arrive from NetworkManager.
+	NetworkManager.ascend_vote_changed.connect(_on_ascend_vote_changed)
+	NetworkManager.ascend_refusal_spoken.connect(_on_ascend_refusal_spoken)
+	NetworkManager.ascend_execution_done.connect(_on_ascend_execution_done)
 	_build_character_panel()
 	_build_pause_tabs()
 	_build_bounty_tracker()
 	_build_potion_slot()
 	_build_charge_meter()
 	_build_ascension_indicator()
+	_build_ascend_banner()
 	_apply_healthbar_art()
 
 
@@ -1916,9 +1927,9 @@ func _refresh_ascend_label() -> void:
 
 
 ## Issue #312 (ASCEND P1): solo (or a host alone, LAN included)
-## confirms; anything refused speaks its reason. With peers
-## connected the press names the unanimous-vote requirement —
-## the vote itself lands in P2 and replaces this refusal.
+## confirms; anything refused speaks its reason. Issue #312 P2:
+## with peers connected the press casts my vote on the server
+## (pressing again withdraws it) — unanimity executes.
 func _on_ascend_pressed() -> void:
 	var refusal := SaveManager.ascend_refusal(
 		NetworkManager.active_run_mode)
@@ -1926,8 +1937,10 @@ func _on_ascend_pressed() -> void:
 		toast(refusal)
 		return
 	if multiplayer.get_peers().size() > 0:
-		toast("ASCEND needs every living player to agree"
-			+ " — a unanimous vote.")
+		if _player != null and not _player.alive:
+			toast("You must be living to vote on ASCEND.")
+			return
+		NetworkManager.ascend_press_local()
 		return
 	var next_pct := int(minf(
 		float(SaveManager.get_ascension_count() + 1), 10.0) * 5.0)
@@ -1958,6 +1971,102 @@ func _execute_ascend() -> void:
 	NetworkManager.ascend_reset_statics()
 	get_tree().change_scene_to_file(
 		"res://scenes/dungeon/dungeon.tscn")
+
+
+## Issue #312 (ASCEND P2): the vote banner — a gold strip at
+## the top center of the screen, outside the pause panel, so a
+## vote in progress is visible with pause closed too. It is
+## informational only (mouse ignored): the vote itself is cast
+## from the pause menu's ASCEND action.
+func _build_ascend_banner() -> void:
+	_ascend_banner = PanelContainer.new()
+	_ascend_banner.name = "AscendVoteBanner"
+	_ascend_banner.anchor_left = 0.5
+	_ascend_banner.anchor_right = 0.5
+	_ascend_banner.anchor_top = 0.0
+	_ascend_banner.anchor_bottom = 0.0
+	_ascend_banner.offset_left = -340.0
+	_ascend_banner.offset_right = 340.0
+	_ascend_banner.offset_top = 10.0
+	_ascend_banner.offset_bottom = 52.0
+	var box := StyleBoxFlat.new()
+	box.bg_color = Color(0.08, 0.07, 0.04, 0.92)
+	box.border_color = Color(1.0, 0.85, 0.3)
+	box.set_border_width_all(2)
+	box.set_corner_radius_all(6)
+	_ascend_banner.add_theme_stylebox_override("panel", box)
+	_ascend_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ascend_banner.visible = false
+	_ascend_banner_label = Label.new()
+	_ascend_banner_label.horizontal_alignment = \
+		HORIZONTAL_ALIGNMENT_CENTER
+	_ascend_banner_label.vertical_alignment = \
+		VERTICAL_ALIGNMENT_CENTER
+	_ascend_banner_label.add_theme_font_size_override(
+		"font_size", 16)
+	_ascend_banner_label.add_theme_color_override(
+		"font_color", Color(1.0, 0.85, 0.3))
+	_ascend_banner_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ascend_banner.add_child(_ascend_banner_label)
+	add_child(_ascend_banner)
+
+
+## Issue #312 P2: render one vote snapshot — who has agreed,
+## who is still outstanding, and what my own press does next.
+func show_ascend_vote(voted_names: Array, waiting_names: Array, i_voted: bool) -> void:
+	if _ascend_banner == null:
+		return
+	var text := "ASCEND vote — agreed: "
+	text += ", ".join(voted_names) if not voted_names.is_empty() else "—"
+	if not waiting_names.is_empty():
+		text += " · waiting on: " + ", ".join(waiting_names)
+	if i_voted:
+		text += " · your vote is in — press ASCEND again to withdraw"
+	else:
+		text += " · press ASCEND to agree"
+	_ascend_banner_label.text = text
+	_ascend_banner.visible = true
+
+
+func hide_ascend_vote() -> void:
+	if _ascend_banner != null:
+		_ascend_banner.visible = false
+
+
+## Issue #312 P2: a server vote snapshot arrived — names are
+## resolved locally from the peer ids (NetworkManager's lobby
+## name mapping), display order follows the living list.
+func _on_ascend_vote_changed(open: bool, votes: Array, living: Array, _initiator: int) -> void:
+	# An off-tree HUD (suite fixtures create several) has no
+	# multiplayer and no business rendering a banner.
+	if not is_inside_tree():
+		return
+	if not open:
+		hide_ascend_vote()
+		return
+	var voted_names: Array = []
+	var waiting_names: Array = []
+	for peer in living:
+		var pid := int(peer)
+		if votes.has(pid):
+			voted_names.append(NetworkManager.member_name(pid))
+		else:
+			waiting_names.append(NetworkManager.member_name(pid))
+	show_ascend_vote(voted_names, waiting_names,
+		votes.has(multiplayer.get_unique_id()))
+
+
+func _on_ascend_refusal_spoken(reason: String) -> void:
+	if not is_inside_tree():
+		return
+	toast(reason)
+
+
+func _on_ascend_execution_done() -> void:
+	if not is_inside_tree():
+		return
+	_update_ascension_indicator()
+	_refresh_ascend_label()
 
 
 func _on_quit_pressed() -> void:
