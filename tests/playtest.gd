@@ -333,6 +333,7 @@ func _run() -> void:
 	_test_rts_balance_307p3()
 	_test_building_group_296()
 	_test_production_queue_299()
+	_test_head_refund_311()
 	_test_queue_scroll_303()
 	_test_monastery_sanctuary_306()
 	_test_monastery_sanctuary_ring_306()
@@ -9261,6 +9262,84 @@ func _test_radial_menu_295() -> void:
 	print("[Playtest] Radial menu (issue #295) done.")
 
 
+## Issue #311 (Jesse ruling 2026-12-13): a destroyed
+## building refunds 50% of its in-progress head's cost
+## (queue[0] with a live train timer — the unit currently
+## training). Queued-behind items still refund in full
+## (#299 §9.5, pinned there and flipped to +125 in this
+## twin). No in-progress head (empty queue, or a head whose
+## timer has not started) refunds nothing.
+func _test_head_refund_311() -> void:
+	print("[Playtest] Destroyed-building head refund (issue #311)...")
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in root.get_tree().get_nodes_in_group(g):
+			(n as Node).free()
+	var displaced: Array = []
+	for n in root.get_tree().get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		(n as Node).remove_from_group("rts_manager")
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "RTS311Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 500,
+		"food": 500, "gold": 500, "stone": 500}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var res := func(k: String) -> int:
+		return int(mgr.call("get_resources", 0).get(k, 0))
+	var mk_building := func(btype: String, pos: Vector3) -> Node3D:
+		var b = load("res://scripts/rts/building.gd").new()
+		b.name = "RTSBuilding_311_" + btype
+		holder.add_child(b)
+		b.setup(0, btype, load("res://scripts/rts/civ_data.gd").new())
+		b.global_position = pos
+		b.set("rts_manager", mgr)
+		b.set_process(false)
+		return b
+	# (i) Destroy with an in-progress head: spearman head
+	# (60 food / 20 gold) refunds 50% (30/10), the queued
+	# spearman behind it refunds in full (60/20).
+	var barracks = mk_building.call("barracks", Vector3(0, 0, 0))
+	barracks.call("queue_unit", "spearman")
+	barracks.call("queue_unit", "spearman")
+	var food0: int = res.call("food")
+	var gold0: int = res.call("gold")
+	barracks.set("hp", 1.0)
+	barracks.call("take_damage", 9999.0, null)
+	_assert(bool(barracks.get("destroyed"))
+		and res.call("food") == food0 + 90,
+		"311: destroyed head refunds 50% food (i)")
+	_assert(res.call("gold") == gold0 + 30,
+		"311: destroyed head refunds 50% gold (i)")
+	# (ii) No in-progress head -> no refund: empty queue.
+	var empty_b = mk_building.call("barracks", Vector3(10, 0, 0))
+	food0 = res.call("food")
+	gold0 = res.call("gold")
+	empty_b.set("hp", 1.0)
+	empty_b.call("take_damage", 9999.0, null)
+	_assert(bool(empty_b.get("destroyed"))
+		and res.call("food") == food0 and res.call("gold") == gold0,
+		"311: empty queue refunds nothing (ii)")
+	# (ii) Head queued but timer not started -> no refund.
+	var idle_b = mk_building.call("barracks", Vector3(20, 0, 0))
+	idle_b.call("queue_unit", "spearman")
+	idle_b.set("_train_t", 0.0)
+	food0 = res.call("food")
+	gold0 = res.call("gold")
+	idle_b.set("hp", 1.0)
+	idle_b.call("take_damage", 9999.0, null)
+	_assert(bool(idle_b.get("destroyed"))
+		and res.call("food") == food0 and res.call("gold") == gold0,
+		"311: unstarted head refunds nothing (ii)")
+	current_scene = prev_scene
+	print("[Playtest] Destroyed-building head refund (issue #311) done.")
+
+
 ## Issue #299 (RTS F4): production queue management.
 func _test_production_queue_299() -> void:
 	print("[Playtest] Production queue (issue #299)...")
@@ -9332,7 +9411,9 @@ func _test_production_queue_299() -> void:
 	_assert((barracks.get("production_queue") as Array).size() == 2,
 		"299: repeat re-queues on completion (iv)")
 	barracks.call("set_repeat", false)
-	# (iii) destroyed building refunds unstarted.
+	# (iii) destroyed building refunds unstarted in full,
+	# plus 50% of the in-progress head (#311 ruling
+	# 2026-12-13 — was: head lost, +100).
 	var hall = mk_building.call("town_hall", Vector3(10, 0, 0))
 	hall.call("queue_unit", "villager")
 	hall.call("queue_unit", "villager")
@@ -9341,8 +9422,8 @@ func _test_production_queue_299() -> void:
 	hall.set("hp", 1.0)
 	hall.call("take_damage", 9999.0, null)
 	_assert(bool(hall.get("destroyed"))
-		and res.call("food") == food0 + 100,
-		"299: destroyed building refunds unstarted (iii)")
+		and res.call("food") == food0 + 125,
+		"299: destroyed building refunds unstarted + half head (iii)")
 	# (v) allocation idle first, then longest-gathering.
 	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
 	var next_id := [9900]

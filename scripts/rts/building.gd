@@ -1190,9 +1190,14 @@ func _apply_damage(amount: float) -> void:
 		hp = 0.0
 		destroyed = true
 		# Issue #299 (ruled §9.5): a destroyed building refunds
-		# its unstarted queue items (the in-progress head is
-		# lost with the building). Money never vanishes silently.
+		# its unstarted queue items in full. Issue #311 (Jesse
+		# ruling 2026-12-13): the in-progress head (queue[0]
+		# with a live train timer — the unit currently
+		# training) refunds 50% of its cost; no in-progress
+		# head, no refund. Money never vanishes silently.
 		if multiplayer.is_server():
+			if not production_queue.is_empty() and _train_t > 0.0:
+				_refund(str(production_queue[0]), 0.5)
 			for i in range(1, production_queue.size()):
 				_refund(str(production_queue[i]), 1.0)
 			production_queue.clear()
