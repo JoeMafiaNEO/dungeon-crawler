@@ -3944,11 +3944,18 @@ func _can_act() -> bool:
 ## wrong. Issue #149: the session-lost / version-mismatch dialog
 ## state joins the list (its builders release the mouse and
 ## force-close pause/inventory, so without it the pad leg read true
-## behind a terminal modal).
+## behind a terminal modal). Fix-all-12 item #2: the train chart
+## joins the list — it is not HUD-owned, so its open state is the
+## "train_chart" group membership it holds for exactly its open
+## lifetime (the lifetime discipline of the ui_menu_open membership
+## the re-capture guard consults); without it the pad leg read
+## true behind the open chart and gameplay verbs fired under it.
 func gameplay_focused() -> bool:
 	if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		return true
 	if not _pad_seen or _command_mode:
+		return false
+	if not get_tree().get_nodes_in_group("train_chart").is_empty():
 		return false
 	if hud == null:
 		return true

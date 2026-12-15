@@ -46,6 +46,7 @@ var _confirm_btn: Button
 var _summon_btn: Button
 var _clear_btn: Button
 var _refresh_btn: Button
+var _close_btn: Button
 ## Issue #264: the GPS plotting loading bar — visible
 ## while the current set's threaded derivation is
 ## unpublished; the chart never derives synchronously.
@@ -64,7 +65,10 @@ static func open_chart(face: String, station_key: String) -> void:
 		return
 	for n in tree.get_nodes_in_group("train_chart"):
 		if is_instance_valid(n):
-			(n as Control).grab_focus()
+			# Fix-all-12 item #2: re-seed the chart's pad focus
+			# story (the chart root is FOCUS_NONE, so the old
+			# grab_focus on it could never seed anything).
+			(n as Control).call("_apply_focus")
 			return
 	var layer := CanvasLayer.new()
 	layer.layer = 60
@@ -155,6 +159,7 @@ func _ready() -> void:
 	set_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter = MOUSE_FILTER_STOP
 	_build_chrome()
+	_apply_focus()
 	# Deferred so the full-rect layout has run before the
 	# default view fits itself to the real size.
 	call_deferred("_refresh", true)
@@ -234,10 +239,10 @@ func _build_chrome() -> void:
 	_refresh_btn.text = "Refresh"
 	_refresh_btn.pressed.connect(_on_refresh)
 	brow.add_child(_refresh_btn)
-	var close_btn := Button.new()
-	close_btn.text = "Close"
-	close_btn.pressed.connect(_close)
-	brow.add_child(close_btn)
+	_close_btn = Button.new()
+	_close_btn.text = "Close"
+	_close_btn.pressed.connect(_close)
+	brow.add_child(_close_btn)
 
 
 func _bar_style() -> StyleBoxFlat:
@@ -260,9 +265,26 @@ func _close() -> void:
 		queue_free()
 
 
-func _unhandled_key_input(event: InputEvent) -> void:
-	if event is InputEventKey and (event as InputEventKey).pressed \
-			and (event as InputEventKey).keycode == KEY_ESCAPE:
+## Fix-all-12 item #2: the chart's pad focus story — chain the
+## chrome buttons and seed focus to Close (the non-destructive
+## primary, the overlay convention) whenever the surface appears
+## or its focusable set changes. FocusChain.apply never steals a
+## live in-surface focus, so re-applying on every refresh also
+## covers the #156 disable-under-focus case (a refresh disabling
+## the focused button re-seeds instead of stranding focus).
+func _apply_focus() -> void:
+	FocusChain.apply(self, _close_btn)
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	# Fix-all-12 item #2: route the close through the `ui_cancel`
+	# action (Esc key + joypad B) instead of a raw Esc keycode
+	# read, so pad users can close the chart exactly as keyboard
+	# users do. The action's bound events are pinned from the
+	# InputMap in the suite (#196 doctrine); is_action_pressed
+	# ignores echo presses by default. _unhandled_input (not the
+	# key-only hook) so the joypad event reaches it too.
+	if event.is_action_pressed("ui_cancel"):
 		_close()
 		get_viewport().set_input_as_handled()
 
@@ -368,6 +390,7 @@ func _refresh(refit: bool) -> void:
 		_confirm_btn.disabled = true
 		_summon_btn.visible = false
 		_clear_btn.disabled = true
+		_apply_focus()
 		queue_redraw()
 		return
 	_pending = false
@@ -376,6 +399,7 @@ func _refresh(refit: bool) -> void:
 		_fit_default()
 		_fitted = size.x > 10.0
 	_update_chrome()
+	_apply_focus()
 	queue_redraw()
 
 

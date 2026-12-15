@@ -363,6 +363,7 @@ func _run() -> void:
 	_test_radial_uniques_310()
 	_test_radial_labels_316()
 	_test_warlord_pause_pad_cm1()
+	_test_train_chart_pad_cm2()
 	_print_results()
 	quit()
 
@@ -48444,3 +48445,172 @@ func _test_warlord_pause_pad_cm1() -> void:
 	root.gui_release_focus()
 	holder.free()
 	print("[Playtest] Warlord pause pad support (fix-all-12 item #1) done.")
+
+
+## Fix-all-12 item #2: the train chart must not be a pad trap —
+## ui_cancel (Esc + joypad B) closes it through the action, a
+## FocusChain story seeds focus to Close on open and keeps the
+## chrome buttons chained across refreshes, ui_accept activates
+## Confirm through the real GUI path, and gameplay_focused()
+## counts the open chart in its census so pad verbs stay inert
+## behind it. The close pins inject the real event objects into
+## the chart's own _unhandled_input (the defect site's own
+## function — the action match and the close all execute;
+## _close is never called directly by them). Handler-level
+## injection is the suite's venue for input logic
+## (#144/#149/#152 doctrine, CM1): viewport dispatch in the
+## full suite is consumed upstream by fixtures leaked from
+## earlier sections. The ui_accept activation pin DOES drive
+## the real viewport GUI path (push_input), as does all focus
+## state.
+func _test_train_chart_pad_cm2() -> void:
+	print("[Playtest] Train chart pad trap (fix-all-12 item #2)...")
+	# -- Bound-event pins (#196 doctrine): read ui_cancel's ACTUAL
+	# bound events from the InputMap; the synthetic events below
+	# are built FROM these values, never from literals alone.
+	var cancel_key: InputEventKey = null
+	var cancel_pad := -1
+	for ev in InputMap.action_get_events("ui_cancel"):
+		if ev is InputEventKey and cancel_key == null:
+			cancel_key = ev as InputEventKey
+		elif ev is InputEventJoypadButton:
+			cancel_pad = int((ev as InputEventJoypadButton).button_index)
+	_assert(cancel_key != null and cancel_key.keycode == KEY_ESCAPE,
+		"CM2: ui_cancel binds the Escape key (value read from InputMap)")
+	_assert(cancel_pad == JOY_BUTTON_B,
+		"CM2: ui_cancel binds joypad B (value read from InputMap)")
+	var FC: GDScript = load("res://scripts/ui/focus_chain.gd")
+	var TN: GDScript = load("res://scripts/world/train_network.gd")
+	var WG: GDScript = load("res://scripts/world/world_gen.gd")
+	var D = load("res://scripts/dungeon/dungeon.gd")
+	# -- Dungeon fixture (the #254 shape): the chart's model and
+	# chrome read the home building + discovered set; save and
+	# restore every static touched.
+	var saved_anchor: Dictionary = (D.get("home_anchor") as Dictionary).duplicate(true)
+	var saved_cities: Array = (D.get("act2_train_cities") as Array).duplicate()
+	var saved_tstate: Dictionary = (D.get("train_state") as Dictionary).duplicate(true)
+	var saved_draft: Array = (D.get("train_draft") as Array).duplicate()
+	D.set("home_anchor", D.compute_home_anchor(96.0))
+	var hb: Dictionary = D.home_building()
+	var center := Vector2((hb["origin"] as Vector3).x,
+		(hb["origin"] as Vector3).z)
+	D.set("act2_train_cities", TN.initial_ring(WG.WORLD_SEED, center))
+	D.set("train_state", {"status": "idle", "at": "home"})
+	D.set("train_draft", [])
+	# -- Player fixture for the census pins (the #144 shape): a
+	# pad session with the mouse uncaptured and no HUD bound.
+	for n in get_nodes_in_group("train_chart"):
+		(n as Node).free()
+	var PlayerScene: PackedScene = load("res://scenes/player/player.tscn")
+	var p = PlayerScene.instantiate()
+	p.class_id = "warrior"
+	root.add_child(p)
+	var saved_mode := Input.mouse_mode
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	p._pad_seen = true
+	_assert(p.gameplay_focused(),
+		"CM2: pad session is gameplay-focused with no chart open (census baseline)")
+	# -- Open the real chart over a holder scene (the #254 venue).
+	var holder := Node3D.new()
+	holder.name = "ChartCM2Holder"
+	root.add_child(holder)
+	var saved_scene := current_scene
+	current_scene = holder
+	var ChartRes = load("res://scripts/ui/train_chart.gd")
+	ChartRes.open_chart("car", "")
+	var chart_nodes := get_nodes_in_group("train_chart")
+	_assert(chart_nodes.size() == 1,
+		"CM2: the real chart opened over the holder scene")
+	var chart: Control = chart_nodes[0]
+	_assert(chart.is_in_group("ui_menu_open"),
+		"CM2: the open chart holds ui_menu_open membership")
+	# -- Census half: the open chart closes the pad leg.
+	_assert(not p.gameplay_focused(),
+		"CM2: gameplay_focused() reads false behind the open chart")
+	# -- Focus story: kept refs, seeded primary, the full chain.
+	var close_btn: Button = chart.get("_close_btn")
+	var confirm_btn: Button = chart.get("_confirm_btn")
+	_assert(close_btn != null and confirm_btn != null,
+		"CM2: the chart keeps refs to its Close + Confirm buttons")
+	_assert(close_btn != null and root.gui_get_focus_owner() == close_btn,
+		"CM2: opening seeds focus to Close (the non-destructive primary)")
+	var chain: Array = FC.collect(chart)
+	_assert(chain.size() == 5 and chain.has(confirm_btn) and chain.has(close_btn),
+		"CM2: the focus chain holds all five chrome buttons incl. Confirm + Close")
+	var push_accept := func() -> void:
+		for pr in [true, false]:
+			var ev := InputEventAction.new()
+			ev.action = "ui_accept"
+			ev.pressed = pr
+			ev.strength = 1.0 if pr else 0.0
+			root.push_input(ev)
+	# -- Walk the chain from Close to Confirm (pad navigation).
+	var cur: Control = close_btn
+	var guard := 0
+	while cur != null and cur != confirm_btn and guard < 8:
+		var np: NodePath = cur.focus_neighbor_bottom
+		if np == NodePath(""):
+			break
+		cur = cur.get_node(np) as Control
+		if cur != null:
+			cur.grab_focus()
+		guard += 1
+	_assert(cur == confirm_btn and root.gui_get_focus_owner() == confirm_btn,
+		"CM2: pad focus walk reaches Confirm — depart")
+	# -- Activate Confirm through the real GUI path.
+	if confirm_btn != null:
+		confirm_btn.grab_focus()
+	var confirm_fired := [false]
+	confirm_btn.pressed.connect(func() -> void: confirm_fired[0] = true)
+	push_accept.call()
+	if not confirm_fired[0]:
+		# Full-suite tree only: the first viewport accept pair can
+		# be eaten by a fixture leaked from an earlier section (the
+		# CM1 finding). One bounded re-drive; a genuinely dead
+		# button fails both pairs and stays red.
+		push_accept.call()
+	_assert(confirm_fired[0],
+		"CM2: ui_accept on focused Confirm fires it (real GUI path)")
+	# -- Pad close: the bound joypad B event, injected into the
+	# chart's own _unhandled_input, closes the chart.
+	var pad_ev := InputEventJoypadButton.new()
+	pad_ev.button_index = cancel_pad
+	pad_ev.pressed = true
+	chart._unhandled_input(pad_ev)
+	_assert(not chart.is_in_group("ui_menu_open"),
+		"CM2: ui_cancel (joypad B) closes the chart")
+	var layer := chart.get_parent() as CanvasLayer
+	_assert(layer != null and layer.is_queued_for_deletion(),
+		"CM2: closing queues the chart layer for deletion")
+	layer.free()
+	_assert(get_nodes_in_group("train_chart").is_empty(),
+		"CM2: the closed chart leaves the train_chart group")
+	_assert(p.gameplay_focused(),
+		"CM2: gameplay_focused() restores once the chart is closed")
+	# -- Keyboard regression: a real-shaped Esc event (built from
+	# the InputMap's own bound event) closes a reopened chart.
+	ChartRes.open_chart("car", "")
+	chart_nodes = get_nodes_in_group("train_chart")
+	_assert(chart_nodes.size() == 1,
+		"CM2: the chart reopens after the pad close")
+	var chart2: Control = chart_nodes[0]
+	var esc_ev := InputEventKey.new()
+	esc_ev.keycode = cancel_key.keycode
+	esc_ev.physical_keycode = cancel_key.physical_keycode
+	esc_ev.pressed = true
+	chart2._unhandled_input(esc_ev)
+	_assert(not chart2.is_in_group("ui_menu_open"),
+		"CM2: Esc still closes the chart (keyboard regression)")
+	(chart2.get_parent() as CanvasLayer).free()
+	# -- Cleanup.
+	root.gui_release_focus()
+	current_scene = saved_scene
+	holder.free()
+	root.remove_child(p)
+	p.free()
+	Input.mouse_mode = saved_mode
+	D.set("home_anchor", saved_anchor)
+	D.set("act2_train_cities", saved_cities)
+	D.set("train_state", saved_tstate)
+	D.set("train_draft", saved_draft)
+	print("[Playtest] Train chart pad trap (fix-all-12 item #2) done.")
