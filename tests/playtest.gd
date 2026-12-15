@@ -364,6 +364,7 @@ func _run() -> void:
 	_test_radial_labels_316()
 	_test_warlord_pause_pad_cm1()
 	_test_train_chart_pad_cm2()
+	_test_steam_menu_set_cm3()
 	_print_results()
 	quit()
 
@@ -48614,3 +48615,322 @@ func _test_train_chart_pad_cm2() -> void:
 	D.set("train_state", saved_tstate)
 	D.set("train_draft", saved_draft)
 	print("[Playtest] Train chart pad trap (fix-all-12 item #2) done.")
+
+
+## Fake Steam backend for the menu-set section: unique handles per
+## action across BOTH sets (the #150 fake's default-handle collision
+## is why this one keys everything explicitly), per-set handles for
+## the set-name lookup, and an activation record.
+class _FakeSteamBackendCM3:
+	extends RefCounted
+	var ready := true
+	var init_ok := true
+	var controllers: Array = [42]
+	var set_handles: Dictionary = {"gameplay": 99, "menu": 98}
+	var digital_handles: Dictionary = {}
+	var analog_handles: Dictionary = {}
+	var digital: Dictionary = {}
+	var analog: Dictionary = {}
+	var origins: Dictionary = {}
+	var shutdown_calls := 0
+	var activated_with: Array = []
+
+	func session_ready() -> bool:
+		return ready
+
+	func set_manifest_path(_path: String) -> bool:
+		return true
+
+	func input_init() -> bool:
+		return init_ok
+
+	func input_shutdown() -> void:
+		shutdown_calls += 1
+
+	func run_frame() -> void:
+		pass
+
+	func connected_controllers() -> Array:
+		return controllers
+
+	func action_set_handle(set_name: String) -> int:
+		return int(set_handles.get(set_name, 0))
+
+	func digital_handle(action_name: String) -> int:
+		return int(digital_handles.get(action_name, 0))
+
+	func analog_handle(action_name: String) -> int:
+		return int(analog_handles.get(action_name, 0))
+
+	func activate_action_set(controller: int, p_set_handle: int) -> void:
+		activated_with = [controller, p_set_handle]
+
+	func _name_for(handle: int) -> String:
+		for name in digital_handles.keys():
+			if int(digital_handles[name]) == handle:
+				return str(name)
+		return ""
+
+	func digital_data(_controller: int, handle: int) -> Dictionary:
+		var n := _name_for(handle)
+		if n == "":
+			return {"state": false, "active": false}
+		return {"state": bool(digital.get(n, false)), "active": true}
+
+	func analog_data(_controller: int, handle: int) -> Dictionary:
+		for name in analog_handles.keys():
+			if int(analog_handles[name]) == handle:
+				var v: Vector2 = analog.get(name, Vector2.ZERO)
+				return {"x": v.x, "y": v.y, "active": true}
+		return {"x": 0.0, "y": 0.0, "active": false}
+
+	func digital_origins(_controller: int, _set_handle: int, handle: int) -> Array:
+		var n := _name_for(handle)
+		return [int(origins.get(n, 0))] if n != "" else []
+
+	func analog_origins(_controller: int, _set_handle: int, _handle: int) -> Array:
+		return [25]
+
+	func glyph_for_origin(origin: int) -> String:
+		return "glyph/%d" % origin
+
+	func string_for_origin(origin: int) -> String:
+		return "origin_%d" % origin
+
+	func show_binding_panel(_controller: int) -> bool:
+		return true
+
+
+## Fix-all-12 item #3: Steam Input menu navigation gains an in-game
+## basis — a "menu" action set in the manifest covering the ui_*
+## verbs, adapter wiring that swaps the ui_* joypad bindings onto
+## the sentinel device and activates the menu set while a menu
+## surface is open (context census: the shared ui_menu_open group,
+## the main-menu scene, the local HUD's pause/inventory/deep-tree
+## surfaces), and per-set origin routing for the #190 prompt tier.
+## The pins drive the adapter through a fake backend (the suite's
+## venue for the Steam layer — no Steam client exists in the VM)
+## and inject events into the warlord layer's own _unhandled_input
+## for its group/close wiring (handler-level venue, CM1 doctrine).
+## Context isolation: stale ui_menu_open markers from leaked
+## fixtures are snapshotted and cleared for the section's duration
+## (restored at teardown), and current_scene is a plain holder, so
+## the context census reads only this section's own markers.
+func _test_steam_menu_set_cm3() -> void:
+	print("[Playtest] Steam Input menu set (fix-all-12 item #3)...")
+	var ad = root.get_node("SteamInputAdapter")
+	var aconsts: Dictionary = ad.get_script().get_script_constant_map()
+	# The section's OWN expectation of the menu vocabulary, written
+	# from the #152 ui_* record — deliberately NOT read back from
+	# the adapter or the manifest it pins (the #150 rule).
+	var expected_menu: Array[String] = [
+		"ui_accept", "ui_cancel", "ui_up", "ui_down",
+		"ui_left", "ui_right", "ui_focus_next", "ui_focus_prev",
+	]
+	var exp_sorted: Array = expected_menu.duplicate()
+	exp_sorted.sort()
+	# --- Manifest structure (Valve IGA format) ---
+	var mtxt := FileAccess.get_file_as_string("res://steam_input/hintergald_actions.vdf")
+	var man := _parse_vdf_150(mtxt)
+	var game: Dictionary = man.get("In Game Actions", {})
+	var sets: Dictionary = game.get("actions", {})
+	_assert(sets.has("menu"), "cm3: the menu action set exists in the manifest")
+	var mset: Dictionary = sets.get("menu", {})
+	var mbtns: Dictionary = mset.get("Button", {})
+	var loc: Dictionary = (game.get("localization", {}) as Dictionary).get("english", {})
+	_assert(loc.has("Set_Menu"), "cm3: the menu set has an English localization token")
+	var mkeys: Array = mbtns.keys()
+	mkeys.sort()
+	_assert(mkeys == exp_sorted, "cm3: the menu set carries exactly the 8 ui_* actions")
+	for aname in expected_menu:
+		_assert(str(mbtns.get(aname, "")) == "#Action_" + aname and loc.has("Action_" + aname),
+			"cm3: localization token resolves for menu action " + aname)
+	var gbtns: Dictionary = (sets.get("gameplay", {}) as Dictionary).get("Button", {})
+	_assert(gbtns.size() == (aconsts["DIGITAL_ACTIONS"] as Array).size(),
+		"cm3: the gameplay set is unchanged (digital count still matches the adapter)")
+	# --- Adapter vocabulary agreement ---
+	var menu_const: Array = (aconsts.get("MENU_DIGITAL_ACTIONS", []) as Array).duplicate()
+	menu_const.sort()
+	_assert(menu_const == exp_sorted,
+		"cm3: the adapter's MENU_DIGITAL_ACTIONS matches the independent expectation exactly")
+	# --- Bound-event pins (#196 doctrine): MENU_INJECT mirrors the
+	# ACTUAL joypad bindings read from the InputMap, per action. ---
+	var inject: Dictionary = aconsts.get("MENU_INJECT", {})
+	for aname in expected_menu:
+		var want: Array = []
+		for e in InputMap.action_get_events(aname):
+			if e is InputEventJoypadButton:
+				want.append("btn:%d" % (e as InputEventJoypadButton).button_index)
+			elif e is InputEventJoypadMotion:
+				var jm := e as InputEventJoypadMotion
+				want.append("axis:%d:%d" % [jm.axis, 1 if jm.axis_value > 0.0 else -1])
+		want.sort()
+		var got: Array = []
+		for spec in (inject.get(aname, []) as Array):
+			var sp: Array = spec
+			if str(sp[0]) == "btn":
+				got.append("btn:%d" % int(sp[1]))
+			elif str(sp[0]) == "axis":
+				got.append("axis:%d:%d" % [int(sp[1]), 1 if float(sp[2]) > 0.0 else -1])
+		got.sort()
+		_assert(not want.is_empty() and got == want,
+			"cm3: MENU_INJECT mirrors the InputMap joypad bindings for " + aname)
+	# --- Context isolation + binding snapshots ---
+	var saved_scene = current_scene
+	var holder := Node.new()
+	root.add_child(holder)
+	current_scene = holder
+	var stale_markers: Array = get_nodes_in_group("ui_menu_open")
+	for n in stale_markers:
+		n.remove_from_group("ui_menu_open")
+	var desc := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			out.append(e.get_class() + ":" + str(e.get("device")) + ":" + str(e.get("button_index")) + ":" + str(e.get("axis")) + ":" + str(e.get("axis_value")) + ":" + str(e.get("physical_keycode")))
+		out.sort()
+		return out
+	var before: Dictionary = {}
+	for aname in expected_menu:
+		before[aname] = desc.call(aname)
+	var joy_devices := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			if e is InputEventJoypadButton or e is InputEventJoypadMotion:
+				out.append(int(e.get("device")))
+		out.sort()
+		return out
+	# --- Activation with a complete (menu-carrying) configuration ---
+	var real_backend = ad.backend
+	var real_inited = bool(ad.get("_input_inited"))
+	var fake := _FakeSteamBackendCM3.new()
+	var digi: Array = aconsts["DIGITAL_ACTIONS"]
+	var ana: Array = aconsts["ANALOG_ACTIONS"]
+	for i in digi.size():
+		fake.digital_handles[digi[i]] = 100 + i
+	for i in ana.size():
+		fake.analog_handles[ana[i]] = 200 + i
+	for i in expected_menu.size():
+		fake.digital_handles[expected_menu[i]] = 300 + i
+	fake.origins["jump"] = 24
+	fake.origins["ui_cancel"] = 777
+	ad.set_backend(fake)
+	_assert(bool(ad.try_activate()) and bool(ad.active), "cm3: full session activates")
+	_assert(ad.get("menu_available") == true, "cm3: the menu set resolved — menu wiring live")
+	_assert(fake.activated_with == [42, 99],
+		"cm3: the gameplay set is activated first (no menu surface open)")
+	_assert(joy_devices.call("ui_accept") == [7] and joy_devices.call("ui_left") == [7, 7],
+		"cm3: arbitration swaps the ui_* joypad bindings to the sentinel device")
+	_assert((desc.call("ui_accept") as Array).size() == (before["ui_accept"] as Array).size(),
+		"cm3: arbitration keeps the ui_* keyboard bindings in place")
+	# Menu-set data is not polled while the gameplay set is active.
+	fake.digital["ui_cancel"] = true
+	ad.tick()
+	_assert(not Input.is_action_pressed("ui_cancel"),
+		"cm3: menu-set data is not polled in gameplay context")
+	fake.digital["ui_cancel"] = false
+	# --- A menu surface opens: the set switches ---
+	var marker := Node.new()
+	root.add_child(marker)
+	marker.add_to_group("ui_menu_open")
+	ad.tick()
+	_assert(fake.activated_with == [42, 98] and str(ad.get("_active_set")) == "menu",
+		"cm3: a menu surface opening activates the menu set")
+	fake.digital["ui_cancel"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("ui_cancel"),
+		"cm3: Steam ui_cancel lands on the action layer in menu context")
+	fake.digital["ui_cancel"] = false
+	ad.tick()
+	_assert(not Input.is_action_pressed("ui_cancel"), "cm3: Steam ui_cancel releases cleanly")
+	fake.digital["ui_left"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("ui_left") and Input.get_action_strength("ui_left") > 0.9,
+		"cm3: Steam ui_left lands (button + stick-axis shapes both injected)")
+	fake.digital["ui_left"] = false
+	ad.tick()
+	_assert(not Input.is_action_pressed("ui_left"), "cm3: Steam ui_left releases cleanly")
+	# Gameplay-set data is not polled while the menu set is active.
+	fake.digital["jump"] = true
+	ad.tick()
+	_assert(not Input.is_action_pressed("jump"),
+		"cm3: gameplay-set data is not polled in menu context")
+	fake.digital["jump"] = false
+	# Origins route through each action's OWN set handle (#190 tier).
+	_assert(ad.binding_origin_for("ui_cancel") == 777,
+		"cm3: a menu action's origin resolves through the menu set handle")
+	_assert(ad.binding_origin_for("jump") == 24,
+		"cm3: a gameplay action's origin still resolves through the gameplay set handle")
+	# --- Held gameplay verbs release across the switch ---
+	marker.remove_from_group("ui_menu_open")
+	ad.tick()
+	_assert(fake.activated_with == [42, 99], "cm3: closing the surface returns to the gameplay set")
+	fake.digital["interact"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("interact"), "cm3: premise — interact held in gameplay context")
+	marker.add_to_group("ui_menu_open")
+	ad.tick()
+	_assert(not Input.is_action_pressed("interact"),
+		"cm3: switching to the menu set releases held gameplay verbs (no stuck verbs)")
+	fake.digital["interact"] = false
+	marker.remove_from_group("ui_menu_open")
+	ad.tick()
+	marker.free()
+	# --- A configuration WITHOUT the menu set: gameplay still
+	# activates (fail-soft for the menu half only — menus ride
+	# Steam's emulation exactly as they do today), and never switches.
+	ad.deactivate("cm3")
+	fake.set_handles["menu"] = 0
+	_assert(bool(ad.try_activate()) and bool(ad.active) and ad.get("menu_available") != true,
+		"cm3: a config without the menu set still activates gameplay, menu wiring dark")
+	var marker2 := Node.new()
+	root.add_child(marker2)
+	marker2.add_to_group("ui_menu_open")
+	ad.tick()
+	_assert(fake.activated_with == [42, 99],
+		"cm3: no menu set -> no switch; the gameplay set stays active")
+	marker2.free()
+	ad.deactivate("cm3 done")
+	var restored := true
+	for aname in expected_menu:
+		if desc.call(aname) != before[aname]:
+			restored = false
+	_assert(restored, "cm3: native ui_* bindings restored exactly after the cycle")
+	ad.set_backend(real_backend)
+	ad.set("_input_inited", real_inited)
+	_assert(not bool(ad.active), "cm3: adapter left inactive with its real backend")
+	# --- Warlord pause wiring: the layer declares menu-open
+	# lifetime in the shared group (the chart/door pattern), and
+	# ui_cancel closes it while open (the HUD _pad_back convention),
+	# so under the menu set its buttons stay reachable and closable.
+	var WP = load("res://scripts/rts/warlord_pause.gd")
+	var wp = WP.new()
+	var stub := _FakeWarlordControllerCM1.new()
+	root.add_child(wp)
+	wp.setup(stub)
+	wp.show_menu()
+	_assert(wp.is_in_group("ui_menu_open"),
+		"cm3: the warlord pause joins ui_menu_open while its menu is open")
+	var cancel_ev: InputEvent = null
+	for e in InputMap.action_get_events("ui_cancel"):
+		if e is InputEventJoypadButton:
+			cancel_ev = e.duplicate()
+	_assert(cancel_ev != null, "cm3: ui_cancel has a joypad event to drive (read from the InputMap)")
+	(cancel_ev as InputEventJoypadButton).pressed = true
+	wp._unhandled_input(cancel_ev)
+	_assert(not bool(wp.get("_menu_open")) and not wp.is_in_group("ui_menu_open"),
+		"cm3: ui_cancel closes the warlord pause and ends its menu-open lifetime")
+	wp.show_vote(1, 0, 1, 2)
+	_assert(wp.is_in_group("ui_menu_open"),
+		"cm3: the vote banner also holds the menu-open lifetime")
+	wp.hide_vote()
+	_assert(not wp.is_in_group("ui_menu_open"),
+		"cm3: hiding the vote ends the lifetime when the menu is closed")
+	wp.free()
+	stub.free()
+	# --- Teardown: restore the censused state exactly ---
+	for n in stale_markers:
+		if is_instance_valid(n):
+			n.add_to_group("ui_menu_open")
+	current_scene = saved_scene
+	holder.free()
+	print("[Playtest] Steam Input menu set (fix-all-12 item #3) done.")

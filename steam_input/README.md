@@ -3,11 +3,17 @@
 ## Files
 
 - `hintergald_actions.vdf` — the action manifest (Valve "In Game Actions"
-  format). One gameplay action set: analog `move` / `look` plus 14 digital
-  actions named 1:1 after the game's InputMap verbs. Per Jesse's Q6 ruling,
-  `ability_1`–`ability_7` and `signature_ability` are deliberately NOT
-  Steam actions — pad ability access is cycle-only, and no user
-  configuration can bind a direct-select that does not exist.
+  format). Two action sets. The gameplay set: analog `move` / `look` plus
+  14 digital actions named 1:1 after the game's InputMap verbs. The menu
+  set (fix-all-12 item #3): the 8 `ui_*` verbs the menus consume, so menu
+  navigation under Steam Input is served by the game instead of Steam's
+  default emulation — the adapter activates the menu set automatically
+  while a menu surface is open (the shared `ui_menu_open` group, the main
+  menu scene, the HUD's pause / inventory / deep-tree surfaces) and the
+  gameplay set otherwise. Per Jesse's Q6 ruling, `ability_1`–`ability_7`
+  and `signature_ability` are deliberately NOT Steam actions — pad ability
+  access is cycle-only, and no user configuration can bind a direct-select
+  that does not exist.
 
 ## Packaging (read this before cutting a depot)
 
@@ -41,6 +47,15 @@ exactly — same hands, whichever layer serves the pad:
 | Left stick click    | dash           | Start / Menu        | pause        |
 | LB and RB (both)    | cycle_ability  | Right stick click   | ping         |
 
+Menu set defaults (same mirroring rule — the native `ui_*` pad map):
+
+| Input source        | Action         | Input source        | Action         |
+|---------------------|----------------|---------------------|----------------|
+| A button            | ui_accept      | D-pad left          | ui_left        |
+| B button            | ui_cancel      | D-pad right         | ui_right       |
+| D-pad up            | ui_up          | Left stick (dirs)   | ui_up/down/left/right |
+| D-pad down          | ui_down        | LB / RB             | ui_focus_prev / ui_focus_next |
+
 ## 5B — Jesse-side publication steps (Steamworks, app 3441590)
 
 1. Steamworks → app 3441590 → **Steam Input** settings: set the game to
@@ -49,11 +64,15 @@ exactly — same hands, whichever layer serves the pad:
    (the depot-relative path above). Repeat for the demo app 5431320 if
    the demo should be covered.
 2. With the manifest registered, open the game in Steam **Big Picture →
-   Manage Game → Configure Controller**: the configurator loads the
-   gameplay set from the manifest. Bind the defaults from the table
-   above for each controller family (Xbox / PlayStation / Switch Pro /
-   Steam Deck), save as the **official configuration** for each, and
-   publish.
+   Manage Game → Configure Controller**: the configurator loads both
+   action sets from the manifest. Bind the defaults from BOTH tables
+   above (gameplay set and menu set) for each controller family
+   (Xbox / PlayStation / Switch Pro / Steam Deck), save as the
+   **official configuration** for each, and publish. A configuration
+   published without the menu set still works — the adapter activates
+   gameplay-only and menus ride Steam's emulation — but the menu set
+   is what gives navigation and quitting an in-game basis, so publish
+   both sets together.
 3. **Push-up observation (publish gate — do not skip):** with the
    game running under Steam and a physical pad, push the left stick
    UP — the character must move FORWARD; push the right stick UP —

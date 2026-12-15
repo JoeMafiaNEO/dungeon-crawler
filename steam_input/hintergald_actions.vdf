@@ -36,6 +36,21 @@
 				"build_menu"		"#Action_build_menu"
 			}
 		}
+		"menu"
+		{
+			"title"		"#Set_Menu"
+			"Button"
+			{
+				"ui_accept"		"#Action_ui_accept"
+				"ui_cancel"		"#Action_ui_cancel"
+				"ui_up"			"#Action_ui_up"
+				"ui_down"		"#Action_ui_down"
+				"ui_left"		"#Action_ui_left"
+				"ui_right"		"#Action_ui_right"
+				"ui_focus_next"		"#Action_ui_focus_next"
+				"ui_focus_prev"		"#Action_ui_focus_prev"
+			}
+		}
 	}
 	"localization"
 	{
@@ -58,6 +73,15 @@
 			"Action_ping"		"Ping"
 			"Action_toggle_rod"	"Toggle Fishing Rod"
 			"Action_build_menu"	"Build Menu"
+			"Set_Menu"		"Menu"
+			"Action_ui_accept"	"Accept"
+			"Action_ui_cancel"	"Cancel"
+			"Action_ui_up"		"Menu Up"
+			"Action_ui_down"	"Menu Down"
+			"Action_ui_left"	"Menu Left"
+			"Action_ui_right"	"Menu Right"
+			"Action_ui_focus_next"	"Focus Next"
+			"Action_ui_focus_prev"	"Focus Previous"
 		}
 	}
 }

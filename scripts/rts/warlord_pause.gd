@@ -134,6 +134,18 @@ func _unhandled_input(event: InputEvent) -> void:
 	# open/close this menu exactly as keyboard users do. The action's
 	# bound events are pinned from the InputMap in the suite (#196
 	# doctrine); is_action_pressed ignores echo presses by default.
+	# Fix-all-12 item #3: ui_cancel (pad B) closes the open menu —
+	# the HUD's _pad_back convention. Under Steam Input the menu
+	# action set serves ui_cancel while this layer is open (the
+	# gameplay set's `pause`/Start does not report then), so B is
+	# the close verb that always reaches this surface; natively
+	# Esc matches both actions and the pause branch below closes
+	# as before. The vote banner is NOT dismissed this way — a
+	# vote must be cast, not backed out of.
+	if _menu_open and event.is_action_pressed("ui_cancel"):
+		hide_menu()
+		get_viewport().set_input_as_handled()
+		return
 	if event.is_action_pressed("pause"):
 		if _controller == null or not bool(_controller.call("is_match_live")):
 			return
@@ -144,9 +156,23 @@ func _unhandled_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 
 
+## The shared "ui_menu_open" lifetime (the #260 pattern the train
+## chart and door panels already follow): this layer is a group
+## member exactly while the menu or the vote banner is up, so
+## shared censuses — the player's re-capture guard and the Steam
+## adapter's menu-set context (item #3) — see one record.
+func _sync_menu_group() -> void:
+	var want := _menu_open or _vote_banner.visible
+	if want and not is_in_group("ui_menu_open"):
+		add_to_group("ui_menu_open")
+	elif not want and is_in_group("ui_menu_open"):
+		remove_from_group("ui_menu_open")
+
+
 func show_menu() -> void:
 	_menu_open = true
 	_menu.visible = true
+	_sync_menu_group()
 	_refresh()
 	# Pad focus story (item #1): chain the menu's buttons and seed
 	# focus to Resume, the non-destructive primary — the FocusChain
@@ -158,6 +184,7 @@ func show_menu() -> void:
 func hide_menu() -> void:
 	_menu_open = false
 	_menu.visible = false
+	_sync_menu_group()
 
 
 func set_frozen(active: bool, is_caller: bool) -> void:
@@ -170,6 +197,7 @@ func set_frozen(active: bool, is_caller: bool) -> void:
 
 func show_vote(caller: int, yes: int, needed: int, humans: int) -> void:
 	_vote_banner.visible = true
+	_sync_menu_group()
 	update_vote(yes, 0, needed, humans)
 	# Pad focus story (item #1): chain the banner's buttons and seed
 	# focus to No — the non-destructive choice, mirroring how other
@@ -184,6 +212,7 @@ func update_vote(yes: int, no: int, needed: int, humans: int) -> void:
 
 func hide_vote() -> void:
 	_vote_banner.visible = false
+	_sync_menu_group()
 	# Focus was seeded into the banner; if the menu is open beneath
 	# it, hand focus back to the menu's chain rather than leaving it
 	# resting on a hidden banner button.

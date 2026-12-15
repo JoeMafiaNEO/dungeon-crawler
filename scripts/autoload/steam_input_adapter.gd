@@ -31,8 +31,29 @@ extends Node
 ## is refreshed before the player's dispatch and polls consume it
 ## in the same tick. SteamManager's run_callbacks keeps serving
 ## everything else.
+##
+## Menu set (fix-all-12 item #3): the manifest also carries a
+## "menu" action set holding the ui_* verbs. While a menu surface
+## is open, the adapter activates that set instead of the gameplay
+## set, so menu navigation (and quitting, which lives on menu
+## buttons) has an in-game basis under Steam Input instead of
+## riding Steam's default emulation. The context census is the
+## game's own menu-open record: the shared "ui_menu_open" group
+## (chart, door panels, the Warlord pause), the main-menu scene,
+## and the local HUD's pause / inventory / deep-tree surfaces.
+## Switching releases the outgoing set's held verbs first — no
+## stuck input across a set change. The menu half is fail-SOFT,
+## unlike the gameplay half: a published configuration that
+## predates the menu set still activates gameplay-only (its menus
+## ride emulation exactly as they did before this set existed),
+## while a missing gameplay piece still fails the whole adapter
+## closed to native. What remains Steamworks-side — registering
+## the manifest and publishing an official configuration that
+## includes the menu set — is Jesse's step (README 5B); until
+## then, handles do not resolve and native serves, as before.
 
 const SET_NAME := "gameplay"
+const MENU_SET_NAME := "menu"
 const ANALOG_ACTIONS: Array[String] = ["move", "look"]
 const DIGITAL_ACTIONS: Array[String] = [
 	"jump", "attack", "alt_attack", "interact", "dash", "cycle_ability",
@@ -82,6 +103,37 @@ const INJECT := {
 	"toggle_rod": ["btn", JOY_BUTTON_DPAD_LEFT],
 	"build_menu": ["btn", JOY_BUTTON_DPAD_RIGHT],
 }
+## The menu set's digital actions (fix-all-12 item #3): the ui_*
+## verbs the menus consume, named 1:1 after the InputMap actions.
+## Deliberately NOT folded into VOCABULARY above — that constant
+## is the Phase 0/1 gameplay vocabulary, pinned exactly by the
+## suite — so the swap list carries the menu vocabulary as its
+## own constant and _swap_bindings walks both.
+const MENU_DIGITAL_ACTIONS: Array[String] = [
+	"ui_accept", "ui_cancel", "ui_up", "ui_down",
+	"ui_left", "ui_right", "ui_focus_next", "ui_focus_prev",
+]
+const MENU_VOCABULARY: Array[String] = [
+	"ui_accept", "ui_cancel", "ui_up", "ui_down",
+	"ui_left", "ui_right", "ui_focus_next", "ui_focus_prev",
+]
+## Injection shapes for the menu actions: a LIST of shapes per
+## action, mirroring the native ui_* pad bindings one-for-one
+## (the #152 table): "btn" = joypad button, "axis" = joypad
+## motion at a fixed deflection. The directional verbs carry
+## both their D-pad button and their left-stick axis, exactly as
+## the native bindings do; one Steam action edge injects every
+## shape, and the release edge returns the axes to zero.
+const MENU_INJECT := {
+	"ui_accept": [["btn", JOY_BUTTON_A]],
+	"ui_cancel": [["btn", JOY_BUTTON_B]],
+	"ui_up": [["btn", JOY_BUTTON_DPAD_UP], ["axis", JOY_AXIS_LEFT_Y, -1.0]],
+	"ui_down": [["btn", JOY_BUTTON_DPAD_DOWN], ["axis", JOY_AXIS_LEFT_Y, 1.0]],
+	"ui_left": [["btn", JOY_BUTTON_DPAD_LEFT], ["axis", JOY_AXIS_LEFT_X, -1.0]],
+	"ui_right": [["btn", JOY_BUTTON_DPAD_RIGHT], ["axis", JOY_AXIS_LEFT_X, 1.0]],
+	"ui_focus_next": [["btn", JOY_BUTTON_RIGHT_SHOULDER]],
+	"ui_focus_prev": [["btn", JOY_BUTTON_LEFT_SHOULDER]],
+}
 
 ## Issue #190 (section 5): the binding picture changed —
 ## activation, deactivation, or a fingerprint diff on the
@@ -102,6 +154,16 @@ var _set_handle := 0
 var _input_inited := false
 var _handles: Dictionary = {}
 var _digital_state: Dictionary = {}
+## Menu-set state (item #3): resolved alongside the gameplay
+## handles at activation; menu_available is false when the
+## published configuration predates the menu set (gameplay-only
+## activation, menus on emulation). _active_set names the set
+## Steam is currently told to serve: "gameplay" or "menu".
+var menu_available := false
+var _menu_set_handle := 0
+var _menu_handles: Dictionary = {}
+var _menu_digital_state: Dictionary = {}
+var _active_set := "gameplay"
 var _saved_bindings: Dictionary = {}
 var _sentinel_bindings: Dictionary = {}
 var _retry_t := 0.0
@@ -290,16 +352,41 @@ func try_activate() -> bool:
 		if h == 0:
 			return _fail_handles()
 		handles[name] = h
+	# The menu set resolves best-effort (item #3): a configuration
+	# that predates it leaves menu_available false and the adapter
+	# gameplay-only — never a reason to fail the activation closed.
+	var menu_h: int = backend.action_set_handle(MENU_SET_NAME)
+	var menu_handles: Dictionary = {}
+	if menu_h != 0:
+		var complete := true
+		for name in MENU_DIGITAL_ACTIONS:
+			var mh: int = backend.digital_handle(name)
+			if mh == 0:
+				complete = false
+				break
+			menu_handles[name] = mh
+		if not complete:
+			menu_h = 0
+			menu_handles.clear()
 	_controller = int(ctrls[0]) # FIRST connected controller only
 	_set_handle = set_h
-	backend.activate_action_set(_controller, set_h)
+	_menu_set_handle = menu_h
+	_menu_handles = menu_handles
+	menu_available = menu_h != 0
 	_handles = handles
 	_swap_bindings()
+	# Activate whichever set the current context calls for, so a
+	# session that starts with a menu already up (the main menu)
+	# serves menu verbs from the first tick.
+	_active_set = "menu" if (menu_available and _menu_context()) else "gameplay"
+	backend.activate_action_set(_controller,
+		_menu_set_handle if _active_set == "menu" else _set_handle)
 	active = true
 	_retry_interval = 0.5
 	_last_fingerprint = _bindings_fingerprint()
 	bindings_changed.emit()
-	print("[SteamInputAdapter] Steam Input active (controller %d) — pad source: Steam" % _controller)
+	print("[SteamInputAdapter] Steam Input active (controller %d) — pad source: Steam, menu set: %s"
+		% [_controller, "live" if menu_available else "absent (emulation)"])
 	return true
 
 
@@ -322,6 +409,10 @@ func deactivate(reason: String) -> void:
 		if bool(_digital_state.get(name, false)):
 			_inject_digital(name, false)
 	_digital_state.clear()
+	for name in MENU_DIGITAL_ACTIONS:
+		if bool(_menu_digital_state.get(name, false)):
+			_inject_menu_digital(name, false)
+	_menu_digital_state.clear()
 	_inject_axis(JOY_AXIS_LEFT_X, 0.0)
 	_inject_axis(JOY_AXIS_LEFT_Y, 0.0)
 	_inject_axis(JOY_AXIS_RIGHT_X, 0.0)
@@ -332,6 +423,10 @@ func deactivate(reason: String) -> void:
 	_controller = 0
 	_set_handle = 0
 	_handles.clear()
+	_menu_set_handle = 0
+	_menu_handles.clear()
+	menu_available = false
+	_active_set = "gameplay"
 	_last_fingerprint = ""
 	bindings_changed.emit()
 	print("[SteamInputAdapter] Steam Input inactive (%s) — pad source: native" % reason)
@@ -347,6 +442,22 @@ func tick() -> void:
 	if not backend.connected_controllers().has(_controller):
 		deactivate("controller disconnected")
 		return
+	# Item #3: serve the set the current context calls for. Only
+	# the active set is polled — Steam reports the inactive set's
+	# actions as released anyway, and _switch_set reaps the held
+	# edges itself, so nothing sticks across a switch.
+	var want_menu := menu_available and _menu_context()
+	if want_menu != (_active_set == "menu"):
+		_switch_set(want_menu)
+	if _active_set == "menu":
+		for name in MENU_DIGITAL_ACTIONS:
+			var md: Dictionary = backend.digital_data(_controller, int(_menu_handles[name]))
+			var mst := bool(md.get("state", false))
+			if mst != bool(_menu_digital_state.get(name, false)):
+				_menu_digital_state[name] = mst
+				_inject_menu_digital(name, mst)
+		Input.flush_buffered_events()
+		return
 	for name in DIGITAL_ACTIONS:
 		var d: Dictionary = backend.digital_data(_controller, int(_handles[name]))
 		var st := bool(d.get("state", false))
@@ -360,6 +471,58 @@ func tick() -> void:
 	_inject_axis(JOY_AXIS_RIGHT_X, float(lk.get("x", 0.0)))
 	_inject_axis(JOY_AXIS_RIGHT_Y, float(lk.get("y", 0.0)) * STEAM_ANALOG_Y_SIGN)
 	Input.flush_buffered_events()
+
+
+## Whether a menu surface is open right now — the game's own
+## menu-open record (item #3): the shared "ui_menu_open" group
+## (train chart, door panels, the Warlord pause — each a member
+## for exactly its open lifetime), the main-menu scene, and the
+## local HUD's pause / inventory / deep-tree surfaces, read off
+## the players' HUDs. Pure census, no game-side wiring.
+func _menu_context() -> bool:
+	var tree := get_tree()
+	if tree == null:
+		return false
+	if not tree.get_nodes_in_group("ui_menu_open").is_empty():
+		return true
+	var cs := tree.current_scene
+	if cs != null and cs.scene_file_path.get_file() == "main_menu.tscn":
+		return true
+	for p in tree.get_nodes_in_group("players"):
+		var hud = p.get("hud")
+		if hud == null:
+			continue
+		if bool(hud.get("is_paused")) or bool(hud.get("inventory_open")):
+			return true
+		var surface = hud.get("_tree_surface")
+		if surface != null and bool(surface.get("visible")):
+			return true
+	return false
+
+
+## Change the served action set: release everything the outgoing
+## set holds (digital edges, and the stick axes when leaving
+## gameplay — the menu verbs' own axis shapes are edge-driven and
+## release through their state), then tell Steam the new set.
+func _switch_set(to_menu: bool) -> void:
+	if to_menu:
+		for name in DIGITAL_ACTIONS:
+			if bool(_digital_state.get(name, false)):
+				_inject_digital(name, false)
+		_digital_state.clear()
+		_inject_axis(JOY_AXIS_LEFT_X, 0.0)
+		_inject_axis(JOY_AXIS_LEFT_Y, 0.0)
+		_inject_axis(JOY_AXIS_RIGHT_X, 0.0)
+		_inject_axis(JOY_AXIS_RIGHT_Y, 0.0)
+		_active_set = "menu"
+		backend.activate_action_set(_controller, _menu_set_handle)
+	else:
+		for name in MENU_DIGITAL_ACTIONS:
+			if bool(_menu_digital_state.get(name, false)):
+				_inject_menu_digital(name, false)
+		_menu_digital_state.clear()
+		_active_set = "gameplay"
+		backend.activate_action_set(_controller, _set_handle)
 
 
 func _inject_digital(action_name: String, pressed: bool) -> void:
@@ -381,6 +544,30 @@ func _inject_digital(action_name: String, pressed: bool) -> void:
 		emitted.pop_front()
 
 
+## Menu-set counterpart of _inject_digital: one action edge
+## injects EVERY shape in its MENU_INJECT list (the directional
+## verbs carry a button and a stick axis, as natively bound); a
+## release returns the buttons and zeroes the axes.
+func _inject_menu_digital(action_name: String, pressed: bool) -> void:
+	for spec in (MENU_INJECT[action_name] as Array):
+		var shape: Array = spec
+		if str(shape[0]) == "btn":
+			var ev := InputEventJoypadButton.new()
+			ev.button_index = int(shape[1])
+			ev.pressed = pressed
+			ev.device = SENTINEL_DEVICE
+			Input.parse_input_event(ev)
+		else:
+			var ev := InputEventJoypadMotion.new()
+			ev.axis = int(shape[1])
+			ev.axis_value = float(shape[2]) if pressed else 0.0
+			ev.device = SENTINEL_DEVICE
+			Input.parse_input_event(ev)
+	emitted.append([action_name, pressed])
+	if emitted.size() > 128:
+		emitted.pop_front()
+
+
 func _inject_axis(axis: int, value: float) -> void:
 	var ev := InputEventJoypadMotion.new()
 	ev.axis = axis
@@ -392,7 +579,11 @@ func _inject_axis(axis: int, value: float) -> void:
 func _swap_bindings() -> void:
 	_saved_bindings.clear()
 	_sentinel_bindings.clear()
-	for action_name in VOCABULARY:
+	# The gameplay vocabulary plus the menu vocabulary (item #3):
+	# the ui_* joypad bindings swap too, or a virtualized pad's
+	# native ui_* events would match nothing while the injected
+	# sentinel events had no binding to land on.
+	for action_name in VOCABULARY + MENU_VOCABULARY:
 		var joy: Array = []
 		for e in InputMap.action_get_events(action_name):
 			if e is InputEventJoypadButton or e is InputEventJoypadMotion:
@@ -434,14 +625,28 @@ func _dev_manifest_path() -> String:
 # --- Glyph / binding interface (API only — Phase 3 owns prompts) ---
 
 ## The controller origin currently bound to an action (0 = none).
+## Origins are a per-set record in Steam Input, so each action is
+## read against its OWN set's handle (item #3): menu actions
+## against the menu set, gameplay actions against the gameplay
+## set — whichever set is active at the time.
 func binding_origin_for(action_name: String) -> int:
-	if not active or not _handles.has(action_name):
+	if not active:
 		return 0
 	var origins: Array
-	if DIGITAL_ACTIONS.has(action_name):
+	if MENU_DIGITAL_ACTIONS.has(action_name):
+		if not _menu_handles.has(action_name):
+			return 0
+		origins = backend.digital_origins(_controller, _menu_set_handle, int(_menu_handles[action_name]))
+	elif DIGITAL_ACTIONS.has(action_name):
+		if not _handles.has(action_name):
+			return 0
 		origins = backend.digital_origins(_controller, _set_handle, int(_handles[action_name]))
-	else:
+	elif ANALOG_ACTIONS.has(action_name):
+		if not _handles.has(action_name):
+			return 0
 		origins = backend.analog_origins(_controller, _set_handle, int(_handles[action_name]))
+	else:
+		return 0
 	return int(origins[0]) if not origins.is_empty() else 0
 
 
