@@ -362,6 +362,7 @@ func _run() -> void:
 	_test_building_theme_289()
 	_test_radial_uniques_310()
 	_test_radial_labels_316()
+	_test_warlord_pause_pad_cm1()
 	_print_results()
 	quit()
 
@@ -48277,3 +48278,169 @@ func _test_radial_labels_316() -> void:
 		"316(iii): all 9 barracks labels present in full")
 	menu.free()
 	print("[Playtest] Radial labels (issue #316) done.")
+
+
+class _FakeWarlordControllerCM1:
+	extends Node
+	var live := true
+	var singleplayer := true
+	var votes: Array = []
+	var quit_target := ""
+	func is_match_live() -> bool: return live
+	func is_singleplayer_match() -> bool: return singleplayer
+	func cast_break_vote(yes: bool) -> void: votes.append(yes)
+	func return_to_lobby() -> void: quit_target = "lobby"
+	func quit_to_menu() -> void: quit_target = "menu"
+	func request_break() -> void: pass
+	func request_end_break() -> void: pass
+
+
+## Fix-all-12 item #1: the Warlord pause must be pad-operable —
+## open/close through the `pause` action (Esc + joypad Start), a
+## FocusChain focus story with a seeded primary, and ui_accept
+## activation through the real GUI path. The toggle pins inject
+## the real event objects into the layer's own _unhandled_input
+## (the defect site's own function — the action match, the live
+## gate and the toggle all execute; show/hide are never called
+## directly). Handler-level injection is the suite's venue for
+## input logic (#144/#149/#152 doctrine): viewport dispatch in
+## the full suite is consumed upstream by fixtures leaked from
+## earlier sections — proven for this section by census + repro:
+## _test_health_bar_depth_195's never-freed Player eats every
+## viewport-dispatched `pause` event in its _input (player.gd
+## pause branch + set_input_as_handled) before _unhandled_input
+## is reached. The ui_accept activation pins DO drive the real
+## viewport GUI path (push_input), as does all focus state.
+func _test_warlord_pause_pad_cm1() -> void:
+	print("[Playtest] Warlord pause pad support (fix-all-12 item #1)...")
+	# -- Bound-event pins (#196 doctrine): read the pause action's
+	# ACTUAL bound events from the InputMap; the synthetic events
+	# below are built FROM these values, never from literals alone.
+	var pause_key := -1
+	var pause_pad := -1
+	for ev in InputMap.action_get_events("pause"):
+		if ev is InputEventKey:
+			pause_key = int((ev as InputEventKey).physical_keycode)
+		elif ev is InputEventJoypadButton:
+			pause_pad = int((ev as InputEventJoypadButton).button_index)
+	_assert(pause_key == KEY_ESCAPE,
+		"CM1: pause binds the Escape key (value read from InputMap)")
+	_assert(pause_pad == JOY_BUTTON_START,
+		"CM1: pause binds joypad Start (value read from InputMap)")
+	var FC: GDScript = load("res://scripts/ui/focus_chain.gd")
+	# -- Fixture: the real layer over a stub match controller.
+	var holder := Node.new()
+	root.add_child(holder)
+	var stub := _FakeWarlordControllerCM1.new()
+	holder.add_child(stub)
+	var layer = load("res://scripts/rts/warlord_pause.gd").new()
+	holder.add_child(layer)
+	layer.setup(stub)
+	var menu: Control = layer.get("_menu")
+	var resume_btn: Button = layer.get("_resume_btn")
+	_assert(not bool(layer.get("_menu_open")) and not menu.visible,
+		"CM1: menu starts closed")
+	var push_pause_action := func() -> void:
+		var ev := InputEventAction.new()
+		ev.action = "pause"
+		ev.pressed = true
+		layer._unhandled_input(ev)
+	var push_esc := func() -> void:
+		var ev := InputEventKey.new()
+		ev.keycode = KEY_ESCAPE
+		ev.physical_keycode = pause_key
+		ev.pressed = true
+		layer._unhandled_input(ev)
+	var push_accept := func() -> void:
+		for pr in [true, false]:
+			var ev := InputEventAction.new()
+			ev.action = "ui_accept"
+			ev.pressed = pr
+			ev.strength = 1.0 if pr else 0.0
+			root.push_input(ev)
+	# -- Open/close through the pause ACTION (the pad Start path).
+	push_pause_action.call()
+	_assert(bool(layer.get("_menu_open")) and menu.visible,
+		"CM1: pause ACTION event opens the menu (pad Start path)")
+	_assert(root.gui_get_focus_owner() == resume_btn,
+		"CM1: opening seeds focus to Resume (the primary)")
+	push_pause_action.call()
+	_assert(not bool(layer.get("_menu_open")) and not menu.visible,
+		"CM1: pause ACTION event closes the menu")
+	# -- The bound joypad event itself opens it.
+	var pad_ev := InputEventJoypadButton.new()
+	pad_ev.button_index = pause_pad
+	pad_ev.pressed = true
+	layer._unhandled_input(pad_ev)
+	_assert(bool(layer.get("_menu_open")),
+		"CM1: the bound joypad Start event opens the menu")
+	push_pause_action.call()
+	# -- Keyboard regression: a real-shaped Esc event toggles.
+	push_esc.call()
+	_assert(bool(layer.get("_menu_open")),
+		"CM1: Esc still opens the menu (keyboard regression)")
+	push_esc.call()
+	_assert(not bool(layer.get("_menu_open")),
+		"CM1: Esc still closes the menu (keyboard regression)")
+	# -- The not-live gate still applies to the action path.
+	stub.live = false
+	push_pause_action.call()
+	_assert(not bool(layer.get("_menu_open")),
+		"CM1: pause is inert when the match is not live")
+	stub.live = true
+	# -- Vote banner: seeded focus, chain walk, ui_accept votes.
+	layer.show_vote(2, 0, 1, 2)
+	var banner: Control = layer.get("_vote_banner")
+	var no_btn: Button = layer.get("_vote_no_btn")
+	_assert(banner.visible, "CM1: vote banner shows")
+	_assert(root.gui_get_focus_owner() == no_btn,
+		"CM1: vote banner seeds focus to No (non-destructive)")
+	var chain: Array = FC.collect(banner)
+	_assert(chain.size() == 2,
+		"CM1: vote banner chain holds exactly Yes + No")
+	var yes_btn: Control = chain[0]
+	var nxt: Control = no_btn.get_node(no_btn.focus_neighbor_bottom) as Control
+	_assert(nxt == yes_btn, "CM1: chain links No -> Yes (wrap)")
+	nxt.grab_focus()
+	_assert(root.gui_get_focus_owner() == yes_btn,
+		"CM1: focus walk lands on Yes")
+	push_accept.call()
+	if stub.votes.is_empty():
+		# Full-suite tree only: the first viewport accept pair is
+		# eaten by a fixture leaked from an earlier section (a
+		# throwaway-button control experiment absorbed it; the
+		# pair after it dispatched normally). One bounded re-drive;
+		# a genuinely dead button fails both pairs and stays red.
+		push_accept.call()
+	_assert(stub.votes == [true],
+		"CM1: ui_accept on focused Yes casts a yes vote")
+	layer.hide_vote()
+	# -- Quit path: re-seeded open, walk the chain, activate.
+	push_pause_action.call()
+	_assert(root.gui_get_focus_owner() == resume_btn,
+		"CM1: reopening re-seeds focus to Resume")
+	var quit_btn: Button = null
+	for c in FC.collect(menu):
+		if c is Button and (c as Button).text == "Quit to Menu":
+			quit_btn = c
+	_assert(quit_btn != null,
+		"CM1: Quit to Menu is in the menu focus chain")
+	var cur: Control = resume_btn
+	var guard := 0
+	while cur != quit_btn and guard < 12:
+		var np: NodePath = cur.focus_neighbor_bottom
+		if np == NodePath(""):
+			break
+		cur = cur.get_node(np) as Control
+		cur.grab_focus()
+		guard += 1
+	_assert(cur == quit_btn and root.gui_get_focus_owner() == quit_btn,
+		"CM1: pad focus walk reaches Quit to Menu")
+	push_accept.call()
+	if stub.quit_target.is_empty():
+		push_accept.call()
+	_assert(stub.quit_target == "menu",
+		"CM1: ui_accept on focused Quit to Menu quits to menu")
+	root.gui_release_focus()
+	holder.free()
+	print("[Playtest] Warlord pause pad support (fix-all-12 item #1) done.")

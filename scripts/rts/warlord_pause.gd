@@ -13,10 +13,12 @@ var _controller: Node = null
 var _menu: Control = null
 var _title: Label = null
 var _status: Label = null
+var _resume_btn: Button = null
 var _break_btn: Button = null
 var _end_break_btn: Button = null
 var _vote_banner: Control = null
 var _vote_label: Label = null
+var _vote_no_btn: Button = null
 var _singleplayer := false
 var _frozen := false
 var _is_caller := false
@@ -67,11 +69,11 @@ func _build() -> void:
 	_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_status.add_theme_font_size_override("font_size", 14)
 	vbox.add_child(_status)
-	var resume_btn := Button.new()
-	resume_btn.text = "Resume"
-	resume_btn.custom_minimum_size = Vector2(220, 44)
-	resume_btn.pressed.connect(hide_menu)
-	vbox.add_child(resume_btn)
+	_resume_btn = Button.new()
+	_resume_btn.text = "Resume"
+	_resume_btn.custom_minimum_size = Vector2(220, 44)
+	_resume_btn.pressed.connect(hide_menu)
+	vbox.add_child(_resume_btn)
 	_break_btn = Button.new()
 	_break_btn.text = "Take a Break"
 	_break_btn.custom_minimum_size = Vector2(220, 44)
@@ -119,16 +121,20 @@ func _build() -> void:
 	yes_btn.custom_minimum_size = Vector2(90, 36)
 	yes_btn.pressed.connect(_on_vote_yes)
 	row.add_child(yes_btn)
-	var no_btn := Button.new()
-	no_btn.text = "No"
-	no_btn.custom_minimum_size = Vector2(90, 36)
-	no_btn.pressed.connect(_on_vote_no)
-	row.add_child(no_btn)
+	_vote_no_btn = Button.new()
+	_vote_no_btn.text = "No"
+	_vote_no_btn.custom_minimum_size = Vector2(90, 36)
+	_vote_no_btn.pressed.connect(_on_vote_no)
+	row.add_child(_vote_no_btn)
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo \
-			and event.keycode == KEY_ESCAPE:
+	# Fix-all-12 item #1: route through the `pause` action (Esc key +
+	# joypad Start) instead of a raw Esc keycode read, so pad users can
+	# open/close this menu exactly as keyboard users do. The action's
+	# bound events are pinned from the InputMap in the suite (#196
+	# doctrine); is_action_pressed ignores echo presses by default.
+	if event.is_action_pressed("pause"):
 		if _controller == null or not bool(_controller.call("is_match_live")):
 			return
 		if _menu_open:
@@ -142,6 +148,11 @@ func show_menu() -> void:
 	_menu_open = true
 	_menu.visible = true
 	_refresh()
+	# Pad focus story (item #1): chain the menu's buttons and seed
+	# focus to Resume, the non-destructive primary — the FocusChain
+	# pattern every other overlay uses. Seeding happens after
+	# _refresh() so the chain collects the post-refresh visible set.
+	FocusChain.apply(_menu, _resume_btn)
 
 
 func hide_menu() -> void:
@@ -160,6 +171,10 @@ func set_frozen(active: bool, is_caller: bool) -> void:
 func show_vote(caller: int, yes: int, needed: int, humans: int) -> void:
 	_vote_banner.visible = true
 	update_vote(yes, 0, needed, humans)
+	# Pad focus story (item #1): chain the banner's buttons and seed
+	# focus to No — the non-destructive choice, mirroring how other
+	# overlays seed Cancel.
+	FocusChain.apply(_vote_banner, _vote_no_btn)
 
 
 func update_vote(yes: int, no: int, needed: int, humans: int) -> void:
@@ -169,6 +184,11 @@ func update_vote(yes: int, no: int, needed: int, humans: int) -> void:
 
 func hide_vote() -> void:
 	_vote_banner.visible = false
+	# Focus was seeded into the banner; if the menu is open beneath
+	# it, hand focus back to the menu's chain rather than leaving it
+	# resting on a hidden banner button.
+	if _menu_open:
+		FocusChain.rescue(_menu, _resume_btn)
 
 
 func _refresh() -> void:
@@ -191,6 +211,10 @@ func _refresh() -> void:
 		_break_btn.visible = not _frozen
 		_end_break_btn.text = "End Break"
 		_end_break_btn.visible = _frozen and _is_caller
+	# A refresh can hide the focused button (break/end-break swap);
+	# rescue re-seeds in that case and never steals a live focus
+	# (the #156 rule). No-op while the menu is hidden.
+	FocusChain.rescue(_menu, _resume_btn)
 
 
 func _on_break_pressed() -> void:
