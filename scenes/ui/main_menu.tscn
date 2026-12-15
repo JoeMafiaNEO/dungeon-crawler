@@ -143,34 +143,41 @@ theme_override_font_sizes/font_size = 32
 text = "Choose your mode"
 horizontal_alignment = 1
 
-[node name="MultiButton" type="Button" parent="ModePhase" unique_id=755808186]
+[node name="CarouselStage" type="Control" parent="ModePhase"]
 unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 400)
 layout_mode = 2
-size_flags_horizontal = 4
-text = "Multiplayer"
+clip_contents = true
+focus_mode = 2
 
-[node name="SoloButton" type="Button" parent="ModePhase" unique_id=269870381]
-unique_name_in_owner = true
+[node name="HintLabel" type="Label" parent="ModePhase"]
 layout_mode = 2
-size_flags_horizontal = 4
-text = "Solo"
+theme_override_colors/font_color = Color(0.75, 0.72, 0.66, 1)
+theme_override_font_sizes/font_size = 18
+text = "< > Page    A Select    B Back"
+horizontal_alignment = 1
 
-[node name="EditorButton" type="Button" parent="ModePhase" unique_id=266266266]
+[node name="UtilityRow" type="HBoxContainer" parent="ModePhase"]
+layout_mode = 2
+theme_override_constants/separation = 12
+alignment = 1
+
+[node name="EditorButton" type="Button" parent="ModePhase/UtilityRow" unique_id=266266266]
 layout_mode = 2
 size_flags_horizontal = 4
 text = "Level Editor"
+
+[node name="ModeBackButton" type="Button" parent="ModePhase/UtilityRow" unique_id=1512292093]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 4
+text = "Back"
 
 [node name="DailyButton" type="Button" parent="ModePhase" unique_id=1891270110]
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 4
 text = "Daily Challenge"
-
-[node name="ModeBackButton" type="Button" parent="ModePhase" unique_id=1512292093]
-unique_name_in_owner = true
-layout_mode = 2
-size_flags_horizontal = 4
-text = "Back"
 
 [node name="MultiPhase" type="VBoxContainer" parent="." unique_id=1933213152]
 unique_name_in_owner = true
@@ -643,11 +650,9 @@ text = "Leave"
 [connection signal="pressed" from="TitlePhase/TitleClassRow/TitleArchitectButton" to="." method="_on_architect_pressed"]
 [connection signal="pressed" from="TitlePhase/TitleStartButton" to="." method="_on_start_game_pressed"]
 [connection signal="pressed" from="TitlePhase/SettingsButton" to="." method="_on_settings_pressed"]
-[connection signal="pressed" from="ModePhase/MultiButton" to="." method="_on_multi_pressed"]
-[connection signal="pressed" from="ModePhase/SoloButton" to="." method="_on_solo_pressed"]
-[connection signal="pressed" from="ModePhase/EditorButton" to="." method="_on_editor_pressed"]
+[connection signal="pressed" from="ModePhase/UtilityRow/EditorButton" to="." method="_on_editor_pressed"]
 [connection signal="pressed" from="ModePhase/DailyButton" to="." method="_on_daily_pressed"]
-[connection signal="pressed" from="ModePhase/ModeBackButton" to="." method="_on_mode_back_pressed"]
+[connection signal="pressed" from="ModePhase/UtilityRow/ModeBackButton" to="." method="_on_mode_back_pressed"]
 [connection signal="pressed" from="MultiPhase/HostButton" to="." method="_on_host_pressed"]
 [connection signal="pressed" from="MultiPhase/JoinButton" to="." method="_on_join_pressed"]
 [connection signal="pressed" from="MultiPhase/MultiBackButton" to="." method="_on_multi_back_pressed"]

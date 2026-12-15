@@ -30831,10 +30831,15 @@ func _test_menu_nav_152() -> void:
 	# --- Main menu: seeding, chaining, activation, Back ---
 	var mm = load("res://scenes/ui/main_menu.tscn").instantiate()
 	root.add_child(mm)
-	# The suite runs Steam-less, so _ready disabled Multiplayer; in
-	# production (Steam up) it is enabled — restore that state so the
-	# Mode primary under test is the production one.
-	(mm.get_node("%MultiButton") as Button).disabled = false
+	# Issue #314: the no-Steam disable now lands on the carousel's
+	# Multi cart. The suite runs Steam-less, so _ready disabled it;
+	# pin that, then restore the production (Steam-up) state so the
+	# Mode legs below run against live carts.
+	var multi_cart := mm.get_node("%CarouselStage/CartMulti") as Button
+	_assert(multi_cart != null and multi_cart.disabled,
+		"314: no-Steam session disables the Multi cart (production behavior preserved)")
+	if multi_cart != null:
+		multi_cart.disabled = false
 	_assert((mm.get_node("%TitlePhase") as Control).visible, "152: menu opens on Title")
 	_assert(owner.call() == mm.get_node("%TitleStartButton"),
 		"152: Title seeds focus to Start Game")
@@ -30846,8 +30851,20 @@ func _test_menu_nav_152() -> void:
 		"152: RB (focus_next) wraps the chain back to Start")
 	joy.call(JOY_BUTTON_A)
 	_assert((mm.get_node("%ModePhase") as Control).visible
-		and owner.call() == mm.get_node("%MultiButton"),
-		"152: in-menu A activates Start; Mode seeds Multiplayer")
+		and owner.call() == mm.get_node("%CarouselStage"),
+		"152: in-menu A activates Start; Mode seeds the carousel")
+	_assert(int(mm.get("_carousel_index")) == 0,
+		"314: carousel opens with Solo centered")
+	var scroll_found := false
+	var stack: Array = [mm.get_node("%ModePhase")]
+	while not stack.is_empty():
+		var nd = stack.pop_back()
+		if nd is ScrollContainer:
+			scroll_found = true
+		for ch in nd.get_children():
+			stack.append(ch)
+	_assert(not scroll_found,
+		"314: ModePhase contains no ScrollContainer (paging is not scrolling)")
 	joy.call(JOY_BUTTON_B)
 	_assert((mm.get_node("%TitlePhase") as Control).visible
 		and owner.call() == mm.get_node("%TitleStartButton"),
@@ -30879,18 +30896,47 @@ func _test_menu_nav_152() -> void:
 			"152: keyboard ui_left adjusts the focused slider too (same net effect)")
 	joy.call(JOY_BUTTON_B)
 	_assert(not bool(settings_ov.get("visible")), "152: B closes Settings via its Close path")
-	# Solo: dynamic slot cards chain; B backs out.
+	# Carousel paging (issue #314): right pages forward with wrap,
+	# a second page during the slide is ignored, and the Designer
+	# cart centers but never activates (landable-inert).
 	mm._show_phase("ModePhase")
-	joy.call(JOY_BUTTON_DPAD_DOWN) # Multi -> Solo
-	_assert(owner.call() == mm.get_node("%SoloButton"), "152: Mode chain reaches Solo")
+	_assert(owner.call() == mm.get_node("%CarouselStage"),
+		"314: Mode re-seeds the carousel")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	_assert(int(mm.get("_carousel_index")) == 1,
+		"314: DPAD_RIGHT pages Solo -> Multiplayer")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	_assert(int(mm.get("_carousel_index")) == 1,
+		"314: paging during the slide is ignored (no double-page)")
+	mm.call("_carousel_settle")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	_assert(int(mm.get("_carousel_index")) == 2,
+		"314: DPAD_RIGHT pages Multiplayer -> Warlord")
+	mm.call("_carousel_settle")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	_assert(int(mm.get("_carousel_index")) == 3,
+		"314: DPAD_RIGHT pages Warlord -> Level Designer")
+	joy.call(JOY_BUTTON_A)
+	_assert((mm.get_node("%ModePhase") as Control).visible,
+		"314: A on the in-development Designer cart does nothing (inert)")
+	mm.call("_carousel_settle")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	_assert(int(mm.get("_carousel_index")) == 0,
+		"314: paging wraps Designer -> Solo")
+	# Solo: A on the centered Solo cart fires the existing handler.
 	joy.call(JOY_BUTTON_A)
 	_assert((mm.get_node("%SoloPhase") as Control).visible, "152: Solo phase shows")
 	_assert(owner.call() != null and (mm.get("_solo_slots_list") as Node).is_ancestor_of(owner.call()),
 		"152: Solo seeds the first slot card's control")
 	joy.call(JOY_BUTTON_B)
 	_assert((mm.get_node("%ModePhase") as Control).visible, "152: B on Solo = Solo Back (Mode)")
-	# Multi -> Host tabs -> Back. (Solo's B re-seeded Mode's primary,
-	# Multiplayer, on the way back — A goes straight in.)
+	# Multi -> Host tabs -> Back. (Solo's B re-seeded Mode's
+	# carousel on the way back; page to Multi and activate.)
+	mm.call("_carousel_settle")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	mm.call("_carousel_settle")
+	_assert(int(mm.get("_carousel_index")) == 1,
+		"314: carousel pages back to Multiplayer")
 	joy.call(JOY_BUTTON_A)
 	_assert((mm.get_node("%MultiPhase") as Control).visible
 		and owner.call() == mm.get_node("%HostButton"),
@@ -30910,6 +30956,45 @@ func _test_menu_nav_152() -> void:
 		"152: Join seeds the lobby list")
 	joy.call(JOY_BUTTON_B)
 	_assert((mm.get_node("%MultiPhase") as Control).visible, "152: B on Join = Join Back (Multi)")
+	# Mouse (issue #314): flank click pages, never activates;
+	# center click activates. Plus the Warlord cart's Host preset.
+	joy.call(JOY_BUTTON_B)
+	_assert((mm.get_node("%ModePhase") as Control).visible,
+		"314: B on Multi returns to the Mode carousel")
+	mm.call("_carousel_settle")
+	_assert(int(mm.get("_carousel_index")) == 1,
+		"314: carousel still centers Multiplayer on return")
+	(mm.get_node("%CarouselStage/CartSolo") as Button).pressed.emit()
+	_assert(int(mm.get("_carousel_index")) == 0
+		and (mm.get_node("%ModePhase") as Control).visible,
+		"314: flank click pages Solo to center without activating it")
+	mm.call("_carousel_settle")
+	(mm.get_node("%CarouselStage/CartSolo") as Button).pressed.emit()
+	_assert((mm.get_node("%SoloPhase") as Control).visible,
+		"314: center click activates the Solo cart")
+	joy.call(JOY_BUTTON_B)
+	_assert((mm.get_node("%ModePhase") as Control).visible,
+		"314: B on Solo returns to the Mode carousel")
+	mm.call("_carousel_settle")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	mm.call("_carousel_settle")
+	joy.call(JOY_BUTTON_DPAD_RIGHT)
+	mm.call("_carousel_settle")
+	_assert(int(mm.get("_carousel_index")) == 2,
+		"314: carousel centers Warlord")
+	joy.call(JOY_BUTTON_A)
+	_assert((mm.get_node("%HostPhase") as Control).visible
+		and str(root.get_node("NetworkManager").get("host_mode")) == "warlord",
+		"314: Warlord cart lands in Host with host_mode pre-set to warlord")
+	var host_tabs := mm.get("_host_tab_container") as TabContainer
+	_assert(host_tabs != null and host_tabs.get_tab_count() >= 4
+		and host_tabs.get_tab_title(3) == "Factions",
+		"314: Warlord entry reaches the #315 Factions tab (Host tab 4)")
+	joy.call(JOY_BUTTON_B)
+	joy.call(JOY_BUTTON_B)
+	_assert((mm.get_node("%ModePhase") as Control).visible,
+		"314: B walks Host -> Multi -> Mode after the Warlord entry")
+	root.get_node("NetworkManager").set("host_mode", "dungeon")
 	# Lobby: primary is Ready; B leaves via the Leave handler.
 	mm._show_lobby("Suite Lobby", true)
 	_assert((mm.get_node("%LobbyPanel") as Control).visible, "152: lobby panel shows")

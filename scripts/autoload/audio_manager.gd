@@ -45,7 +45,7 @@ func _ready() -> void:
 			"totem_place", "totem_expire",
 			"eagle_eye", "smoke_veil", "mark", "mark_applied",
 			"barrage_cast", "blizzard_cast", "blizzard_loop", "shadow_step", "fan", "milestone",
-			"ui_click", "ui_hover", "ui_error", "ping",
+			"ui_click", "ui_hover", "ui_error", "ui_slide", "ping",
 			"wind_gust", "drip", "rumble", "bird", "torch_crackle",
 			"train_whistle", "train_chug", "train_brake",
 			"train_door_open", "train_door_close",

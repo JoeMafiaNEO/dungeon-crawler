@@ -888,6 +888,16 @@ static func ui_click() -> AudioStreamWAV:
 	return _wav(_tone(1250.0, 900.0, 0.06, "sine", 40.0, 0.6))
 
 
+static func ui_slide() -> AudioStreamWAV:
+	# Issue #314: carousel page — a soft cartridge slide: filtered
+	# noise sweep under a rising glide, with a settle click at the end.
+	return _wav(_mix([
+		_noise(0.16, 26.0, 0.35, 0.0, 0.35),
+		_tone(480.0, 740.0, 0.14, "sine", 30.0, 0.28),
+		_tone(1250.0, 900.0, 0.05, "sine", 40.0, 0.30, 0.13),
+	]))
+
+
 static func ui_hover() -> AudioStreamWAV:
 	return _wav(_tone(1600.0, 1600.0, 0.04, "sine", 50.0, 0.25))
 

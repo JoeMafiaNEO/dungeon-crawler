@@ -7,6 +7,27 @@ var _in_lobby := false
 ## local player is un-readied; settled solid once readied).
 var _ready_pulse: Tween = null
 var _phases: Array = []
+## Issue #314: the Mode phase is an SNES-cartridge carousel (Jesse's
+## ruled design 2026-12-13): four carts page left/right with a slide,
+## the centered cart activates. The Warlord cart activates into the
+## Warlord host flow (the #315 Factions surface); the Level Designer
+## cart is landable but inert (in development).
+const CAROUSEL_MODES := [
+	{"id": "solo", "node": "CartSolo", "title": "SOLO", "desc": "A run of your own", "band": Color(0.75, 0.27, 0.18), "live": true},
+	{"id": "multi", "node": "CartMulti", "title": "MULTIPLAYER", "desc": "Host or join a co-op run", "band": Color(0.29, 0.44, 0.65), "live": true},
+	{"id": "warlord", "node": "CartWarlord", "title": "WARLORD", "desc": "Standalone RTS battles", "band": Color(0.36, 0.51, 0.40), "live": true},
+	{"id": "designer", "node": "CartDesigner", "title": "LEVEL DESIGNER", "desc": "Build and share dungeon levels", "band": Color(0.45, 0.38, 0.55), "live": false},
+]
+const CAROUSEL_CART_SIZE := Vector2(300, 340)
+const CAROUSEL_FLANK_X := 350.0
+const CAROUSEL_OFFSTAGE_X := 720.0
+const CAROUSEL_SLIDE_S := 0.22
+var _carousel_index := 0
+var _carousel_carts: Array = []
+var _carousel_tween: Tween = null
+var _carousel_sliding := false
+var _carousel_shell_center: StyleBoxFlat = null
+var _carousel_shell_flank: StyleBoxFlat = null
 ## Issue #4 Phase 5: which MP slot a fresh host targets (set by the slot
 ## cards / Host Game button before HostPhase is shown).
 var _host_slot := 0
@@ -325,12 +346,15 @@ func _ready() -> void:
 	# session died without its clean-exit marker.
 	CrashLog.show_crash_prompt_if_pending()
 	_style_buttons()
+	_build_carousel()
 	_phases = [%TitlePhase, %ModePhase, %MultiPhase, %HostPhase, %JoinPhase, %SoloPhase, %StagingPhase, %DailyPhase]
 	if SteamManager.initialized:
 		%PersonaLabel.text = "Logged in as %s" % SteamManager.persona_name
 	else:
 		%PersonaLabel.text = "Steam not running — solo play available."
-		%MultiButton.disabled = true
+		# Issue #314: the no-Steam disable lands on the Multi cart.
+		(_carousel_carts[1] as Button).disabled = true
+		(_carousel_carts[1] as Button).tooltip_text = "Multiplayer needs Steam running."
 	NetworkManager.lobby_list_updated.connect(_on_lobby_list)
 	NetworkManager.lobby_created_success.connect(_on_host_ready)
 	NetworkManager.lobby_join_succeeded.connect(_on_join_ready)
@@ -403,6 +427,12 @@ func _wrap_solo_slots() -> void:
 func _show_phase(phase_name: String) -> void:
 	_in_lobby = false
 	%LobbyPanel.visible = false
+	# Issue #314: never leave a carousel slide running into another
+	# phase; snap the layout whenever the Mode phase (re)opens.
+	if phase_name != "ModePhase":
+		_carousel_settle()
+	else:
+		_layout_carousel(false)
 	for p in _phases:
 		p.visible = (p.name == phase_name)
 	# Issue #70: ensure LAN UI exists when Host/Join phases show.
@@ -422,7 +452,7 @@ func _apply_phase_focus(phase_name: String) -> void:
 		"TitlePhase":
 			FocusChain.apply(%TitlePhase, %TitleStartButton)
 		"ModePhase":
-			FocusChain.apply(%ModePhase, %MultiButton)
+			FocusChain.apply(%ModePhase, %CarouselStage)
 		"MultiPhase":
 			FocusChain.apply(%MultiPhase, %HostButton)
 		"HostPhase":
@@ -806,6 +836,333 @@ func _on_editor_pressed() -> void:
 func _on_mode_back_pressed() -> void:
 	AudioManager.sfx("ui_click")
 	_show_phase("TitlePhase")
+
+
+# --- Mode carousel (issue #314) ---
+
+func _build_carousel() -> void:
+	_carousel_shell_center = _make_cart_shell(true)
+	_carousel_shell_flank = _make_cart_shell(false)
+	var stage := %CarouselStage as Control
+	stage.gui_input.connect(_on_carousel_gui_input)
+	stage.resized.connect(_on_carousel_stage_resized)
+	var prev := _make_page_arrow("<", true)
+	prev.pressed.connect(func() -> void: _carousel_page(-1))
+	stage.add_child(prev)
+	var next := _make_page_arrow(">", false)
+	next.pressed.connect(func() -> void: _carousel_page(1))
+	stage.add_child(next)
+	for i in CAROUSEL_MODES.size():
+		var cart := _make_cart(CAROUSEL_MODES[i], i)
+		stage.add_child(cart)
+		_carousel_carts.append(cart)
+	_layout_carousel(false)
+
+
+func _make_cart_shell(gold: bool) -> StyleBoxFlat:
+	var shell := StyleBoxFlat.new()
+	shell.bg_color = Color(0.44, 0.42, 0.55)
+	shell.border_color = Color(1.0, 0.8, 0.3) if gold else Color(0.18, 0.16, 0.24)
+	shell.set_border_width_all(4 if gold else 3)
+	shell.set_corner_radius_all(12)
+	shell.content_margin_left = 0
+	shell.content_margin_right = 0
+	shell.content_margin_top = 0
+	shell.content_margin_bottom = 0
+	return shell
+
+
+func _make_page_arrow(glyph: String, left_side: bool) -> Button:
+	var b := Button.new()
+	b.name = "PagePrev" if left_side else "PageNext"
+	b.text = glyph
+	b.focus_mode = Control.FOCUS_NONE
+	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	b.set_meta("carousel_arrow", true)
+	var empty := StyleBoxEmpty.new()
+	b.add_theme_stylebox_override("normal", empty)
+	b.add_theme_stylebox_override("hover", empty)
+	b.add_theme_stylebox_override("pressed", empty)
+	b.add_theme_stylebox_override("focus", empty)
+	b.add_theme_font_size_override("font_size", 44)
+	b.add_theme_color_override("font_color", Color(1.0, 0.8, 0.3))
+	b.add_theme_color_override("font_hover_color", Color(1.0, 0.9, 0.5))
+	if left_side:
+		b.set_anchors_preset(Control.PRESET_CENTER_LEFT)
+		b.offset_left = 8
+		b.offset_right = 56
+	else:
+		b.set_anchors_preset(Control.PRESET_CENTER_RIGHT)
+		b.offset_left = -56
+		b.offset_right = -8
+	b.offset_top = -30
+	b.offset_bottom = 30
+	b.z_index = 20
+	return b
+
+
+func _make_cart(mode: Dictionary, idx: int) -> Button:
+	var cart := Button.new()
+	cart.name = String(mode["node"])
+	cart.custom_minimum_size = CAROUSEL_CART_SIZE
+	cart.size = CAROUSEL_CART_SIZE
+	cart.pivot_offset = CAROUSEL_CART_SIZE * 0.5
+	cart.focus_mode = Control.FOCUS_NONE
+	cart.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	cart.set_meta("carousel_cart", true)
+	cart.text = ""
+	cart.add_theme_stylebox_override("normal", _carousel_shell_flank)
+	cart.add_theme_stylebox_override("hover", _carousel_shell_flank)
+	cart.add_theme_stylebox_override("pressed", _carousel_shell_flank)
+	cart.add_theme_stylebox_override("disabled", _carousel_shell_flank)
+	cart.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	var ridge_box := StyleBoxFlat.new()
+	ridge_box.bg_color = Color(0.29, 0.27, 0.38)
+	ridge_box.set_corner_radius_all(3)
+	var ridges := HBoxContainer.new()
+	ridges.name = "Ridges"
+	ridges.position = Vector2(102, 12)
+	ridges.size = Vector2(96, 24)
+	ridges.add_theme_constant_override("separation", 12)
+	for r in 6:
+		var ridge := Panel.new()
+		ridge.custom_minimum_size = Vector2(6, 24)
+		ridge.add_theme_stylebox_override("panel", ridge_box)
+		ridges.add_child(ridge)
+	cart.add_child(ridges)
+	for side in 2:
+		var notch := Panel.new()
+		notch.name = "NotchL" if side == 0 else "NotchR"
+		notch.position = Vector2(6 if side == 0 else 284, 138)
+		notch.size = Vector2(10, 64)
+		var notch_box := StyleBoxFlat.new()
+		notch_box.bg_color = Color(0.29, 0.27, 0.38)
+		notch_box.set_corner_radius_all(4)
+		notch.add_theme_stylebox_override("panel", notch_box)
+		cart.add_child(notch)
+	var label_panel := PanelContainer.new()
+	label_panel.name = "LabelPanel"
+	label_panel.position = Vector2(18, 52)
+	label_panel.size = Vector2(264, 268)
+	var label_box := StyleBoxFlat.new()
+	label_box.bg_color = Color(0.94, 0.89, 0.77)
+	label_box.border_color = Color(0.18, 0.16, 0.24)
+	label_box.set_border_width_all(2)
+	label_box.set_corner_radius_all(8)
+	label_box.content_margin_left = 10
+	label_box.content_margin_right = 10
+	label_box.content_margin_top = 10
+	label_box.content_margin_bottom = 10
+	label_panel.add_theme_stylebox_override("panel", label_box)
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 6)
+	var art := PanelContainer.new()
+	art.name = "ArtBand"
+	art.custom_minimum_size = Vector2(0, 104)
+	var art_box := StyleBoxFlat.new()
+	art_box.bg_color = mode["band"]
+	art_box.set_corner_radius_all(6)
+	art.add_theme_stylebox_override("panel", art_box)
+	var letter := Label.new()
+	letter.text = String(mode["title"]).substr(0, 1)
+	letter.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	letter.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	letter.add_theme_font_size_override("font_size", 56)
+	letter.add_theme_color_override("font_color", Color(0.96, 0.93, 0.85))
+	art.add_child(letter)
+	vbox.add_child(art)
+	var title := Label.new()
+	title.text = String(mode["title"])
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 25)
+	title.add_theme_color_override("font_color", Color(0.15, 0.13, 0.11))
+	vbox.add_child(title)
+	var desc := Label.new()
+	desc.text = String(mode["desc"])
+	desc.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	desc.add_theme_font_size_override("font_size", 15)
+	desc.add_theme_color_override("font_color", Color(0.29, 0.26, 0.22))
+	vbox.add_child(desc)
+	label_panel.add_child(vbox)
+	cart.add_child(label_panel)
+	if not bool(mode["live"]):
+		var band := Panel.new()
+		band.name = "DevBand"
+		band.position = Vector2(0, 130)
+		band.size = Vector2(300, 38)
+		var band_box := StyleBoxFlat.new()
+		band_box.bg_color = Color(0.08, 0.07, 0.10, 1.0)
+		band.add_theme_stylebox_override("panel", band_box)
+		var band_label := Label.new()
+		band_label.text = "IN DEVELOPMENT"
+		band_label.set_anchors_preset(Control.PRESET_FULL_RECT)
+		band_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		band_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		band_label.add_theme_font_size_override("font_size", 18)
+		band_label.add_theme_color_override("font_color", Color(1.0, 0.8, 0.3))
+		band.add_child(band_label)
+		cart.add_child(band)
+	_ignore_mouse_recursive(cart)
+	cart.pressed.connect(_on_cart_pressed.bind(idx))
+	return cart
+
+
+## Cart art/labels must never eat clicks meant for the cart button.
+func _ignore_mouse_recursive(node: Node) -> void:
+	for child in node.get_children():
+		if child is Control:
+			(child as Control).mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_ignore_mouse_recursive(child)
+
+
+## Signed slot of cart i relative to the centered cart:
+## 0 center, +1 right flank, -1 left flank, 2 the hidden wrap cart.
+func _carousel_rel(i: int) -> int:
+	var r := (i - _carousel_index) % CAROUSEL_MODES.size()
+	return r if r <= 2 else r - CAROUSEL_MODES.size()
+
+
+func _carousel_slot_x(rel: int) -> float:
+	match rel:
+		0:
+			return 0.0
+		1:
+			return CAROUSEL_FLANK_X
+		-1:
+			return -CAROUSEL_FLANK_X
+		_:
+			return CAROUSEL_OFFSTAGE_X
+
+
+func _carousel_slot_modulate(rel: int, live: bool) -> Color:
+	var c := Color.WHITE if rel == 0 else Color(0.78, 0.78, 0.84)
+	if not live:
+		c = Color(c.r * 0.62, c.g * 0.62, c.b * 0.68)
+	return c
+
+
+func _layout_carousel(animate: bool) -> void:
+	if _carousel_carts.is_empty():
+		return
+	var stage := %CarouselStage as Control
+	var center := stage.size * 0.5 + Vector2(0, -6)
+	if animate:
+		if _carousel_tween != null and _carousel_tween.is_valid():
+			_carousel_tween.kill()
+		_carousel_tween = create_tween().set_parallel(true)
+		_carousel_tween.finished.connect(_on_carousel_tween_finished)
+		_carousel_sliding = true
+	for i in _carousel_carts.size():
+		var cart := _carousel_carts[i] as Button
+		var mode: Dictionary = CAROUSEL_MODES[i]
+		var rel := _carousel_rel(i)
+		var target_pos := center + Vector2(_carousel_slot_x(rel), 0) - CAROUSEL_CART_SIZE * 0.5
+		var target_scale := Vector2.ONE if rel == 0 else Vector2.ONE * 0.86
+		var target_mod := _carousel_slot_modulate(rel, bool(mode["live"]))
+		cart.z_index = 10 if rel == 0 else (5 if rel != 2 else 1)
+		var shell := _carousel_shell_center if rel == 0 else _carousel_shell_flank
+		cart.add_theme_stylebox_override("normal", shell)
+		cart.add_theme_stylebox_override("hover", shell)
+		cart.add_theme_stylebox_override("pressed", shell)
+		if rel == 2:
+			# The wrap cart teleports offstage; it never slides across.
+			cart.position = target_pos
+			cart.scale = target_scale
+			cart.modulate = target_mod
+			cart.visible = false
+			continue
+		if animate and _carousel_tween != null:
+			if not cart.visible:
+				# Entering from the wrap slot: start offstage on the
+				# target side, invisible, and fade in as it slides.
+				cart.position = center + Vector2(signf(_carousel_slot_x(rel)) * CAROUSEL_OFFSTAGE_X, 0) - CAROUSEL_CART_SIZE * 0.5
+				cart.modulate = Color(target_mod.r, target_mod.g, target_mod.b, 0.0)
+				cart.visible = true
+			_carousel_tween.tween_property(cart, "position", target_pos, CAROUSEL_SLIDE_S)
+			_carousel_tween.tween_property(cart, "scale", target_scale, CAROUSEL_SLIDE_S)
+			_carousel_tween.tween_property(cart, "modulate", target_mod, CAROUSEL_SLIDE_S)
+		else:
+			cart.position = target_pos
+			cart.scale = target_scale
+			cart.modulate = target_mod
+			cart.visible = true
+	if not animate:
+		_carousel_sliding = false
+
+
+func _on_carousel_tween_finished() -> void:
+	_carousel_sliding = false
+	_carousel_tween = null
+
+
+## Snap any running slide to its end state. The suite drives this
+## between input legs (it never pumps real time); production calls
+## it when the Mode phase closes mid-slide.
+func _carousel_settle() -> void:
+	if _carousel_tween != null and _carousel_tween.is_valid():
+		_carousel_tween.kill()
+	_carousel_tween = null
+	_layout_carousel(false)
+
+
+func _carousel_page(dir: int) -> void:
+	if _carousel_sliding:
+		return
+	if not %ModePhase.visible:
+		return
+	_carousel_index = wrapi(_carousel_index + dir, 0, CAROUSEL_MODES.size())
+	AudioManager.sfx("ui_slide")
+	_layout_carousel(true)
+
+
+func _on_carousel_gui_input(event: InputEvent) -> void:
+	if event.is_action_pressed("ui_right"):
+		_carousel_page(1)
+		(%CarouselStage as Control).accept_event()
+	elif event.is_action_pressed("ui_left"):
+		_carousel_page(-1)
+		(%CarouselStage as Control).accept_event()
+	elif event.is_action_pressed("ui_accept"):
+		_carousel_activate_center()
+		(%CarouselStage as Control).accept_event()
+
+
+func _on_carousel_stage_resized() -> void:
+	if (%CarouselStage as Control).size.x > 0.0 and not _carousel_sliding:
+		_layout_carousel(false)
+
+
+func _on_cart_pressed(idx: int) -> void:
+	var rel := _carousel_rel(idx)
+	if rel == 0:
+		_carousel_activate_center()
+	elif rel == 1 or rel == 2:
+		_carousel_page(1)
+	elif rel == -1:
+		_carousel_page(-1)
+
+
+func _carousel_activate_center() -> void:
+	var mode: Dictionary = CAROUSEL_MODES[_carousel_index]
+	if not bool(mode["live"]):
+		return
+	var cart := _carousel_carts[_carousel_index] as Button
+	if cart.disabled:
+		return
+	match String(mode["id"]):
+		"solo":
+			_on_solo_pressed()
+		"multi":
+			_on_multi_pressed()
+		"warlord":
+			# Issue #314/#315: the Warlord cart enters the standard
+			# Host flow with the mode pre-set to warlord — the
+			# Factions tab (per-slot Human/AI/Open) is tab 4 there.
+			NetworkManager.host_mode = "warlord"
+			AudioManager.sfx("ui_click")
+			_refresh_multi_ui()
+			_build_host_tabs()
+			_show_phase("HostPhase")
 
 
 # --- Daily phase (issue #9 Phase 1 + Phase 2 echo toggle) ---
@@ -3690,6 +4047,11 @@ func _apply_to_buttons(node: Node, normal: StyleBoxTexture, hover: StyleBoxTextu
 	for child in node.get_children():
 		if child is Button:
 			var b := child as Button
+			# Issue #314: carousel carts and page arrows carry their
+			# own cartridge styling — the shared button pass skips them.
+			if b.has_meta("carousel_cart") or b.has_meta("carousel_arrow"):
+				_apply_to_buttons(child, normal, hover, pressed)
+				continue
 			b.add_theme_stylebox_override("normal", normal)
 			b.add_theme_stylebox_override("hover", hover)
 			b.add_theme_stylebox_override("pressed", pressed)
