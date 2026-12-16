@@ -449,6 +449,36 @@ func _build_bounty_tracker() -> void:
 	add_child(_bounty_tracker)
 
 
+## Carried item C: the potion slot's key hint is DERIVED from
+## the potion action's live binding, never a typed-in literal
+## (the bracketed-H caption it replaces would lie the day the
+## binding moves).
+## House pattern (the Phase 5 _ability_alt_key_label shape):
+## read the action's bound key events first; the PromptText
+## token is the fallback when no key event is bound.
+func _potion_key_label() -> String:
+	for ev in InputMap.action_get_events("potion"):
+		if ev is InputEventKey:
+			var k := ev as InputEventKey
+			var code := k.physical_keycode if k.physical_keycode != 0 else k.keycode
+			if code != 0:
+				return OS.get_keycode_string(code)
+	return PromptText.label("potion", 0)
+
+
+## The bracketed caption form the slot has always shown.
+func _potion_key_hint_text() -> String:
+	return "[%s]" % _potion_key_label()
+
+
+## Re-derive the hint caption. Called at build and from
+## refresh_potion_slot() — the slot's rebuild cadence — so a
+## runtime rebind is followed, not just a project.godot edit.
+func _refresh_potion_key_hint() -> void:
+	if _potion_key_hint_label != null:
+		_potion_key_hint_label.text = _potion_key_hint_text()
+
+
 ## Potion quick-slot (Jesse's feature): small slot left of the ability bar.
 ## Activating the slot cycles the equipped potion type (only types in
 ## inventory). H drinks via Player.use_item(). Code-built for
@@ -479,16 +509,17 @@ func _build_potion_slot() -> void:
 	_potion_count_label.add_theme_constant_override("outline_size", 3)
 	_potion_count_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_potion_button.add_child(_potion_count_label)
-	# Key hint label (top-left).
-	var key_hint := Label.new()
-	key_hint.text = "[H]"
-	key_hint.set_anchors_preset(Control.PRESET_TOP_LEFT)
-	key_hint.offset_left = 4.0
-	key_hint.offset_top = 2.0
-	key_hint.add_theme_font_size_override("font_size", 11)
-	key_hint.add_theme_color_override("font_color", Color(0.8, 0.8, 0.8))
-	key_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_potion_button.add_child(key_hint)
+	# Key hint label (top-left): the derived caption (carried
+	# item C), kept as a member so refresh can re-derive it.
+	_potion_key_hint_label = Label.new()
+	_potion_key_hint_label.text = _potion_key_hint_text()
+	_potion_key_hint_label.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_potion_key_hint_label.offset_left = 4.0
+	_potion_key_hint_label.offset_top = 2.0
+	_potion_key_hint_label.add_theme_font_size_override("font_size", 11)
+	_potion_key_hint_label.add_theme_color_override("font_color", Color(0.8, 0.8, 0.8))
+	_potion_key_hint_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_potion_button.add_child(_potion_key_hint_label)
 	add_child(_potion_button)
 	refresh_potion_slot()
 
@@ -498,6 +529,10 @@ func _build_potion_slot() -> void:
 func refresh_potion_slot() -> void:
 	if _potion_button == null:
 		return
+	# Carried item C: the hint follows the live binding on the
+	# slot's rebuild cadence, independent of player/inventory
+	# state below.
+	_refresh_potion_key_hint()
 	if _potion_player == null or not is_instance_valid(_potion_player):
 		# Issue #77: the player joins group "players" (plural); prefer the
 		# setup() player and only fall back to the group lookup.
@@ -1452,6 +1487,7 @@ const POTION_NAMES := {
 var _potion_idx := 0
 var _potion_button: Button = null
 var _potion_count_label: Label = null
+var _potion_key_hint_label: Label = null
 var _potion_player: Player = null
 var _bounty_tick := 0.0
 ## Issue #19: tracks Warlord theme state to refresh the ability bar

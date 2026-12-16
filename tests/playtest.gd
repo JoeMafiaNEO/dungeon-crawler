@@ -369,6 +369,7 @@ func _run() -> void:
 	_test_rts_conventions_cm4()
 	_test_low_cluster_cm5()
 	_test_steam_verbs_cb()
+	_test_potion_hint_cc()
 	_print_results()
 	quit()
 
@@ -50168,3 +50169,116 @@ func _test_steam_verbs_cb() -> void:
 	current_scene = saved_scene
 	holder.free()
 	print("[Playtest] Steam Input new verbs (carried item B) done.")
+
+
+## Carried item C: the potion slot's key hint follows the
+## potion action's ACTUAL binding. Venue (the CM1-CM5 lesson):
+## a real HUD fixture driven through the slot's own build /
+## refresh functions — no viewport input dispatch, which
+## leaked fixtures eat in the full-suite tree. Every InputMap
+## mutation below restores exactly (sorted fingerprint before
+## and after), and each mutation block restores before the
+## next begins.
+func _test_potion_hint_cc() -> void:
+	print("[Playtest] Potion key hint (carried item C)...")
+	var PT = load("res://scripts/ui/prompt_text.gd")
+	# --- The binding record (#196 doctrine): expectations are
+	# built from the ACTUAL bound events, never from memory.
+	var orig_key: InputEventKey = null
+	for ev in InputMap.action_get_events("potion"):
+		if ev is InputEventKey:
+			orig_key = ev as InputEventKey
+			break
+	_assert(orig_key != null,
+		"cc: the potion action carries a keyboard binding to derive from")
+	var fp := func() -> String:
+		var parts: Array = []
+		for ev in InputMap.action_get_events("potion"):
+			if ev is InputEventKey:
+				var k := ev as InputEventKey
+				parts.append("key:%d:%d" % [k.physical_keycode, k.keycode])
+			elif ev is InputEventJoypadButton:
+				parts.append("btn:%d" % (ev as InputEventJoypadButton).button_index)
+			elif ev is InputEventMouseButton:
+				parts.append("mb:%d" % (ev as InputEventMouseButton).button_index)
+			else:
+				parts.append("other:%s" % ev.get_class())
+		parts.sort()
+		var s := ""
+		for p in parts:
+			s += str(p) + ","
+		return s
+	var fp_before: String = fp.call()
+	var expected := ""
+	if orig_key != null:
+		var code := orig_key.physical_keycode if orig_key.physical_keycode != 0 else orig_key.keycode
+		expected = "[%s]" % OS.get_keycode_string(code)
+	_assert(expected == "[H]",
+		"cc: the shipped potion binding is H (the record the old literal happened to match)")
+	# --- Fixture: a real HUD; its _ready builds the slot.
+	var holder := Node.new()
+	root.add_child(holder)
+	var hud = load("res://scenes/ui/hud.tscn").instantiate()
+	holder.add_child(hud)
+	var btn = hud.get("_potion_button")
+	_assert(btn != null, "cc: the potion slot builds on a real HUD")
+	var hint_label: Label = null
+	if btn != null:
+		for ch in btn.get_children():
+			if ch is Label and ch != hud.get("_potion_count_label"):
+				hint_label = ch
+	_assert(hint_label != null,
+		"cc: the slot carries a key hint label (found structurally among the slot's children)")
+	var has_api: bool = hud.has_method("_potion_key_hint_text") \
+		and hud.get("_potion_key_hint_label") != null
+	_assert(has_api,
+		"cc: the hint label is a kept member with a derivation function (not a build-time literal)")
+	_assert(hud.get("_potion_key_hint_label") == hint_label,
+		"cc: the kept member is the label the slot actually shows")
+	_assert(hint_label != null and hint_label.text == expected,
+		"cc: the built hint equals the caption derived from the actual binding")
+	_assert(has_api and str(hud.call("_potion_key_hint_text")) == expected,
+		"cc: the derivation itself renders the bound key in bracket form")
+	# --- Fallback: with NO key bound, the derivation falls back
+	# to the PromptText token rather than rendering a blank.
+	if orig_key != null:
+		InputMap.action_erase_event("potion", orig_key)
+		hud.call("refresh_potion_slot")
+		var token_text := "[%s]" % str(PT.call("label", "potion", 0))
+		_assert(hint_label != null and hint_label.text == token_text,
+			"cc: with no key bound, the refreshed hint falls back to the {potion} token")
+		_assert(has_api and str(hud.call("_potion_key_hint_text")) == token_text,
+			"cc: the derivation's fallback is the PromptText token label")
+		InputMap.action_add_event("potion", orig_key)
+		hud.call("refresh_potion_slot")
+		_assert(hint_label != null and hint_label.text == expected,
+			"cc: restoring the key restores the derived hint")
+	# --- THE change-sensitive pin (the commission's named
+	# requirement): move the binding H -> J and the hint must
+	# follow through the slot's own refresh; restore and it
+	# must come back.
+	if orig_key != null:
+		InputMap.action_erase_event("potion", orig_key)
+		var j_ev := InputEventKey.new()
+		j_ev.physical_keycode = KEY_J
+		InputMap.action_add_event("potion", j_ev)
+		hud.call("refresh_potion_slot")
+		_assert(hint_label != null and hint_label.text == "[J]",
+			"cc: CHANGE-SENSITIVE — after H -> J, the refreshed hint reads [J]")
+		_assert(has_api and str(hud.call("_potion_key_hint_text")) == "[J]",
+			"cc: CHANGE-SENSITIVE — the derivation reads the moved binding")
+		InputMap.action_erase_event("potion", j_ev)
+		InputMap.action_add_event("potion", orig_key)
+		hud.call("refresh_potion_slot")
+		_assert(hint_label != null and hint_label.text == expected,
+			"cc: restoring H restores the [H] hint")
+	_assert(fp.call() == fp_before,
+		"cc: the potion binding fingerprint is restored exactly after all mutations")
+	# --- Static: the literal is gone from the source.
+	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
+	_assert(not hsrc.contains("\"[H]\""),
+		"cc: hud.gd carries no typed-in \"[H]\" literal anymore")
+	_assert(hsrc.contains("func _potion_key_hint_text"),
+		"cc: hud.gd derives the hint via _potion_key_hint_text")
+	holder.free()
+	print("[Playtest] Potion key hint (carried item C) done.")
