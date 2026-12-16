@@ -55,6 +55,11 @@ var _pending := false
 ## Issue #255: the last Refresh press's outcome, held
 ## in the status line until the next chart action.
 var _refresh_note := ""
+## Item A (Jesse's carried-items commission): the pad
+## node cursor — the key of the node the canvas cursor
+## highlights while the canvas holds focus. "" until the
+## cursor first rests (see cursor_default).
+var _cursor_key := ""
 
 
 ## Opens the chart over the current scene (or focuses the
@@ -66,8 +71,10 @@ static func open_chart(face: String, station_key: String) -> void:
 	for n in tree.get_nodes_in_group("train_chart"):
 		if is_instance_valid(n):
 			# Fix-all-12 item #2: re-seed the chart's pad focus
-			# story (the chart root is FOCUS_NONE, so the old
-			# grab_focus on it could never seed anything).
+			# story (grab_focus on the old FOCUS_NONE root could
+			# never seed anything). Item A: the root is focusable
+			# now — it is the chain's canvas member — but the
+			# seed still targets Close, never the canvas.
 			(n as Control).call("_apply_focus")
 			return
 	var layer := CanvasLayer.new()
@@ -151,6 +158,64 @@ static func ride_time_text(length_m: float) -> String:
 	return "%d:%02d" % [secs / 60, secs % 60]
 
 
+## Item A: the pad cursor's spatial step — the Deep Tree
+## choose_neighbor shape (its spec 6.2): among the nodes
+## lying in the input direction's cone (dot > 0.35), the
+## winner is the one whose direction best matches; ties
+## break by distance, then by key (candidates are visited
+## in sorted key order), so the walk is deterministic.
+## Returns from_key when nothing lies in the cone.
+static func cursor_neighbor(nodes: Dictionary,
+		from_key: String, dir: Vector2) -> String:
+	if not nodes.has(from_key) or dir.length() < 0.01:
+		return from_key
+	var origin: Vector2 = nodes[from_key]
+	var best := from_key
+	var best_score := 0.35
+	var keys := nodes.keys()
+	keys.sort()
+	for k in keys:
+		var key := String(k)
+		if key == from_key:
+			continue
+		var delta: Vector2 = nodes[key] - origin
+		if delta.length() < 1.0:
+			continue
+		var score := dir.normalized().dot(
+			delta.normalized())
+		if score > best_score + 0.0001 \
+				or (is_equal_approx(score, best_score)
+					and best != from_key
+					and delta.length() < (nodes[best]
+						as Vector2).distance_to(origin)):
+			best = key
+			best_score = score
+	return best
+
+
+## Item A: the cursor's resting node — the plottable node
+## nearest the train's node (the origin itself is never
+## plotted), ties broken by key. "" when no node is
+## plottable.
+static func cursor_default(nodes: Dictionary,
+		at_key: String) -> String:
+	var origin: Vector2 = nodes.get(at_key, Vector2.ZERO)
+	var best := ""
+	var best_d := INF
+	var keys := nodes.keys()
+	keys.sort()
+	for k in keys:
+		var key := String(k)
+		if key == at_key:
+			continue
+		var d := (nodes[key] as Vector2).distance_to(
+			origin)
+		if d < best_d - 0.001:
+			best_d = d
+			best = key
+	return best
+
+
 func _ready() -> void:
 	# Anchors AND offsets (the Deep Tree canvas's lesson):
 	# anchors alone leave a code-built root control at
@@ -158,6 +223,13 @@ func _ready() -> void:
 	set_anchors_preset(PRESET_FULL_RECT)
 	set_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter = MOUSE_FILTER_STOP
+	# Item A: the canvas itself is a focusable member of
+	# its own FocusChain — the pad/keyboard user walks the
+	# chain onto the canvas and plots nodes from there (see
+	# _gui_input). The seed still targets Close (the
+	# non-destructive primary); the canvas is a destination
+	# in the walk, never the opening focus.
+	focus_mode = Control.FOCUS_ALL
 	_build_chrome()
 	_apply_focus()
 	# Deferred so the full-rect layout has run before the
@@ -272,6 +344,10 @@ func _close() -> void:
 ## live in-surface focus, so re-applying on every refresh also
 ## covers the #156 disable-under-focus case (a refresh disabling
 ## the focused button re-seeds instead of stranding focus).
+## Item A: the canvas root collects as the chain's first member
+## (tree order); the seed still targets Close, and a live canvas
+## focus — a user mid-plotting — is an in-surface focus, so a
+## refresh after a plot never steals it back to the chrome row.
 func _apply_focus() -> void:
 	FocusChain.apply(self, _close_btn)
 
@@ -489,6 +565,14 @@ func _update_chrome() -> void:
 	if draft.is_empty():
 		_estimate_lbl.text = "Tap a node to plot a course" \
 			if not moving else "Riding the plotted course"
+		# Item A: while the canvas holds focus, the line
+		# names the cursor verbs instead (family-following,
+		# the CM5 mode-hint shape).
+		if has_focus() and not moving:
+			_estimate_lbl.text = ("D-Pad / stick: move marker"
+				+ " · A: plot node") if InputSource.is_pad() \
+				else ("Arrows: move marker"
+					+ " · Enter: plot node")
 	else:
 		var hb: Dictionary = Dungeon.home_building()
 		var hc := Vector2((hb["origin"] as Vector3).x,
@@ -588,7 +672,72 @@ func _zoom_at(screen: Vector2, factor: float) -> void:
 	queue_redraw()
 
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_FOCUS_ENTER:
+		_ensure_cursor()
+		queue_redraw()
+		_refresh_estimate_hint()
+	elif what == NOTIFICATION_FOCUS_EXIT:
+		queue_redraw()
+		_refresh_estimate_hint()
+
+
+## The estimate line's focus-dependent half ONLY (item A):
+## while the canvas holds focus and no course is plotted,
+## the line names the cursor verbs; on focus exit it
+## reverts to the tap line. Deliberately label-only — a
+## focus notification must never rewrite button state
+## (that is _update_chrome's job, on refresh cadence).
+func _refresh_estimate_hint() -> void:
+	if not is_instance_valid(_estimate_lbl):
+		return
+	if _moving() or not Dungeon.train_draft.is_empty():
+		return
+	if has_focus():
+		_estimate_lbl.text = ("D-Pad / stick: move marker"
+			+ " · A: plot node") if InputSource.is_pad() \
+			else ("Arrows: move marker"
+				+ " · Enter: plot node")
+	else:
+		_estimate_lbl.text = "Tap a node to plot a course"
+
+
 func _gui_input(event: InputEvent) -> void:
+	# Item A: while the canvas itself holds focus (it is a
+	# member of its own FocusChain), the directional verbs
+	# walk the node cursor and ui_accept plots the
+	# highlighted node. These events are delivered to the
+	# focused control's _gui_input FIRST and accept_event()
+	# keeps them from the viewport's focus-navigation
+	# fallback, so the cursor and the chrome row can never
+	# double-fire — the two failure shapes the Phase 2
+	# record named for a poll (inert: the GUI path consumes
+	# the verbs before any poll) and for an _input handler
+	# (double-fire: it runs before the GUI path). What is
+	# NOT accepted here matters just as much: ui_focus_next
+	# / ui_focus_prev still traverse the chain out of the
+	# canvas to the chrome row, and ui_cancel still reaches
+	# _unhandled_input and closes.
+	if has_focus() and (event is InputEventKey
+			or event is InputEventJoypadButton
+			or event is InputEventJoypadMotion):
+		if event.is_action_pressed("ui_accept"):
+			_cursor_toggle()
+			accept_event()
+			return
+		var dir := Vector2.ZERO
+		if event.is_action_pressed("ui_right"):
+			dir = Vector2.RIGHT
+		elif event.is_action_pressed("ui_left"):
+			dir = Vector2.LEFT
+		elif event.is_action_pressed("ui_down"):
+			dir = Vector2.DOWN
+		elif event.is_action_pressed("ui_up"):
+			dir = Vector2.UP
+		if dir != Vector2.ZERO:
+			_cursor_step(dir)
+			accept_event()
+			return
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_WHEEL_UP \
@@ -632,12 +781,56 @@ func _tap(screen: Vector2) -> void:
 		if d < best_d:
 			best_d = d
 			best = String(k)
-	if best == "" or best == String(
+	_plot_toggle(best)
+
+
+## The one plotting core, shared by the mouse tap and the
+## pad cursor (item A): toggles a node in the draft. The
+## origin is implicit, never plotted.
+func _plot_toggle(key: String) -> void:
+	if key == "" or key == String(
 			Dungeon.train_state.get("at", "")):
-		return  # The origin is implicit, never plotted.
+		return
 	NetworkManager.train_publish_draft(
-		draft_toggle(Dungeon.train_draft, best))
+		draft_toggle(Dungeon.train_draft, key))
 	_refresh(false)
+
+
+## --- Item A: the pad node cursor ---
+
+## Rest the cursor on a valid node: the current key while
+## it still names a node, else the default (nearest
+## plottable node to the train's node).
+func _ensure_cursor() -> void:
+	var nodes: Dictionary = _model()["nodes"]
+	if _cursor_key == "" or not nodes.has(_cursor_key):
+		_cursor_key = cursor_default(nodes, String(
+			Dungeon.train_state.get("at", "home")))
+
+
+func _cursor_step(dir: Vector2) -> void:
+	_ensure_cursor()
+	if _cursor_key == "":
+		return
+	var nodes: Dictionary = _model()["nodes"]
+	var next := cursor_neighbor(nodes, _cursor_key, dir)
+	if next != _cursor_key:
+		_cursor_key = next
+		queue_redraw()
+
+
+## Plot/unplot the highlighted node — the same effect as
+## a mouse tap on it, through the shared core. Inert
+## while the train moves (view-only, the tap's rule; the
+## tap plots during the plotting state, so the cursor
+## does too — parity, not a stricter pad gate).
+func _cursor_toggle() -> void:
+	if _moving():
+		return
+	_ensure_cursor()
+	if _cursor_key == "":
+		return
+	_plot_toggle(_cursor_key)
 
 
 func _draw() -> void:
@@ -722,6 +915,17 @@ func _draw() -> void:
 		draw_string(font, sp + Vector2(-34, r + 16),
 			label, HORIZONTAL_ALIGNMENT_LEFT, 140, 13,
 			Color(0.88, 0.90, 0.96))
+	# Item A: the pad cursor ring — drawn only while the
+	# canvas holds focus, in a hue no other chart element
+	# uses (gold = home/plotted, green = the train's node),
+	# so it can never be misread as a plot state.
+	if has_focus() and _cursor_key != "" \
+			and nodes.has(_cursor_key):
+		var csp := _to_screen(nodes[_cursor_key])
+		draw_arc(csp, 15.0, 0, TAU, 40,
+			Color(0.55, 0.95, 1.0), 2.5)
+		draw_arc(csp, 19.0, 0, TAU, 40,
+			Color(0.55, 0.95, 1.0, 0.45), 1.5)
 	# Train marker.
 	var train: Dictionary = m["train"]
 	var tp := Vector2.ZERO

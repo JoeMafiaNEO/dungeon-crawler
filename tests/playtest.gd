@@ -364,6 +364,7 @@ func _run() -> void:
 	_test_radial_labels_316()
 	_test_warlord_pause_pad_cm1()
 	_test_train_chart_pad_cm2()
+	_test_train_chart_cursor_ca()
 	_test_steam_menu_set_cm3()
 	_test_rts_conventions_cm4()
 	_test_low_cluster_cm5()
@@ -48548,8 +48549,13 @@ func _test_train_chart_pad_cm2() -> void:
 	_assert(close_btn != null and root.gui_get_focus_owner() == close_btn,
 		"CM2: opening seeds focus to Close (the non-destructive primary)")
 	var chain: Array = FC.collect(chart)
-	_assert(chain.size() == 5 and chain.has(confirm_btn) and chain.has(close_btn),
-		"CM2: the focus chain holds all five chrome buttons incl. Confirm + Close")
+	# Item A deliberate pin update: the canvas itself joined
+	# the chain as its first member (the pad node cursor) —
+	# the five chrome buttons all remain, Confirm + Close
+	# incl.; the seed below still targets Close.
+	_assert(chain.size() == 6 and chain[0] == chart
+		and chain.has(confirm_btn) and chain.has(close_btn),
+		"CM2: the focus chain holds the canvas + all five chrome buttons incl. Confirm + Close")
 	var push_accept := func() -> void:
 		for pr in [true, false]:
 			var ev := InputEventAction.new()
@@ -48627,6 +48633,294 @@ func _test_train_chart_pad_cm2() -> void:
 	D.set("train_state", saved_tstate)
 	D.set("train_draft", saved_draft)
 	print("[Playtest] Train chart pad trap (fix-all-12 item #2) done.")
+
+
+## Carried item A (Jesse's commission): the pad node-plotting
+## cursor for the train chart. The canvas root is a focusable
+## member of its own FocusChain; while it holds focus, its
+## _gui_input accepts the directional verbs (spatial cursor
+## walk) and ui_accept (plot/unplot through the same core the
+## mouse tap uses) — accepted events never fall through to
+## focus navigation, so cursor and chrome cannot double-fire;
+## ui_focus_next still traverses OUT of the canvas, the seed
+## still targets Close, and ui_cancel still closes. Venue:
+## handler-level injection into the chart's own _gui_input
+## (the CM1–CM5 doctrine — viewport dispatch is eaten by
+## leaked fixtures in the full-suite tree); the traversal pin
+## uses the real GUI path with CM2's bounded re-drive.
+func _test_train_chart_cursor_ca() -> void:
+	print("[Playtest] Train chart pad cursor (carried item A)...")
+	# -- Bound-event pins (#196 doctrine): the ACTUAL bound
+	# events for the verbs the cursor consumes, read from the
+	# InputMap; the synthetic events below are built FROM
+	# these values, never from literals alone.
+	var accept_pad := -1
+	var right_pad := -1
+	var down_pad := -1
+	var left_pad := -1
+	var up_pad := -1
+	var tab_key: InputEventKey = null
+	for ev in InputMap.action_get_events("ui_accept"):
+		if ev is InputEventJoypadButton:
+			accept_pad = int((ev
+				as InputEventJoypadButton).button_index)
+	for ev in InputMap.action_get_events("ui_right"):
+		if ev is InputEventJoypadButton:
+			right_pad = int((ev
+				as InputEventJoypadButton).button_index)
+	for ev in InputMap.action_get_events("ui_down"):
+		if ev is InputEventJoypadButton:
+			down_pad = int((ev
+				as InputEventJoypadButton).button_index)
+	for ev in InputMap.action_get_events("ui_left"):
+		if ev is InputEventJoypadButton:
+			left_pad = int((ev
+				as InputEventJoypadButton).button_index)
+	for ev in InputMap.action_get_events("ui_up"):
+		if ev is InputEventJoypadButton:
+			up_pad = int((ev
+				as InputEventJoypadButton).button_index)
+	for ev in InputMap.action_get_events("ui_focus_next"):
+		if ev is InputEventKey and tab_key == null:
+			tab_key = ev as InputEventKey
+	_assert(accept_pad == JOY_BUTTON_A,
+		"CA: ui_accept binds joypad A (value read from InputMap)")
+	_assert(right_pad == JOY_BUTTON_DPAD_RIGHT,
+		"CA: ui_right binds joypad D-pad right (value read from InputMap)")
+	_assert(down_pad == JOY_BUTTON_DPAD_DOWN,
+		"CA: ui_down binds joypad D-pad down (value read from InputMap)")
+	_assert(left_pad == JOY_BUTTON_DPAD_LEFT,
+		"CA: ui_left binds joypad D-pad left (value read from InputMap)")
+	_assert(up_pad == JOY_BUTTON_DPAD_UP,
+		"CA: ui_up binds joypad D-pad up (value read from InputMap)")
+	_assert(tab_key != null and tab_key.keycode == KEY_TAB,
+		"CA: ui_focus_next binds the Tab key (value read from InputMap)")
+	var FC: GDScript = load("res://scripts/ui/focus_chain.gd")
+	var TN: GDScript = load("res://scripts/world/train_network.gd")
+	var WG: GDScript = load("res://scripts/world/world_gen.gd")
+	var D = load("res://scripts/dungeon/dungeon.gd")
+	# -- Pure cursor statics against a synthetic node map
+	# (guarded so the red-before run fails clean instead of
+	# aborting on the absent functions).
+	_assert(_chart_has_cursor_statics(),
+		"CA: the chart carries the cursor statics")
+	if _chart_has_cursor_statics():
+		var ChartS: GDScript = load(
+			"res://scripts/ui/train_chart.gd")
+		var pn := {"home": Vector2(0, 0),
+			"east": Vector2(100, 0), "west": Vector2(-100, 0),
+			"north": Vector2(0, -100), "far": Vector2(300, 10),
+			"diag": Vector2(60, -60)}
+		_assert(ChartS.cursor_neighbor(pn, "home",
+			Vector2.RIGHT) == "east",
+			"CA: cursor step right picks the node in the cone (east)")
+		_assert(ChartS.cursor_neighbor(pn, "home",
+			Vector2.LEFT) == "west",
+			"CA: cursor step left picks west")
+		_assert(ChartS.cursor_neighbor(pn, "home",
+			Vector2.UP) == "north",
+			"CA: cursor step up picks north (best cone match wins over the diagonal)")
+		_assert(ChartS.cursor_neighbor(pn, "home",
+			Vector2.DOWN) == "home",
+			"CA: cursor step into an empty cone stays put")
+		_assert(ChartS.cursor_neighbor(pn, "east",
+			Vector2.LEFT) == "home",
+			"CA: equal cone scores break by distance (home before west)")
+		_assert(ChartS.cursor_default(pn, "home") == "diag",
+			"CA: the cursor rests on the nearest plottable node (diag)")
+		_assert(ChartS.cursor_default(pn, "east") == "diag",
+			"CA: the resting node is measured from the train's node")
+		_assert(ChartS.cursor_default(
+			{"home": Vector2.ZERO}, "home") == "",
+			"CA: no plottable node -> no cursor")
+	# -- Dungeon fixture (the #254/CM2 shape).
+	var saved_anchor: Dictionary = (D.get("home_anchor")
+		as Dictionary).duplicate(true)
+	var saved_cities: Array = (D.get("act2_train_cities")
+		as Array).duplicate()
+	var saved_tstate: Dictionary = (D.get("train_state")
+		as Dictionary).duplicate(true)
+	var saved_draft: Array = (D.get("train_draft")
+		as Array).duplicate()
+	D.set("home_anchor", D.compute_home_anchor(96.0))
+	var hb: Dictionary = D.home_building()
+	var center := Vector2((hb["origin"] as Vector3).x,
+		(hb["origin"] as Vector3).z)
+	D.set("act2_train_cities", TN.initial_ring(WG.WORLD_SEED, center))
+	D.set("train_state", {"status": "idle", "at": "home"})
+	D.set("train_draft", [])
+	# Prime the derivation bundle — what the chart's
+	# _process pump does over frames in production — so
+	# _refresh takes its full path in this synchronous
+	# venue instead of parking in the plotting state.
+	# Two stages, both pumped with real yields (10 ms:
+	# on this VM a tighter spin starves the worker
+	# thread): first drain any derivation a neighbouring
+	# section left in flight (CM2's chart kicks one),
+	# then publish this fixture's own bundle.
+	var hs := Vector2((hb["doorstep"] as Vector3).x,
+		(hb["doorstep"] as Vector3).z)
+	var prime_guard := 0
+	while TN.bundle_pending() and prime_guard < 3000:
+		TN.pump_bundle()
+		OS.delay_msec(10)
+		prime_guard += 1
+	TN.request_bundle(WG.WORLD_SEED,
+		D.get("act2_train_cities"), center, hs)
+	prime_guard = 0
+	while not TN.bundle_ready(WG.WORLD_SEED,
+			D.get("act2_train_cities"), center, hs) \
+			and prime_guard < 3000:
+		TN.pump_bundle()
+		OS.delay_msec(10)
+		prime_guard += 1
+	_assert(TN.bundle_ready(WG.WORLD_SEED,
+		D.get("act2_train_cities"), center, hs),
+		"CA: the fixture's network bundle is published")
+	for n in get_nodes_in_group("train_chart"):
+		(n as Node).free()
+	var holder := Node3D.new()
+	holder.name = "ChartCAHolder"
+	root.add_child(holder)
+	var saved_scene := current_scene
+	current_scene = holder
+	var ChartRes = load("res://scripts/ui/train_chart.gd")
+	ChartRes.open_chart("car", "")
+	var chart_nodes := get_nodes_in_group("train_chart")
+	_assert(chart_nodes.size() == 1,
+		"CA: the real chart opened over the holder scene")
+	var chart: Control = chart_nodes[0]
+	var close_btn: Button = chart.get("_close_btn")
+	var confirm_btn: Button = chart.get("_confirm_btn")
+	# -- Focus story: canvas in the chain, seed still Close.
+	_assert(chart.focus_mode == Control.FOCUS_ALL,
+		"CA: the canvas root is focusable (the chain's canvas member)")
+	var chain: Array = FC.collect(chart)
+	_assert(chain.size() == 6 and chain[0] == chart,
+		"CA: the focus chain opens with the canvas, chrome row chained behind it")
+	_assert(root.gui_get_focus_owner() == close_btn,
+		"CA: opening still seeds focus to Close, never the canvas")
+	# -- The cursor rests on the default node at focus entry.
+	var nodes: Dictionary = (chart.call("_model")
+		as Dictionary)["nodes"]
+	var rest_key := ""
+	if _chart_has_cursor_statics():
+		rest_key = String(ChartRes.cursor_default(
+			nodes, "home"))
+	chart.grab_focus()
+	_assert(root.gui_get_focus_owner() == chart,
+		"CA: the canvas can hold focus")
+	_assert(str(chart.get("_cursor_key")) == rest_key
+		and rest_key != "" and rest_key != "home",
+		"CA: at focus entry the cursor rests on the nearest plottable node")
+	# -- Directional walk through the chart's own _gui_input,
+	# events built from the InputMap's bound values.
+	var pad_btn := func(idx: int) -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx
+		e.pressed = true
+		return e
+	var start_key := str(chart.get("_cursor_key"))
+	# The walk drives the first direction (fixed order)
+	# whose cone holds another node, with the button the
+	# InputMap actually binds to that direction's action.
+	var walk_dir := Vector2.ZERO
+	var walk_btn := -1
+	if _chart_has_cursor_statics():
+		for pair in [[Vector2.RIGHT, right_pad],
+				[Vector2.DOWN, down_pad],
+				[Vector2.LEFT, left_pad],
+				[Vector2.UP, up_pad]]:
+			if ChartRes.cursor_neighbor(nodes, start_key,
+					pair[0]) != start_key:
+				walk_dir = pair[0]
+				walk_btn = int(pair[1])
+				break
+	if walk_btn >= 0:
+		var expect_key := String(ChartRes.cursor_neighbor(
+			nodes, start_key, walk_dir))
+		chart._gui_input(pad_btn.call(walk_btn))
+		_assert(str(chart.get("_cursor_key")) == expect_key,
+			"CA: a directional verb walks the cursor to the spatial neighbor")
+		_assert(root.gui_get_focus_owner() == chart,
+			"CA: the directional verb is accepted by the canvas - focus does NOT walk the chrome row (no double-fire)")
+	else:
+		_assert(false,
+			"CA: the fixture ring gives the cursor somewhere to walk")
+	# -- ui_accept plots, then unplots (tap-toggle parity).
+	var target := str(chart.get("_cursor_key"))
+	chart._gui_input(pad_btn.call(accept_pad))
+	_assert((D.get("train_draft") as Array).has(target),
+		"CA: ui_accept on the canvas plots the highlighted node")
+	_assert(confirm_btn != null and not confirm_btn.disabled,
+		"CA: Confirm - depart enables on the pad-plotted course, as for a mouse plot")
+	_assert(root.gui_get_focus_owner() == chart,
+		"CA: focus stays on the canvas after plotting (the refresh does not steal it)")
+	chart._gui_input(pad_btn.call(accept_pad))
+	_assert(not (D.get("train_draft") as Array).has(target),
+		"CA: a second ui_accept unplots the node (tap-toggle parity)")
+	# -- Traversal OUT of the canvas through the real GUI path.
+	var push_tab := func() -> void:
+		for pr in [true, false]:
+			var ev := InputEventKey.new()
+			ev.keycode = tab_key.keycode
+			ev.physical_keycode = tab_key.physical_keycode
+			ev.pressed = pr
+			root.push_input(ev)
+	chart.grab_focus()
+	push_tab.call()
+	var owner := root.gui_get_focus_owner()
+	if owner == chart:
+		# Full-suite tree only: the first traversal can be
+		# eaten by a fixture leaked from an earlier section
+		# (the CM2 finding). One bounded re-drive.
+		push_tab.call()
+		owner = root.gui_get_focus_owner()
+	_assert(owner != null and owner != chart
+		and FC.collect(chart).has(owner),
+		"CA: ui_focus_next traverses out of the canvas to the next chain member")
+	# -- Mouse parity: the tap path is unchanged.
+	var tap_key := ""
+	for k in nodes:
+		if String(k) != "home" and String(k) != target:
+			tap_key = String(k)
+			break
+	var sp: Vector2 = chart.call("_to_screen", nodes[tap_key])
+	chart.call("_tap", sp)
+	_assert((D.get("train_draft") as Array).has(tap_key),
+		"CA: the mouse tap still plots its node (path unchanged)")
+	# -- Pad close still closes (the CM2 contract, re-driven
+	# on this section's own chart).
+	var cancel_pad := -1
+	for ev in InputMap.action_get_events("ui_cancel"):
+		if ev is InputEventJoypadButton:
+			cancel_pad = int((ev
+				as InputEventJoypadButton).button_index)
+	var pad_ev := InputEventJoypadButton.new()
+	pad_ev.button_index = cancel_pad
+	pad_ev.pressed = true
+	chart._unhandled_input(pad_ev)
+	_assert(not chart.is_in_group("ui_menu_open"),
+		"CA: ui_cancel (joypad B) still closes the chart")
+	(chart.get_parent() as CanvasLayer).free()
+	# -- Cleanup.
+	root.gui_release_focus()
+	current_scene = saved_scene
+	holder.free()
+	D.set("home_anchor", saved_anchor)
+	D.set("act2_train_cities", saved_cities)
+	D.set("train_state", saved_tstate)
+	D.set("train_draft", saved_draft)
+	print("[Playtest] Train chart pad cursor (carried item A) done.")
+
+
+## Guard for the cursor statics (red-before hygiene): the
+## section asserts their presence instead of aborting on a
+## call to a function the unmodified tree does not have.
+func _chart_has_cursor_statics() -> bool:
+	var s: GDScript = load("res://scripts/ui/train_chart.gd")
+	return s.has_method("cursor_neighbor") \
+		and s.has_method("cursor_default")
 
 
 ## Fake Steam backend for the menu-set section: unique handles per
