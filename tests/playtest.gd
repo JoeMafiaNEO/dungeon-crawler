@@ -365,6 +365,7 @@ func _run() -> void:
 	_test_warlord_pause_pad_cm1()
 	_test_train_chart_pad_cm2()
 	_test_steam_menu_set_cm3()
+	_test_rts_conventions_cm4()
 	_print_results()
 	quit()
 
@@ -48934,3 +48935,266 @@ func _test_steam_menu_set_cm3() -> void:
 	current_scene = saved_scene
 	holder.free()
 	print("[Playtest] Steam Input menu set (fix-all-12 item #3) done.")
+
+
+class _FakeRTSHudCM4:
+	extends Node
+	var build_menu_toggles := 0
+	func toggle_build_menu() -> void:
+		build_menu_toggles += 1
+
+
+## Fix-all-12 Phase 4 — item #4 (movement poll gate parity) and
+## item #5 (RTS key-convention cluster). Venues, per the CM1–CM3
+## lessons: the player poll is driven through the real
+## _physics_process on a real HUD+Player fixture (the #193 shape);
+## the camera's event reads are driven by handler-level injection
+## into the camera's own _input (viewport dispatch is eaten by
+## leaked fixtures in the full-suite tree); the camera's pan POLL
+## is driven by real Input state via parse_input_event +
+## flush_buffered_events, the only synchronous venue that sets
+## is_key_pressed / is_physical_key_pressed. The AZERTY shape is
+## simulated exactly: an event whose physical_keycode is one key
+## position and whose keycode (label) is another — on AZERTY the
+## key LABELED W sits at the physical Z position, and the key at
+## the physical W position is labeled Z.
+func _test_rts_conventions_cm4() -> void:
+	print("[Playtest] Movement-gate parity + RTS key conventions (fix-all-12 items #4/#5)...")
+	# ===== Part A — item #4: movement poll / gameplay_focused parity
+	# -- Bound-event pin (#196 doctrine): the poll consumes the
+	# move_* actions; read move_forward's ACTUAL bound events and
+	# pin the physical-W reliance the drive below exercises.
+	var fwd_phys_w := false
+	for ev in InputMap.action_get_events("move_forward"):
+		if ev is InputEventKey and (ev as InputEventKey).physical_keycode == KEY_W:
+			fwd_phys_w = true
+	_assert(fwd_phys_w, "CM4 #4: move_forward binds physical W (value read from InputMap)")
+	# -- Fixture (the #193 shape): real HUD + real Player.
+	for n in get_nodes_in_group("player"):
+		if is_instance_valid(n):
+			n.free()
+	for n in get_nodes_in_group("train_chart"):
+		if is_instance_valid(n):
+			n.free()
+	var saved_scene_a: Node = current_scene
+	var holder_a := Node3D.new()
+	holder_a.name = "CM4HolderA"
+	root.add_child(holder_a)
+	current_scene = holder_a
+	var hud = load("res://scenes/ui/hud.tscn").instantiate()
+	holder_a.add_child(hud)
+	var p = load("res://scenes/player/player.tscn").instantiate()
+	holder_a.add_child(p)
+	hud.call("setup", p)
+	p.set("hud", hud)
+	var panel_flags := ["is_paused", "inventory_open", "cipher_popup_open",
+		"dest_popup_open", "vendor_open", "dock_vendor_open", "bounty_open"]
+	var set_only := func(flag: String) -> void:
+		for f in panel_flags:
+			hud.set(f, f == flag)
+	var drive := func(flag: String) -> float:
+		set_only.call(flag)
+		p.velocity = Vector3.ZERO
+		Input.action_press("move_forward")
+		p.call("_physics_process", 0.05)
+		Input.action_release("move_forward")
+		return Vector2(p.velocity.x, p.velocity.z).length()
+	var saved_mode_a := Input.mouse_mode
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	p.set("_pad_seen", true)
+	for f in panel_flags:
+		set_only.call(f)
+		_assert(p.has_method("_hud_panels_open") and bool(p.call("_hud_panels_open")),
+			"CM4 #4: the shared census reports %s open" % f)
+		_assert(not p.gameplay_focused(),
+			"CM4 #4: gameplay_focused() excludes %s (parity control)" % f)
+		_assert(drive.call(f) < 0.01,
+			"CM4 #4: movement poll locked behind %s" % f)
+	# The session-lost dialog is a node state, not a bool flag.
+	set_only.call("")
+	var dlg := ConfirmationDialog.new()
+	hud.set("_session_lost_dialog", dlg)
+	_assert(p.has_method("_hud_panels_open") and bool(p.call("_hud_panels_open")),
+		"CM4 #4: the shared census reports the session-lost dialog open")
+	_assert(not p.gameplay_focused(),
+		"CM4 #4: gameplay_focused() excludes the session-lost dialog (parity control)")
+	p.velocity = Vector3.ZERO
+	Input.action_press("move_forward")
+	p.call("_physics_process", 0.05)
+	Input.action_release("move_forward")
+	_assert(Vector2(p.velocity.x, p.velocity.z).length() < 0.01,
+		"CM4 #4: movement poll locked behind the session-lost dialog")
+	hud.set("_session_lost_dialog", null)
+	dlg.free()
+	# Control: nothing open — both readers agree movement is live.
+	set_only.call("")
+	_assert(p.has_method("_hud_panels_open") and not bool(p.call("_hud_panels_open")),
+		"CM4 #4: the shared census reports no panel open (control)")
+	_assert(p.gameplay_focused(),
+		"CM4 #4: gameplay_focused() true with no panel open (control)")
+	_assert(drive.call("") > 1.0,
+		"CM4 #4: movement poll live with no panel open (control)")
+	p.set("_pad_seen", false)
+	Input.mouse_mode = saved_mode_a
+	current_scene = saved_scene_a
+	holder_a.free()
+	# ===== Part B — item #5: rts_camera key conventions
+	# -- Bound-event pin (#196 doctrine): the FPS path's build_menu
+	# action binds physical B; the camera's command-view read now
+	# follows the same physical convention.
+	var bm_phys_b := false
+	for ev in InputMap.action_get_events("build_menu"):
+		if ev is InputEventKey and (ev as InputEventKey).physical_keycode == KEY_B:
+			bm_phys_b = true
+	_assert(bm_phys_b, "CM4 #5: build_menu binds physical B (value read from InputMap)")
+	# -- Fixture (the #296 shape): stub manager + stub RTS HUD +
+	# a standalone camera (standalone toggle avoids FPS-player
+	# side effects when Tab fires).
+	for g in ["rts_units", "rts_buildings", "rts_resources"]:
+		for n in get_nodes_in_group(g):
+			if is_instance_valid(n):
+				n.free()
+	var displaced: Array = []
+	for n in get_nodes_in_group("rts_manager"):
+		displaced.append(n)
+		n.remove_from_group("rts_manager")
+	var saved_scene: Node = current_scene
+	var holder := Node3D.new()
+	holder.name = "CM4Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var rts_node := Node3D.new()
+	rts_node.name = "RTS"
+	holder.add_child(rts_node)
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("match_host", holder)
+	(mgr.get("factions") as Dictionary)[0] = {
+		"alive": true, "age": 1, "civ": null,
+		"resources": {"wood": 9999, "food": 9999,
+			"gold": 9999, "stone": 9999}}
+	var rhud_stub := _FakeRTSHudCM4.new()
+	rhud_stub.name = "RTSHUD"
+	holder.add_child(rhud_stub)
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var unit = UnitScript.new()
+	unit.name = "RTSUnit_CM4"
+	rts_node.add_child(unit)
+	unit.call("setup", 0, "spearman", null)
+	unit.set("unit_id", 9901)
+	unit.global_position = Vector3(0, 0, 4)
+	unit.set_physics_process(false)
+	var cam = load("res://scripts/rts/rts_camera.gd").new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.global_position = Vector3(0, 40, 0)
+	cam.rotation = Vector3(-PI / 2, 0, 0)
+	cam.set("standalone_mode", true)
+	cam.set("active", true)
+	var radial = cam.get("_radial")
+	if radial != null and radial.get_parent() == null:
+		holder.add_child(radial)
+	cam.set("_selected", [unit])
+	var key_ev := func(phys: int, label: int) -> InputEventKey:
+		var e := InputEventKey.new()
+		e.physical_keycode = phys as Key
+		e.keycode = label as Key
+		e.pressed = true
+		return e
+	# Tab: the label alone must not toggle; the position must.
+	cam.set("active", false)
+	cam.call("_input", key_ev.call(KEY_X, KEY_TAB))
+	_assert(not bool(cam.get("active")),
+		"CM4 #5: Tab LABEL at another position does not toggle the camera")
+	cam.call("_input", key_ev.call(KEY_TAB, 0))
+	_assert(bool(cam.get("active")),
+		"CM4 #5: Tab POSITION toggles the camera (standalone centers it)")
+	# B: build menu follows the physical B, like the action.
+	# (The negative compares against the count AFTER the
+	# positive pin, so a label-fire cannot satisfy it by
+	# reaching the same total the position-fire should have.)
+	var toggles0: int = rhud_stub.build_menu_toggles
+	cam.call("_input", key_ev.call(KEY_B, KEY_Q))
+	_assert(rhud_stub.build_menu_toggles == toggles0 + 1,
+		"CM4 #5: build menu fires from the physical B position (label Q)")
+	var toggles1: int = rhud_stub.build_menu_toggles
+	cam.call("_input", key_ev.call(KEY_Q, KEY_B))
+	_assert(rhud_stub.build_menu_toggles == toggles1,
+		"CM4 #5: build menu does NOT fire from the B label at the Q position")
+	# Esc: placement cancel reads the position too.
+	cam.set("_placing_type", "barracks")
+	cam.call("_input", key_ev.call(KEY_ESCAPE, 0))
+	_assert(str(cam.get("_placing_type")) == "",
+		"CM4 #5: Esc POSITION cancels placement")
+	# Fixture hygiene: the pins below are independent of the
+	# Esc outcome — a live placement would swallow every
+	# later key event in this handler (its branch returns
+	# unconditionally), so reset it explicitly.
+	cam.set("_placing_type", "")
+	# F opens the radial; Esc dismisses it — both by position.
+	cam.call("_input", key_ev.call(KEY_F, 0))
+	_assert(radial != null and bool(radial.call("is_open")),
+		"CM4 #5: F POSITION opens the radial")
+	cam.call("_input", key_ev.call(KEY_ESCAPE, 0))
+	_assert(radial != null and not bool(radial.call("is_open")),
+		"CM4 #5: Esc POSITION dismisses the radial")
+	# Radial hotkey dict: attack_move is the A POSITION's order.
+	unit.set("_attack_move_dest", Vector3.INF)
+	cam.call("_input", key_ev.call(KEY_A, KEY_Q))
+	_assert((unit.get("_attack_move_dest") as Vector3) != Vector3.INF,
+		"CM4 #5: hotkey fires from the A position (AZERTY: that key is labeled Q)")
+	unit.set("_attack_move_dest", Vector3.INF)
+	cam.call("_input", key_ev.call(KEY_Q, KEY_A))
+	_assert((unit.get("_attack_move_dest") as Vector3) == Vector3.INF,
+		"CM4 #5: hotkey does NOT fire from the A label at the Q position")
+	# Control groups were already physical — parity pins: the
+	# same convention now governs both read families in the file.
+	var assign_ev: InputEventKey = key_ev.call(KEY_1, 0)
+	assign_ev.ctrl_pressed = true
+	cam.call("_input", assign_ev)
+	var groups: Dictionary = cam.get("_control_groups")
+	_assert(groups.has(1) and (groups[1] as Array).has(unit),
+		"CM4 #5: Ctrl+1 assigns the control group (physical, as before)")
+	cam.call("_clear_selection")
+	_assert((cam.get("_selected") as Array).is_empty(),
+		"CM4 #5: selection cleared before the recall pin")
+	cam.call("_input", key_ev.call(KEY_1, 0))
+	_assert((cam.get("_selected") as Array).has(unit),
+		"CM4 #5: 1 recalls the control group (physical, as before)")
+	# Pan poll: real Input state via parse + flush. Baseline
+	# first (headless mouse sits at (0,0), so edge scroll adds a
+	# constant diagonal to every measure — deltas compare
+	# against the no-key baseline, not against zero).
+	var pan_pos0: Vector3 = cam.position
+	cam.call("_process", 0.05)
+	var base_d: Vector3 = cam.position - pan_pos0
+	var press := func(phys: int, label: int, down: bool) -> void:
+		var e := InputEventKey.new()
+		e.physical_keycode = phys as Key
+		e.keycode = label as Key
+		e.pressed = down
+		Input.parse_input_event(e)
+		Input.flush_buffered_events()
+	press.call(KEY_W, KEY_Z, true)
+	_assert(Input.is_physical_key_pressed(KEY_W) and not Input.is_key_pressed(KEY_W),
+		"CM4 #5: AZERTY shape in Input state — W position down, W label up")
+	var pan_pos1: Vector3 = cam.position
+	cam.call("_process", 0.05)
+	var d1: Vector3 = cam.position - pan_pos1
+	_assert(d1.z < base_d.z - 0.1,
+		"CM4 #5: pan follows the W POSITION (AZERTY: that key is labeled Z)")
+	press.call(KEY_W, KEY_Z, false)
+	press.call(KEY_Z, KEY_W, true)
+	var pan_pos2: Vector3 = cam.position
+	cam.call("_process", 0.05)
+	var d2: Vector3 = cam.position - pan_pos2
+	_assert(absf(d2.z - base_d.z) < 0.01 and absf(d2.x - base_d.x) < 0.01,
+		"CM4 #5: pan does NOT follow the W LABEL at the Z position")
+	press.call(KEY_Z, KEY_W, false)
+	current_scene = saved_scene
+	holder.free()
+	for n in displaced:
+		if is_instance_valid(n):
+			n.add_to_group("rts_manager")
+	print("[Playtest] Movement-gate parity + RTS key conventions (fix-all-12 items #4/#5) done.")

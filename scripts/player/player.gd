@@ -3950,6 +3950,22 @@ func _can_act() -> bool:
 ## lifetime (the lifetime discipline of the ui_menu_open membership
 ## the re-capture guard consults); without it the pad leg read
 ## true behind the open chart and gameplay verbs fired under it.
+## Fix-all-12 item #4: the HUD-panel exclusion set, single-sourced.
+## gameplay_focused() and the physics movement poll both read this
+## helper. Before, the poll kept its own shorter list (pause /
+## inventory / cipher / dest only), so polled movement stayed live
+## behind the vendor, dock-vendor and bounty panels and the
+## session-lost dialog — states gameplay_focused() already
+## excluded and whose builders release the mouse. The CM4 section
+## pins the parity: every state below locks BOTH readers.
+func _hud_panels_open() -> bool:
+	if hud == null:
+		return false
+	return hud.is_paused or hud.inventory_open or hud.cipher_popup_open \
+		or hud.dest_popup_open or hud.vendor_open or hud.dock_vendor_open \
+		or hud.bounty_open or hud._session_lost_dialog != null
+
+
 func gameplay_focused() -> bool:
 	if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		return true
@@ -3957,11 +3973,7 @@ func gameplay_focused() -> bool:
 		return false
 	if not get_tree().get_nodes_in_group("train_chart").is_empty():
 		return false
-	if hud == null:
-		return true
-	return not (hud.is_paused or hud.inventory_open or hud.cipher_popup_open
-		or hud.dest_popup_open or hud.vendor_open or hud.dock_vendor_open
-		or hud.bounty_open or hud._session_lost_dialog != null)
+	return not _hud_panels_open()
 
 
 ## Issue #144 Phase 1 (Q2): look settings, persisted by the settings
@@ -4287,7 +4299,12 @@ func _physics_process(delta: float) -> void:
 		# vector, so a menu opening mid-session no longer
 		# cancels the cast either; the bobber stays out
 		# until a real move input after the menu closes.
-		var menu_locked: bool = hud != null and (hud.is_paused or hud.inventory_open or hud.cipher_popup_open or hud.dest_popup_open)
+		# Fix-all-12 item #4: the census is _hud_panels_open(),
+		# the same exclusion set gameplay_focused() reads —
+		# this poll's old private list omitted the vendor,
+		# dock-vendor and bounty panels and the session-lost
+		# dialog, so movement stayed live behind them.
+		var menu_locked: bool = _hud_panels_open()
 		var mv := Vector2.ZERO if menu_locked else _move_vector()
 		var ix := mv.x
 		var iz := mv.y

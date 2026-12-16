@@ -67,15 +67,18 @@ func setup(manager: RTSManager, p_faction: int) -> void:
 func _process(delta: float) -> void:
 	if not active:
 		return
-	# WASD pan.
+	# WASD pan. Fix-all-12 item #5: PHYSICAL key positions, the
+	# InputMap gameplay convention — is_key_pressed follows key
+	# LABELS, so on a non-QWERTY layout the pan keys sat on
+	# different physical keys than the player's movement.
 	var dir := Vector2.ZERO
-	if Input.is_key_pressed(KEY_W):
+	if Input.is_physical_key_pressed(KEY_W):
 		dir.y -= 1
-	if Input.is_key_pressed(KEY_S):
+	if Input.is_physical_key_pressed(KEY_S):
 		dir.y += 1
-	if Input.is_key_pressed(KEY_A):
+	if Input.is_physical_key_pressed(KEY_A):
 		dir.x -= 1
-	if Input.is_key_pressed(KEY_D):
+	if Input.is_physical_key_pressed(KEY_D):
 		dir.x += 1
 	# Edge scroll (mouse at screen border pans).
 	var vp := get_viewport().get_visible_rect().size
@@ -97,43 +100,52 @@ func _input(event: InputEvent) -> void:
 	if _manager == null:
 		return
 	# Tab toggles.
+	# Fix-all-12 item #5: every key read in this handler is
+	# PHYSICAL (key positions), matching the InputMap gameplay
+	# convention and the control-group read below. The logical
+	# keycode follows key LABELS — on a non-QWERTY layout these
+	# hotkeys used to sit on different physical keys than the
+	# control groups in this same file. (The Shift polls in this
+	# file and radial_menu.gd stay as-is: Shift is a modifier
+	# STATE, layout-invariant, not a key identity.)
 	if event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_TAB:
+		if event.physical_keycode == KEY_TAB:
 			toggle()
 			get_viewport().set_input_as_handled()
 			return
 		# B toggles the build menu in command view.
-		if event.keycode == KEY_B and active:
+		if event.physical_keycode == KEY_B and active:
 			var rhud := _find_rts_hud()
 			if rhud != null and rhud.has_method("toggle_build_menu"):
 				rhud.call("toggle_build_menu")
 			get_viewport().set_input_as_handled()
 			return
 		# Esc cancels placement.
-		if event.keycode == KEY_ESCAPE and _placing_type != "":
+		if event.physical_keycode == KEY_ESCAPE and _placing_type != "":
 			cancel_placement()
 			get_viewport().set_input_as_handled()
 			return
 		# Issue #295: Esc dismisses the radial; F opens it at
-		# the cursor; slice hotkeys issue directly.
-		if active and event.keycode == KEY_ESCAPE \
+		# the cursor; slice hotkeys issue directly. (Dict keys
+		# are physical positions, like every read above.)
+		if active and event.physical_keycode == KEY_ESCAPE \
 				and _radial != null and _radial.is_open():
 			_close_radial()
 			get_viewport().set_input_as_handled()
 			return
 		if active and _placing_type == "" \
 				and not _selected.is_empty():
-			if event.keycode == KEY_F:
+			if event.physical_keycode == KEY_F:
 				_open_radial(get_viewport().get_mouse_position())
 				get_viewport().set_input_as_handled()
 				return
 			var hot := {KEY_A: "attack_move", KEY_H: "hold",
 				KEY_M: "move", KEY_G: "gather", KEY_C: "convert",
 				KEY_R: "repair", KEY_T: "attack", KEY_Y: "rally"}
-			if hot.has(event.keycode):
+			if hot.has(event.physical_keycode):
 				_radial_ctx = _cursor_context(
 					get_viewport().get_mouse_position())
-				_issue_slice(str(hot[event.keycode]),
+				_issue_slice(str(hot[event.physical_keycode]),
 					Input.is_key_pressed(KEY_SHIFT))
 				get_viewport().set_input_as_handled()
 				return
