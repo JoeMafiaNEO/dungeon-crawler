@@ -72,7 +72,7 @@ func prompt_text() -> String:
 				return "Take the %d-weight off the pan" % int(def.get("weight", 0))
 			return "Put the %d-weight on the pan" % int(def.get("weight", 0))
 		"plate":
-			return "Press the plate"
+			return "{interact} — Press the plate"
 		"rite_stone":
 			return "Sound the word-stone"
 		"lever":

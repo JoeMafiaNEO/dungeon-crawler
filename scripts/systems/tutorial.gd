@@ -10,7 +10,7 @@ const HINTS := [
 	{"id": "move", "text": "{move} to move, {look} to look. {attack_phrase} to attack.", "trigger": "spawn"},
 	{"id": "pickup", "text": "Press {interact} near glowing loot to pick it up.", "trigger": "near_loot"},
 	{"id": "inventory", "text": "Press {inventory} to open inventory. {choose} items to use them.", "trigger": "first_loot"},
-	{"id": "wave", "text": "Survive all waves. Host presses START NEXT WAVE.", "trigger": "wave1"},
+	{"id": "wave", "text": "Survive all waves. Host presses {start_wave} to start the next wave.", "trigger": "wave1"},
 	{"id": "keys", "text": "Find keys to clear the level. Check the HUD for key count.", "trigger": "keys_remaining"},
 	{"id": "dash", "text": "Press {dash} to dash (brief invincibility).", "trigger": "first_damage"},
 	{"id": "ping", "text": "Press {ping} to ping a location for your team.", "trigger": "multiplayer"},

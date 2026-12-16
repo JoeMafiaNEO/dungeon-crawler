@@ -37,6 +37,18 @@ func get_charge() -> float:
 	return _charge
 
 
+## Fix-all-12 item #12: the cast/reel polls are inert while a
+## menu surface is open. The controller is scene-scoped (the
+## fishing test scene; production fishing lives in player.gd
+## behind its focused dispatch), so the gate is the shared
+## menu census — the "ui_menu_open" group every standalone
+## panel joins for exactly its open lifetime (the train
+## chart, door panels, the Warlord pause).
+func _polls_gated() -> bool:
+	return not get_tree().get_nodes_in_group(
+		"ui_menu_open").is_empty()
+
+
 func _process(delta: float) -> void:
 	# Issue #176: poll the InputMap actions, not raw mouse state —
 	# a gamepad produces no mouse-button state, so cast/reel could
@@ -47,6 +59,14 @@ func _process(delta: float) -> void:
 	# "cast button" / "reel button"; the edge pattern is unchanged.)
 	var lmb := Input.is_action_pressed("attack")
 	var rmb := Input.is_action_pressed("alt_attack")
+	if _polls_gated():
+		# Item #12: freeze the state machine while gated, and
+		# keep the edge bookkeeping on the real button state —
+		# no phantom cast/reel edge fires when the surface
+		# closes, and a press made behind the menu is spent.
+		_was_lmb = lmb
+		_was_rmb = rmb
+		return
 	var lmb_pressed := lmb and not _was_lmb
 	var lmb_released := _was_lmb and not lmb
 	var rmb_pressed := rmb and not _was_rmb

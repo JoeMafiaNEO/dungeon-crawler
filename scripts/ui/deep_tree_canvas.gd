@@ -1105,6 +1105,20 @@ func _refresh_panel() -> void:
 		+ "click a node. Esc closes.",
 		Color(0.55, 0.58, 0.68), 11)
 	_panel_box.add_child(hint)
+	# Fix-all-12 item #11: a refresh while pad panel mode is
+	# live rebuilds the Buy button — the instance that held
+	# focus is freed with the old panel children and pad
+	# focus dies with it, leaving the new Buy unreachable.
+	# Re-raise the panel-focus signal (deferred, so the
+	# freed children are gone when the host re-chains) and
+	# the host's FocusChain pass re-seeds the fresh Buy.
+	if _in_panel:
+		_emit_panel_focus.call_deferred()
+
+
+func _emit_panel_focus() -> void:
+	if visible and _in_panel:
+		panel_focus_entered.emit()
 
 
 func _panel_node() -> void:

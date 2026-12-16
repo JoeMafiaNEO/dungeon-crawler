@@ -708,8 +708,8 @@ func _render_guide() -> void:
 	if _guide_dismiss != null:
 		# Issue #302: standalone is already commanding —
 		# Tab centers, it does not start commanding.
-		_guide_dismiss.text = "This card will fade — press TAB to center on your town hall." \
-			if _standalone else "Press TAB to start commanding — this card will fade."
+		_guide_dismiss.text = PromptText.resolve("This card will fade — press TAB to center on your town hall.") \
+			if _standalone else PromptText.resolve("Press TAB to start commanding — this card will fade.")
 
 
 ## Issue #302: standalone guide card.

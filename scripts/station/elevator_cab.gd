@@ -68,7 +68,7 @@ class SkipButton extends Node3D:
 	var interior: ElevatorCab = null
 
 	func prompt_text() -> String:
-		return "Press to skip"
+		return "{interact} — Press to skip"
 
 	func interact(_player: Player) -> void:
 		if interior != null and interior.is_riding():

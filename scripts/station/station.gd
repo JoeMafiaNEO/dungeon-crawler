@@ -132,7 +132,7 @@ func linear_destination() -> String:
 func depart_prompt_text() -> String:
 	if _depart_theme != "":
 		return "Depart for " + theme_display_name(_depart_theme)
-	return "Press the button"
+	return "{interact} — Press the button"
 
 
 func _ready() -> void:

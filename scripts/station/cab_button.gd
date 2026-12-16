@@ -41,7 +41,7 @@ func prompt_text() -> String:
 	var station := _station()
 	if station != null and station.has_method("depart_prompt_text"):
 		return str(station.call("depart_prompt_text"))
-	return "Press the button"
+	return "{interact} — Press the button"
 
 
 func interact(_player: Player) -> void:

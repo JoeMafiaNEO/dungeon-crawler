@@ -1887,6 +1887,26 @@ func _input(event: InputEvent) -> void:
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 			if hud != null:
 				hud.show_pause()
+		elif alive and not pad and not _command_mode \
+				and not _hud_panels_open() \
+				and get_tree().get_nodes_in_group(
+					"ui_menu_open").is_empty():
+			# Fix-all-12 item #7: the uncaptured-no-menu trap.
+			# A keyboard/mouse player whose mouse was released
+			# outside every menu census (an OS/overlay focus
+			# event is the usual route in) had EVERY verb gated
+			# on capture — pause included — until a mouse click
+			# re-captured. Pause is the recovery verb: with no
+			# HUD panel, popup or standalone surface open, it
+			# opens the pause menu from the trap state exactly
+			# as it does from capture (the menu's own close
+			# path re-captures). The captured leg above is
+			# unchanged; the pad leg is untouched — its false
+			# states are menu/command states whose surfaces
+			# carry their own close verbs.
+			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+			if hud != null:
+				hud.show_pause()
 		get_viewport().set_input_as_handled()
 		return
 	if event.is_action_pressed("jump"):

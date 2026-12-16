@@ -366,6 +366,7 @@ func _run() -> void:
 	_test_train_chart_pad_cm2()
 	_test_steam_menu_set_cm3()
 	_test_rts_conventions_cm4()
+	_test_low_cluster_cm5()
 	_print_results()
 	quit()
 
@@ -6004,7 +6005,7 @@ func _test_elevator_cab_201() -> void:
 	# Skip button: the train lever's group, its own prompt, hidden.
 	var btn = cab.get_node_or_null("SkipButton")
 	_assert(btn != null and btn.is_in_group("skip_lever"), "201s2: skip button in interact group")
-	_assert(btn.prompt_text() == "Press to skip", "201s2: skip button prompt literal")
+	_assert(btn.prompt_text() == "{interact} — Press to skip", "201s2: skip button prompt names the interact verb (fix-all-12 item #10; resolved at the prompt line)")
 	_assert(not btn.visible, "201s2: skip button hidden until ride start")
 	cab._ride_left = 20.0
 	cab._apply_skip()
@@ -31184,13 +31185,15 @@ func _test_prompt_text_152() -> void:
 			"Press LS Click to dash (brief invincibility)."],
 		"ping": ["Press G to ping a location for your team.",
 			"Press RS Click to ping a location for your team."],
+		"wave": ["Survive all waves. Host presses R to start the next wave.",
+			"Survive all waves. Host presses D-Pad Up to start the next wave."],
 	}
 	for id in tut_expect:
 		_assert(pt.resolve(by_id[id], 0) == tut_expect[id][0],
 			"152-2: tutorial '%s' KB rendering is byte-identical" % id)
 		_assert(pt.resolve(by_id[id], 1) == tut_expect[id][1],
 			"152-2: tutorial '%s' PAD rendering" % id)
-	_assert(pt.resolve(by_id["wave"], 1) == by_id["wave"],
+	_assert(pt.resolve(by_id["keys"], 1) == by_id["keys"],
 		"152-2: binding-free tutorial hints render unchanged on pad")
 	# --- prompt_text() implementations through the resolver.
 	var dm = load("res://scripts/dungeon/dock_merchant.gd").new()
@@ -34230,8 +34233,8 @@ func _test_prompt_glyph_190() -> void:
 	# -- Q6 + vocabulary: no new tokens.
 	_assert(str(PT.call("resolve", "{ability_3}", 1)) == "{ability_3}",
 		"190(s7): Q6 — {ability_3} is still not a token (left as written, the unknown-token rule)")
-	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 21,
-		"190(s7): the token vocabulary is unchanged (21 entries — this build adds none)")
+	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 24,
+		"190(s7): the token vocabulary is 24 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; the Q6 absence above still holds)")
 	# -- Central resolution + the migration set [source pins].
 	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
 	_assert(hsrc.contains("%ToastLabel.text = PromptText.resolve(message)"),
@@ -44393,8 +44396,8 @@ func _test_deep_tree_save_217() -> void:
 	var hsrc := FileAccess.get_file_as_string(
 		"res://scripts/ui/hud.gd")
 	_assert(hsrc.contains(
-		"Tip: press N to open the Deep Tree."),
-		"217: the spec tab carries the exact Deep Tree tip")
+		"Tip: press {deep_tree_open} to open the Deep Tree."),
+		"217: the spec tab carries the Deep Tree tip (tokenized by fix-all-12 item #10 — renders 'press N' on keyboard, 'press B' on pad)")
 	mgr.clear_run("solo", 9)
 	mgr.clear_run("mp", 9)
 	mgr.free()
@@ -44853,15 +44856,23 @@ func _test_deep_tree_ui_215() -> void:
 	_assert(core_down == exp_down and core_down > 0
 		and dt.id_branch(core_down) == 0,
 		"215-8: chooser from the core picks the best-aligned candidate (the wayfaring spine)")
-	# --- 9. InputMap values (the #196 rule).
+	# --- 9. InputMap values (the #196 rule). Fix-all-12
+	# item #6 adds the pad leg: the record is now KEY_N
+	# (physical 78) plus joypad button B (index 1) — the
+	# CM5 section pins the handler behavior on top of it.
 	var evs := InputMap.action_get_events(
 		"deep_tree_open")
-	var key_ok := evs.size() == 1 \
-		and evs[0] is InputEventKey \
-		and int((evs[0] as InputEventKey
-			).physical_keycode) == 78
-	_assert(key_ok,
-		"215-9: deep_tree_open is bound to exactly KEY_N (physical 78)")
+	var key_ok := false
+	var pad_ok := false
+	for ev in evs:
+		if ev is InputEventKey and int((ev as
+				InputEventKey).physical_keycode) == 78:
+			key_ok = true
+		if ev is InputEventJoypadButton and int((ev as
+				InputEventJoypadButton).button_index) == 1:
+			pad_ok = true
+	_assert(key_ok and pad_ok and evs.size() == 2,
+		"215-9: deep_tree_open binds KEY_N (physical 78) and pad B (button 1)")
 	# --- 6. Purchase + denial (live fixtures).
 	var pl = load("res://scenes/player/player.tscn"
 		).instantiate()
@@ -49198,3 +49209,486 @@ func _test_rts_conventions_cm4() -> void:
 		if is_instance_valid(n):
 			n.add_to_group("rts_manager")
 	print("[Playtest] Movement-gate parity + RTS key conventions (fix-all-12 items #4/#5) done.")
+
+
+# Fix-all-12 Phase 5 — the LOW cluster, items #6–#12 (the
+# final phase; base = the Phase 4 landing). Venue notes,
+# per the CM1–CM4 doctrine: the suite runs pre-frame inside
+# _init's deferred _run, so no pin may rely on a frame
+# flush, a deferred call landing, or viewport-dispatched
+# input (leaked fixtures eat it) — every drive below is a
+# handler-level injection into the site's OWN function, a
+# direct call on the site's own object, or a read of actual
+# bound InputMap events (the #196 rule). Two simulations
+# are named where they occur: the #11 pin frees the stale
+# Buy button itself (the production frame flush's job,
+# since the canvas re-seed rides call_deferred) before
+# driving the deferred target directly, and Input-drive
+# pins use parse_input_event + flush_buffered_events,
+# which is Input state, not node dispatch. One venue fact
+# shapes the #7 legs: the headless display cannot hold
+# MOUSE_MODE_CAPTURED (a set reads back VISIBLE — probed
+# first-hand), so the captured pause path, which the fix
+# leaves byte-identical, is pinned by the diff itself;
+# the pad parity leg is the in-venue historic-path
+# control.
+func _test_low_cluster_cm5() -> void:
+	print("[Playtest] LOW cluster (fix-all-12 items #6-#12)...")
+	var PT = load("res://scripts/ui/prompt_text.gd")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	var saved_mouse: int = Input.mouse_mode
+	var saved_scene = current_scene
+
+	# ---------- Items #6/#9: bound events, claims, drive,
+	# tokens. The pad layout gains exactly three buttons:
+	# B (1) for deep_tree_open — the universal Back button,
+	# context-separated (Back wins while a HUD surface is
+	# open, pinned in the #6 handler legs below); Share /
+	# MISC1 (15) for voice_ptt and Guide (5) for voice_mute
+	# — the only two buttons bound to nothing at all.
+	var joy_btns := func(action_name: String) -> Array:
+		var out: Array = []
+		for ev in InputMap.action_get_events(action_name):
+			if ev is InputEventJoypadButton:
+				out.append(int((ev as
+					InputEventJoypadButton).button_index))
+		return out
+	var claims := func(idx: int) -> Array:
+		var out: Array = []
+		for a in InputMap.get_actions():
+			for ev in InputMap.action_get_events(a):
+				if ev is InputEventJoypadButton and int(
+						(ev as InputEventJoypadButton
+						).button_index) == idx:
+					out.append(str(a))
+		out.sort()
+		return out
+	_assert(joy_btns.call("deep_tree_open") == [1],
+		"CM5 #6: deep_tree_open binds pad B (joypad button 1) alongside KEY_N")
+	_assert((joy_btns.call("voice_ptt") as Array).has(15),
+		"CM5 #9: voice_ptt binds pad Share (joypad button 15, MISC1)")
+	_assert((joy_btns.call("voice_mute") as Array).has(5),
+		"CM5 #9: voice_mute binds pad Guide (joypad button 5)")
+	_assert(claims.call(15) == ["voice_ptt"],
+		"CM5 #9: button 15 is claimed by voice_ptt alone (no pad verb displaced)")
+	_assert(claims.call(5) == ["voice_mute"],
+		"CM5 #9: button 5 is claimed by voice_mute alone (no pad verb displaced)")
+	_assert(claims.call(1) == ["deep_tree_open", "ui_cancel"],
+		"CM5 #6: button 1 is shared only by deep_tree_open and ui_cancel (the documented context share)")
+	var drive_btn := func(idx: int, down: bool) -> void:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx as JoyButton
+		e.pressed = down
+		Input.parse_input_event(e)
+		Input.flush_buffered_events()
+	drive_btn.call(1, true)
+	_assert(Input.is_action_pressed("deep_tree_open"),
+		"CM5 #6: a real pad B press drives deep_tree_open in Input state")
+	drive_btn.call(1, false)
+	_assert(not Input.is_action_pressed("deep_tree_open"),
+		"CM5 #6: pad B release clears deep_tree_open")
+	drive_btn.call(15, true)
+	_assert(Input.is_action_pressed("voice_ptt"),
+		"CM5 #9: a real pad Share press drives voice_ptt in Input state")
+	drive_btn.call(15, false)
+	_assert(not Input.is_action_pressed("voice_ptt"),
+		"CM5 #9: pad Share release clears voice_ptt")
+	drive_btn.call(5, true)
+	_assert(Input.is_action_pressed("voice_mute"),
+		"CM5 #9: a real pad Guide press drives voice_mute in Input state")
+	drive_btn.call(5, false)
+	_assert(not Input.is_action_pressed("voice_mute"),
+		"CM5 #9: pad Guide release clears voice_mute")
+	IS.call("set_source", saved_source)
+	var labels: Dictionary = PT.get_script_constant_map()["LABELS"]
+	_assert(labels.has("deep_tree_open") and labels.has(
+			"voice_ptt") and labels.has("voice_mute"),
+		"CM5 #6/#9: PromptText LABELS carries the three new tokens")
+	_assert(str(PT.call("label", "deep_tree_open", 0)) == "N"
+			and str(PT.call("label", "deep_tree_open", 1)) == "B",
+		"CM5 #6: {deep_tree_open} renders N on keyboard, B on pad")
+	_assert(str(PT.call("label", "voice_ptt", 0)) == "C"
+			and str(PT.call("label", "voice_ptt", 1)) == "Share",
+		"CM5 #9: {voice_ptt} renders C on keyboard, Share on pad")
+	_assert(str(PT.call("label", "voice_mute", 0)) == "M"
+			and str(PT.call("label", "voice_mute", 1)) == "Guide",
+		"CM5 #9: {voice_mute} renders M on keyboard, Guide on pad")
+	_assert(str(PT.call("resolve",
+			"Tip: press {deep_tree_open} to open the Deep Tree.", 0))
+			== "Tip: press N to open the Deep Tree.",
+		"CM5 #6/#10: the Deep Tree tip resolves to 'press N' on keyboard")
+	_assert(str(PT.call("resolve",
+			"Tip: press {deep_tree_open} to open the Deep Tree.", 1))
+			== "Tip: press B to open the Deep Tree.",
+		"CM5 #6/#10: the Deep Tree tip resolves to 'press B' on pad")
+
+	# ---------- Item #6: the HUD handler legs (real HUD +
+	# real Player fixture, the CM4 shape). B opens the tree
+	# from clean gameplay; over the pause, B is Back first.
+	for n in get_nodes_in_group("player"):
+		n.free()
+	for n in get_nodes_in_group("ui_menu_open"):
+		n.free()
+	for n in get_nodes_in_group("train_chart"):
+		n.free()
+	var holder := Node3D.new()
+	root.add_child(holder)
+	current_scene = holder
+	var hud = load("res://scenes/ui/hud.tscn").instantiate()
+	holder.add_child(hud)
+	var pl = load("res://scenes/player/player.tscn").instantiate()
+	holder.add_child(pl)
+	hud.call("setup", pl)
+	pl.set("hud", hud)
+	var key_n := func() -> InputEventKey:
+		var e := InputEventKey.new()
+		e.physical_keycode = KEY_N as Key
+		e.pressed = true
+		return e
+	var joy_b := func() -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = JOY_BUTTON_B as JoyButton
+		e.pressed = true
+		return e
+	hud.call("_input", key_n.call())
+	var surf = hud.get("_tree_surface")
+	_assert(surf != null and (surf as Control).visible,
+		"CM5 #6: keyboard N opens the Deep Tree (control)")
+	surf.call("close_surface")
+	_assert(not (surf as Control).visible,
+		"CM5 #6: tree closed again (fixture sanity)")
+	hud.call("_input", joy_b.call())
+	_assert((surf as Control).visible,
+		"CM5 #6: pad B opens the Deep Tree (pre-fix: no binding, nothing opens)")
+	surf.call("close_surface")
+	hud.set("is_paused", true)
+	hud.call("_input", joy_b.call())
+	_assert(not bool(hud.get("is_paused")),
+		"CM5 #6: pad B over the pause RESUMES — Back keeps its meaning (control)")
+	_assert(not (surf as Control).visible,
+		"CM5 #6: pad B over the pause does NOT open the tree over it")
+	hud.call("_show_quit_confirm", "CM5 pin?",
+		func() -> void: pass)
+	hud.call("_input", joy_b.call())
+	_assert(hud.get("_quit_dialog") == null
+			and not (surf as Control).visible,
+		"CM5 #6: pad B over a quit-confirm dialog presses its Cancel — the tree does NOT open over a modal")
+	holder.free()
+
+	# ---------- Item #7: the uncaptured-no-menu recovery.
+	# Real Player + HUD fixture; the pause key is driven
+	# through player._input itself in each state.
+	var holder7 := Node3D.new()
+	root.add_child(holder7)
+	current_scene = holder7
+	var hud7 = load("res://scenes/ui/hud.tscn").instantiate()
+	holder7.add_child(hud7)
+	var p7 = load("res://scenes/player/player.tscn").instantiate()
+	holder7.add_child(p7)
+	hud7.call("setup", p7)
+	p7.set("hud", hud7)
+	var esc_key := func() -> InputEventKey:
+		var e := InputEventKey.new()
+		e.physical_keycode = KEY_ESCAPE as Key
+		e.pressed = true
+		return e
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	p7.call("_input", esc_key.call())
+	_assert(bool(hud7.get("is_paused")),
+		"CM5 #7: Esc while uncaptured with no menu open reaches the pause (pre-fix: the captured gate swallows it — the trap)")
+	hud7.call("hide_pause")
+	hud7.set("vendor_open", true)
+	p7.call("_input", esc_key.call())
+	_assert(not bool(hud7.get("is_paused")),
+		"CM5 #7: no recovery fire while a HUD panel is open (vendor state preserved)")
+	hud7.set("vendor_open", false)
+	var gate7 := Node.new()
+	gate7.add_to_group("ui_menu_open")
+	holder7.add_child(gate7)
+	p7.call("_input", esc_key.call())
+	_assert(not bool(hud7.get("is_paused")),
+		"CM5 #7: no recovery fire while a standalone surface is open (ui_menu_open census)")
+	gate7.free()
+	p7.set("_command_mode", true)
+	p7.call("_input", esc_key.call())
+	_assert(not bool(hud7.get("is_paused")),
+		"CM5 #7: no recovery fire in RTS command mode")
+	p7.set("_command_mode", false)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	var pad_pause := InputEventJoypadButton.new()
+	pad_pause.button_index = JOY_BUTTON_START as JoyButton
+	pad_pause.pressed = true
+	p7.call("_input", pad_pause)
+	_assert(bool(hud7.get("is_paused")),
+		"CM5 #7: pad Start while uncaptured opens the pause, as before (parity control)")
+	hud7.call("hide_pause")
+	holder7.free()
+
+	# ---------- Item #8 (+ the #10 Mode hint): the main
+	# menu's own handler. Esc now backs, with a text-field
+	# guard; the Mode hint follows the live input family.
+	var holder8 := Node.new()
+	root.add_child(holder8)
+	current_scene = holder8
+	var mm = load("res://scenes/ui/main_menu.tscn").instantiate()
+	holder8.add_child(mm)
+	var hint_lbl = mm.get_node("ModePhase/HintLabel")
+	IS.call("set_source", 0)
+	mm.call("_show_phase", "ModePhase")
+	_assert(str(hint_lbl.get("text"))
+			== "< > Page    Enter Select    Esc Back",
+		"CM5 #10: the Mode hint renders the keyboard family on a keyboard source (pre-fix: the static pad glyphs always showed)")
+	IS.call("set_source", 1)
+	_assert(str(hint_lbl.get("text"))
+			== "< > Page    A Select    B Back",
+		"CM5 #10: the Mode hint follows the InputSource flip to pad")
+	IS.call("set_source", 0)
+	var esc_menu := func() -> InputEventKey:
+		var e := InputEventKey.new()
+		e.keycode = KEY_ESCAPE as Key
+		e.pressed = true
+		return e
+	mm.call("_input", esc_menu.call())
+	_assert((mm.get_node("TitlePhase") as Control).visible
+			and not (mm.get_node("ModePhase") as Control).visible,
+		"CM5 #8: keyboard Esc backs Mode -> Title through the menu's own handler (pre-fix: Esc deliberately did nothing)")
+	mm.call("_show_phase", "ModePhase")
+	var b_ev := InputEventJoypadButton.new()
+	b_ev.button_index = JOY_BUTTON_B as JoyButton
+	b_ev.pressed = true
+	mm.call("_input", b_ev)
+	_assert((mm.get_node("TitlePhase") as Control).visible,
+		"CM5 #8: pad B still backs Mode -> Title (parity control)")
+	mm.call("_show_phase", "ModePhase")
+	var le := LineEdit.new()
+	mm.add_child(le)
+	le.grab_focus()
+	_assert(root.gui_get_focus_owner() == le,
+		"CM5 #8: the text field owns focus (guard fixture sanity)")
+	mm.call("_input", esc_menu.call())
+	_assert((mm.get_node("ModePhase") as Control).visible,
+		"CM5 #8: Esc inside a text field keeps its field meaning — no Back")
+	le.free()
+	mm.call("_input", esc_menu.call())
+	_assert((mm.get_node("TitlePhase") as Control).visible,
+		"CM5 #8: Esc backs again once the field is gone")
+	holder8.free()
+
+	# ---------- Item #10: the reference machinery.
+	_assert(str(PT.call("resolve",
+			"Survive all waves. Host presses {start_wave} to start the next wave.", 0))
+			== "Survive all waves. Host presses R to start the next wave.",
+		"CM5 #10: the tutorial wave hint names the live start_wave binding (keyboard)")
+	_assert(str(PT.call("resolve",
+			"Survive all waves. Host presses {start_wave} to start the next wave.", 1))
+			== "Survive all waves. Host presses D-Pad Up to start the next wave.",
+		"CM5 #10: the tutorial wave hint names the live start_wave binding (pad)")
+	_assert(str(PT.call("resolve",
+			"{choose}: cycle potion type. {potion}: drink.", 0))
+			== "Click: cycle potion type. H: drink.",
+		"CM5 #10: the potion tooltip derives from the bindings (keyboard)")
+	_assert(str(PT.call("resolve",
+			"{choose}: cycle potion type. {potion}: drink.", 1))
+			== "Select: cycle potion type. D-Pad Down: drink.",
+		"CM5 #10: the potion tooltip derives from the bindings (pad)")
+	var hsrc := FileAccess.get_file_as_string(
+		"res://scripts/ui/hud.gd")
+	_assert(hsrc.contains("{choose}: cycle potion type.")
+			and not hsrc.contains("Left-click"),
+		"CM5 #10: hud.gd carries no 'Left-click' literal — the tooltip is tokenized")
+	var vm = load("res://scripts/dungeon/vault_mechanism.gd").new()
+	vm.set("kind", "plate")
+	_assert(str(PT.call("resolve", vm.call("prompt_text"), 0))
+			== "E — Press the plate",
+		"CM5 #10: the plate prompt names the interact verb (keyboard)")
+	_assert(str(PT.call("resolve", vm.call("prompt_text"), 1))
+			== "X — Press the plate",
+		"CM5 #10: the plate prompt names the interact verb (pad)")
+	vm.free()
+	var st = load("res://scripts/station/station.gd").new()
+	_assert(str(PT.call("resolve",
+			st.call("depart_prompt_text"), 0))
+			== "E — Press the button",
+		"CM5 #10: the station depart fallback names the interact verb")
+	st.free()
+	var cab_consts: Dictionary = load(
+		"res://scripts/station/elevator_cab.gd"
+		).get_script_constant_map()
+	var SB = cab_consts.get("SkipButton")
+	_assert(SB != null and str(PT.call("resolve",
+			(SB as GDScript).new().call("prompt_text"), 0))
+			== "E — Press to skip",
+		"CM5 #10: the elevator skip prompt names the interact verb")
+	_assert(FileAccess.get_file_as_string(
+			"res://scripts/station/cab_button.gd").contains(
+			"{interact} — Press the button"),
+		"CM5 #10: the cab button fallback names the interact verb (source pin)")
+	# Keybind summary rows + the live-read voice rows.
+	var holder10 := Node.new()
+	root.add_child(holder10)
+	current_scene = holder10
+	var hud10 = load("res://scenes/ui/hud.tscn").instantiate()
+	holder10.add_child(hud10)
+	var rows: Array = hud10.call("keybind_rows")
+	var row_text := func(disp: String) -> String:
+		for r in rows:
+			var row := r as Dictionary
+			if str(row.get("display", "")) == disp:
+				return str(row.get("bindings", ""))
+		return ""
+	_assert(row_text.call("Look").contains("Right Stick"),
+		"CM5 #10: the Look summary row names the pad stick alongside the mouse")
+	_assert(row_text.call("Command View (RTS)").contains(
+			"Tab (keyboard)"),
+		"CM5 #10: the Command View row marks Tab keyboard-only (the raw read has no pad leg)")
+	_assert(row_text.call("Menu Navigation").contains("Pad A")
+			and row_text.call("Menu Navigation").contains("Pad B"),
+		"CM5 #10: the Menu Navigation row names both input families")
+	_assert(row_text.call("Voice Push-to-Talk").contains(
+			"Pad Share"),
+		"CM5 #9/#10: the PTT keybind row reads the live pad binding (Share)")
+	_assert(row_text.call("Voice Mute Mic").contains(
+			"Pad Guide"),
+		"CM5 #9/#10: the mute keybind row reads the live pad binding (Guide)")
+	# The rogue hint derives from the live ability binding:
+	# erase the F key event and the line must follow to T.
+	var rp = load("res://scenes/player/player.tscn").instantiate()
+	rp.set("class_id", "rogue")
+	IS.call("set_source", 0)
+	_assert(str(hud10.call("_ability_hint_text", rp))
+			== "Press F to activate",
+		"CM5 #10: the rogue hint renders 'Press F' from the live binding today (control)")
+	var f_ev: InputEvent = null
+	for ev in InputMap.action_get_events("ability"):
+		if ev is InputEventKey and int((ev as
+				InputEventKey).physical_keycode) == 70:
+			f_ev = ev
+	_assert(f_ev != null,
+		"CM5 #10: the ability action's F event is on record (fixture sanity)")
+	InputMap.action_erase_event("ability", f_ev)
+	_assert(str(hud10.call("_ability_hint_text", rp))
+			== "Press T to activate",
+		"CM5 #10: with F unbound the rogue hint follows the binding to T (pre-fix: the literal stayed 'Press F')")
+	InputMap.action_add_event("ability", f_ev)
+	_assert(str(hud10.call("_ability_hint_text", rp))
+			== "Press F to activate",
+		"CM5 #10: restoring F restores the hint (binding restored exactly)")
+	IS.call("set_source", 1)
+	_assert(str(hud10.call("_ability_hint_text", rp))
+			== "Press Y to activate",
+		"CM5 #10: the rogue hint on pad names the pad verb (control)")
+	IS.call("set_source", saved_source)
+	rp.free()
+	holder10.free()
+
+	# ---------- Item #11: the Deep Tree Buy focus chain.
+	# The host wiring is replicated verbatim from hud.gd's
+	# panel_focus_entered connection (the suite venue cannot
+	# host the full HUD + tree surface + panel stack at
+	# once); entry seeds focus today — the defect is the
+	# refresh. The stale-button free below stands in for the
+	# production frame flush (see the header note).
+	var dt = load("res://scripts/progression/deep_tree.gd")
+	var cv = load("res://scripts/ui/deep_tree_canvas.gd")
+	var FC = load("res://scripts/ui/focus_chain.gd")
+	var abils: Array = [
+		{"id": "fireball", "name": "Fireball",
+			"desc": "Fiery bolt, small blast"},
+		{"id": "meteor", "name": "Meteor",
+			"desc": "Delayed fiery impact"},
+		{"id": "frost", "name": "Frost Shard",
+			"desc": "Fast shard, slows enemies"},
+		{"id": "blizzard", "name": "Blizzard",
+			"desc": "Freezing storm, DoT + slow"},
+		{"id": "inferno", "name": "Inferno",
+			"desc": "Channeled firestorm"},
+		{"id": "glacial_prison", "name": "Glacial Prison",
+			"desc": "Freeze all enemies in place"},
+	]
+	var holder11 := Node3D.new()
+	root.add_child(holder11)
+	current_scene = holder11
+	var pl11 = load("res://scenes/player/player.tscn").instantiate()
+	pl11.set("class_id", "mage")
+	holder11.add_child(pl11)
+	pl11.set("family_collection", {"fire": {"signature": true}})
+	pl11.set("tree_lifetime", {"fireball": 500.0})
+	pl11.set("tree_owned", [])
+	pl11.set("level", 30)
+	var canvas = cv.new()
+	holder11.add_child(canvas)
+	canvas.connect("panel_focus_entered", func() -> void:
+		FC.call("apply", canvas.panel_root(),
+			canvas.panel_primary()))
+	canvas.open_for(pl11, abils)
+	var buy_id: int = dt.pack_id(1, 1, 0)
+	canvas.call("_select", buy_id)
+	_assert(canvas.get("_buy_btn") != null,
+		"CM5 #11: a purchasable selection builds the Buy button (fixture sanity)")
+	var rb_ev := InputEventJoypadButton.new()
+	rb_ev.button_index = JOY_BUTTON_RIGHT_SHOULDER as JoyButton
+	rb_ev.pressed = true
+	canvas.call("_input", rb_ev)
+	_assert(bool(canvas.get("_in_panel")),
+		"CM5 #11: RB enters panel mode through the canvas's own _input")
+	_assert(root.gui_get_focus_owner() == canvas.get("_buy_btn"),
+		"CM5 #11: panel entry seeds focus on Buy (the existing half-path, control)")
+	var old_buy = canvas.get("_buy_btn")
+	canvas.call("show_denial", buy_id, "Denied: pin refresh")
+	_assert(canvas.get("_buy_btn") != null
+			and canvas.get("_buy_btn") != old_buy,
+		"CM5 #11: the denial refresh rebuilt the Buy button")
+	(old_buy as Object).free()
+	if canvas.has_method("_emit_panel_focus"):
+		canvas.call("_emit_panel_focus")
+	_assert(root.gui_get_focus_owner() == canvas.get("_buy_btn"),
+		"CM5 #11: focus is re-seeded to the fresh Buy after a panel-mode refresh (pre-fix: focus died with the freed button)")
+	holder11.free()
+
+	# ---------- Item #12: the fishing polls behind a menu.
+	# The controller is driven through its own _process;
+	# the gate is the shared ui_menu_open census.
+	var holder12 := Node.new()
+	root.add_child(holder12)
+	current_scene = holder12
+	var fc = load(
+		"res://scripts/fishing/fishing_controller.gd").new()
+	holder12.add_child(fc)
+	_assert(int(fc.call("get_state")) == 0,
+		"CM5 #12: the controller starts idle (fixture sanity)")
+	Input.action_press("attack")
+	fc.call("_process", 0.016)
+	_assert(int(fc.call("get_state")) == 1,
+		"CM5 #12: an ungated press starts the cast (control)")
+	Input.action_release("attack")
+	fc.call("_process", 0.016)
+	_assert(int(fc.call("get_state")) == 2,
+		"CM5 #12: the release completes the cast (control)")
+	fc.free()
+	var fc2 = load(
+		"res://scripts/fishing/fishing_controller.gd").new()
+	holder12.add_child(fc2)
+	var gate12 := Node.new()
+	gate12.add_to_group("ui_menu_open")
+	holder12.add_child(gate12)
+	Input.action_press("attack")
+	fc2.call("_process", 0.016)
+	_assert(int(fc2.call("get_state")) == 0,
+		"CM5 #12: a press behind an open menu surface does NOT cast (pre-fix: the ungated poll cast)")
+	gate12.free()
+	fc2.call("_process", 0.016)
+	_assert(int(fc2.call("get_state")) == 0,
+		"CM5 #12: no phantom cast when the surface closes with the button still held (the gated press was spent)")
+	Input.action_release("attack")
+	fc2.call("_process", 0.016)
+	Input.action_press("attack")
+	fc2.call("_process", 0.016)
+	_assert(int(fc2.call("get_state")) == 1,
+		"CM5 #12: a fresh press after the menu closes casts again (the gate lifts)")
+	Input.action_release("attack")
+	holder12.free()
+
+	Input.mouse_mode = saved_mouse
+	current_scene = saved_scene
+	print("[Playtest] LOW cluster (fix-all-12 items #6-#12) done.")

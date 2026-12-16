@@ -369,6 +369,8 @@ func _ready() -> void:
 	NetworkManager.saved_class_notice_received.connect(_on_saved_class_notice)
 	NetworkManager.lobby_members_changed.connect(_refresh_staging_roster)
 	NetworkManager.lobby_members_changed.connect(_refresh_lobby_strip)
+	# Fix-all-12 item #10: the Mode hint follows the live source.
+	InputSource.changed.connect(_on_input_source_changed)
 	# Issue #315: Factions-tab occupant names track the roster.
 	NetworkManager.lobby_members_changed.connect(_refresh_faction_rows)
 	# Issue #9 Phase 1: refresh the leaderboard rows when downloads land.
@@ -435,6 +437,8 @@ func _show_phase(phase_name: String) -> void:
 		_layout_carousel(false)
 	for p in _phases:
 		p.visible = (p.name == phase_name)
+	if phase_name == "ModePhase":
+		_refresh_mode_hint()
 	# Issue #70: ensure LAN UI exists when Host/Join phases show.
 	if phase_name == "HostPhase":
 		_build_host_lan_ui()
@@ -512,9 +516,13 @@ func _show_lobby(title: String, can_start: bool) -> void:
 
 ## Issue #152 (2A-1): pad Back + host tab switching. B (ui_cancel on
 ## the pad) invokes the SAME handler as the visible surface's
-## on-screen Back/Close — one code path per surface. Keyboard Esc is
-## deliberately NOT routed here: no menu surface consumed it before,
-## and it keeps exactly that behavior; Tab stays focus navigation.
+## on-screen Back/Close — one code path per surface. Keyboard Esc
+## was deliberately NOT routed here under #152 (no menu surface
+## consumed it before); fix-all-12 item #8 (Jesse's fix-all ruling)
+## overrides that asymmetry: Esc now routes Back on the keyboard
+## too, with one exception — while a text field holds focus, Esc
+## keeps its field meaning (release focus) and never backs out of
+## a phase mid-typing. Tab stays focus navigation.
 func _input(event: InputEvent) -> void:
 	# Issue #152: Godot's Range controls adjust only on real key
 	# events — a pad ui_left/right press on a focused slider falls
@@ -548,8 +556,30 @@ func _input(event: InputEvent) -> void:
 			_host_tab_container.current_tab = t
 		get_viewport().set_input_as_handled()
 		return
-	if event is InputEventJoypadButton and event.is_action_pressed("ui_cancel"):
+	if event.is_action_pressed("ui_cancel"):
+		if event is InputEventKey:
+			var foc := get_viewport().gui_get_focus_owner()
+			if foc is LineEdit or foc is TextEdit:
+				return
 		_menu_back()
+
+
+## Fix-all-12 item #10: the Mode phase hint names the CURRENT
+## family's verbs — the tscn's authored text is the pad form;
+## keyboard/mouse gets its own line. Refreshed when the phase
+## shows and on every source switch while the menu lives.
+func _refresh_mode_hint() -> void:
+	var hint := (%ModePhase as Control).get_node_or_null(
+		"HintLabel") as Label
+	if hint == null:
+		return
+	hint.text = "< > Page    A Select    B Back" \
+		if InputSource.is_pad() else \
+		"< > Page    Enter Select    Esc Back"
+
+
+func _on_input_source_changed(_source: int) -> void:
+	_refresh_mode_hint()
 
 
 func _menu_back() -> void:

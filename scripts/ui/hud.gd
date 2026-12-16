@@ -450,8 +450,9 @@ func _build_bounty_tracker() -> void:
 
 
 ## Potion quick-slot (Jesse's feature): small slot left of the ability bar.
-## Left-click cycles the equipped potion type (only types in inventory).
-## H drinks via Player.use_item(). Code-built for bare-script harnesses.
+## Activating the slot cycles the equipped potion type (only types in
+## inventory). H drinks via Player.use_item(). Code-built for
+## bare-script harnesses.
 func _build_potion_slot() -> void:
 	if _potion_button != null:
 		return
@@ -463,7 +464,7 @@ func _build_potion_slot() -> void:
 	_potion_button.offset_top = -76.0
 	_potion_button.offset_right = -232.0
 	_potion_button.offset_bottom = -12.0
-	_potion_button.tooltip_text = PromptText.resolve("Left-click: cycle potion type. {potion}: drink.")
+	_potion_button.tooltip_text = PromptText.resolve("{choose}: cycle potion type. {potion}: drink.")
 	_potion_button.pressed.connect(_cycle_potion)
 	# Count label (bottom-right of the slot).
 	_potion_count_label = Label.new()
@@ -553,10 +554,10 @@ func refresh_potion_slot() -> void:
 	_potion_button.add_theme_stylebox_override("pressed", sbp)
 	_potion_button.text = POTION_NAMES[equipped]
 	_potion_count_label.text = "x%d" % int(counts[equipped])
-	_potion_button.tooltip_text = PromptText.resolve("%s Potion x%d — Left-click: cycle. {potion}: drink." % [POTION_NAMES[equipped], int(counts[equipped])])
+	_potion_button.tooltip_text = PromptText.resolve("%s Potion x%d — {choose}: cycle. {potion}: drink." % [POTION_NAMES[equipped], int(counts[equipped])])
 
 
-## Left-click: cycle to the next potion type the player actually has.
+## Activate: cycle to the next potion type the player actually has.
 func _cycle_potion() -> void:
 	if _potion_player == null or not is_instance_valid(_potion_player):
 		return
@@ -690,10 +691,14 @@ func _build_pause_tabs() -> void:
 ## Keybind rows for the Keybinds tab: one row per KEYBIND_ACTIONS
 ## entry — {"action", "display", "bindings"} — with the bindings
 ## rendered from the LIVE InputMap, plus three summary rows for
-## controls that are not InputMap actions (mouse look, the RTS
-## command-view toggle, menu navigation). Pure data: the suite
-## pins coverage and binding truth against this, the panel below
-## only renders it.
+## controls the per-action list does not carry (look, the RTS
+## command-view toggle, menu navigation). The summary rows are
+## curated prose, not reads — there is no action to read for
+## look or the toggle — so fix-all-12 item #10 writes them to
+## name BOTH device families truthfully instead of the
+## keyboard-only forms they carried before. Pure data: the
+## suite pins coverage and binding truth against this, the
+## panel below only renders it.
 func keybind_rows() -> Array:
 	var rows: Array = []
 	for spec in KEYBIND_ACTIONS:
@@ -703,10 +708,10 @@ func keybind_rows() -> Array:
 			"display": str(spec[1]),
 			"bindings": _keybind_binding_text(action),
 		})
-	rows.insert(4, {"action": "", "display": "Look", "bindings": "Mouse"})
-	rows.append({"action": "", "display": "Command View (RTS)", "bindings": "Tab"})
+	rows.insert(4, {"action": "", "display": "Look", "bindings": "Mouse, Pad Right Stick"})
+	rows.append({"action": "", "display": "Command View (RTS)", "bindings": "Tab (keyboard)"})
 	rows.append({"action": "", "display": "Menu Navigation",
-		"bindings": "Arrow Keys, Enter / Space, Esc"})
+		"bindings": "Arrow Keys / Pad D-Pad, Enter / Pad A, Esc / Pad B"})
 	return rows
 
 
@@ -754,7 +759,7 @@ static func _keybind_event_text(ev: InputEvent) -> String:
 		var pad_names := ["Pad A", "Pad B", "Pad X", "Pad Y", "Pad View",
 			"Pad Guide", "Pad Menu", "Pad LS Click", "Pad RS Click",
 			"Pad LB", "Pad RB", "Pad D-Pad Up", "Pad D-Pad Down",
-			"Pad D-Pad Left", "Pad D-Pad Right"]
+			"Pad D-Pad Left", "Pad D-Pad Right", "Pad Share"]
 		var bi := (ev as InputEventJoypadButton).button_index
 		if bi >= 0 and bi < pad_names.size():
 			return pad_names[bi]
@@ -1431,7 +1436,7 @@ func _on_dock_sell(merch: Node, item_id: String) -> void:
 var bounty_open := false
 var _bounty_tracker: Label = null
 # Potion quick-slot (Jesse's feature): HUD slot next to the ability bar.
-# Left-click cycles the equipped potion type; H drinks via Player.use_item().
+# Activating the slot cycles the equipped potion type; H drinks via Player.use_item().
 # Only cycles through types the player actually has in inventory.
 const POTION_IDS := ["health_potion", "swift_potion", "power_elixir"]
 const POTION_COLORS := {
@@ -1706,9 +1711,34 @@ func _input(event: InputEvent) -> void:
 			and not cipher_popup_open \
 			and (_tree_surface == null
 				or not _tree_surface.visible):
-		open_deep_tree(is_paused)
-		get_viewport().set_input_as_handled()
-		return
+		# Fix-all-12 item #6: on pad the action rides B — the
+		# universal Back verb. Back keeps its meaning while a
+		# HUD surface is open: a pad press there falls through
+		# to the ui_cancel handling below and closes the
+		# surface instead of opening the tree over it. The
+		# yield list mirrors _pad_back's own census (dialogs,
+		# class panel, inventory, pause — the cipher popup
+		# is excluded by the branch condition above). The
+		# keyboard's dedicated N is not a Back verb and keeps
+		# its historic reach (it opens over the pause, which
+		# open_deep_tree's from-pause path already handles).
+		var pad_back_first := false
+		if event is InputEventJoypadButton:
+			var class_panel := get_node_or_null(
+				"%ClassPanel") as Control
+			pad_back_first = is_paused or inventory_open \
+				or (_quit_dialog != null
+					and is_instance_valid(_quit_dialog)
+					and _quit_dialog.visible) \
+				or (_session_lost_dialog != null
+					and is_instance_valid(
+						_session_lost_dialog)) \
+				or (class_panel != null
+					and class_panel.visible)
+		if not pad_back_first:
+			open_deep_tree(is_paused)
+			get_viewport().set_input_as_handled()
+			return
 	if event is InputEventJoypadButton and event.is_action_pressed("ui_cancel"):
 		if _pad_back():
 			get_viewport().set_input_as_handled()
@@ -2412,7 +2442,7 @@ func _refresh_spec_list() -> void:
 	# Issue #217 (Jesse's order): the direct-key tip,
 	# styled like the unlock hint above.
 	var tip := Label.new()
-	tip.text = "Tip: press N to open the Deep Tree."
+	tip.text = PromptText.resolve("Tip: press {deep_tree_open} to open the Deep Tree.")
 	tip.add_theme_color_override("font_color",
 		Color(0.7, 0.7, 0.75))
 	tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -3984,8 +4014,11 @@ func _item_summary(item: ItemData) -> String:
 ## pad the same lines name the pad controls. The
 ## rogue's keyboard line is Jesse's own wording — F
 ## (the ability action carries both T and F; the label
-## table's canonical is T, so the rogue line is the
-## literal).
+## table's canonical is T). Fix-all-12 item #10: the
+## rogue line now READS that alternate key from the
+## live InputMap instead of carrying it as a literal,
+## so a rebind moves the hint with the binding; the
+## rendered text is unchanged while F is the alternate.
 func _ability_hint_text(p) -> String:
 	if p == null:
 		return ""
@@ -3993,12 +4026,28 @@ func _ability_hint_text(p) -> String:
 		"rogue":
 			if InputSource.is_pad():
 				return "Press %s to activate" % PromptText.label("ability")
-			return "Press F to activate"
+			return "Press %s to activate" % _ability_alt_key_label()
 		"warrior":
 			return "Press %s to activate" % PromptText.label("ability")
 		"architect":
 			return "%s to activate" % PromptText.label("attack_phrase")
 	return ""
+
+
+## The ability action's alternate keyboard binding, in player
+## words: the LAST key event bound to the action (binding
+## order is primary-first in project.godot — T, then F), or
+## the canonical PromptText label when only one key is bound.
+func _ability_alt_key_label() -> String:
+	var keys: Array = []
+	for ev in InputMap.action_get_events("ability"):
+		if ev is InputEventKey:
+			keys.append(ev)
+	if keys.size() >= 2:
+		var k := keys[keys.size() - 1] as InputEventKey
+		var code := k.physical_keycode if k.physical_keycode != 0 else k.keycode
+		return OS.get_keycode_string(code)
+	return PromptText.label("ability", 0)
 
 
 func _update_ability_hint(p) -> void:

@@ -46,6 +46,13 @@ const LABELS := {
 	"ping": {"kb": "G", "pad": "RS Click"},
 	"toggle_rod": {"kb": "V", "pad": "D-Pad Left"},
 	"build_menu": {"kb": "B", "pad": "D-Pad Right"},
+	# Fix-all-12 items #6/#9: the Deep Tree's dedicated key and
+	# the two voice verbs gain tokens (and pad bindings in
+	# project.godot: B, Share, Guide) — before this, any prompt
+	# naming them had to hardcode (hud.gd's "press N" tip did).
+	"deep_tree_open": {"kb": "N", "pad": "B"},
+	"voice_ptt": {"kb": "C", "pad": "Share"},
+	"voice_mute": {"kb": "M", "pad": "Guide"},
 	"close": {"kb": "Esc", "pad": "B"},
 	"move": {"kb": "WASD", "pad": "Left Stick"},
 	"look": {"kb": "mouse", "pad": "right stick"},
