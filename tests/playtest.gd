@@ -368,6 +368,7 @@ func _run() -> void:
 	_test_steam_menu_set_cm3()
 	_test_rts_conventions_cm4()
 	_test_low_cluster_cm5()
+	_test_steam_verbs_cb()
 	_print_results()
 	quit()
 
@@ -30543,6 +30544,8 @@ func _test_steam_input_150() -> void:
 		"jump", "attack", "alt_attack", "interact", "dash", "cycle_ability",
 		"ability", "start_wave", "potion", "inventory", "pause", "ping",
 		"toggle_rod", "build_menu",
+		# Carried item B: the Phase 5 verbs join the vocabulary.
+		"deep_tree_open", "voice_ptt", "voice_mute",
 		"ability_1", "ability_2", "ability_3", "ability_4", "ability_5",
 		"ability_6", "ability_7", "signature_ability",
 	]
@@ -49053,7 +49056,7 @@ func _test_steam_menu_set_cm3() -> void:
 			"cm3: localization token resolves for menu action " + aname)
 	var gbtns: Dictionary = (sets.get("gameplay", {}) as Dictionary).get("Button", {})
 	_assert(gbtns.size() == (aconsts["DIGITAL_ACTIONS"] as Array).size(),
-		"cm3: the gameplay set is unchanged (digital count still matches the adapter)")
+		"cm3: the gameplay set's digital count still matches the adapter (the set grew by carried item B's three verbs; agreement is the pin)")
 	# --- Adapter vocabulary agreement ---
 	var menu_const: Array = (aconsts.get("MENU_DIGITAL_ACTIONS", []) as Array).duplicate()
 	menu_const.sort()
@@ -49986,3 +49989,182 @@ func _test_low_cluster_cm5() -> void:
 	Input.mouse_mode = saved_mouse
 	current_scene = saved_scene
 	print("[Playtest] LOW cluster (fix-all-12 items #6-#12) done.")
+
+
+## Carried item B: the Steam Input extension for the Phase 5
+## verbs — deep_tree_open / voice_ptt / voice_mute join the
+## manifest's gameplay set and the adapter's vocabulary with
+## the gameplay half's fail-CLOSED discipline (their handles
+## are required at activation, like every gameplay digital;
+## the fail-soft pattern belongs to the separate menu set).
+## The pins drive the adapter through the CM3 fake backend
+## (the suite's venue for the Steam layer — no Steam client
+## exists in the VM) and read every binding expectation from
+## the InputMap itself (#196 doctrine). Context isolation
+## follows CM3: current_scene is a plain holder and stale
+## ui_menu_open markers are snapshotted and cleared for the
+## section's duration (restored at teardown), so the context
+## census reads only this section's own state and the
+## gameplay set is the set served.
+func _test_steam_verbs_cb() -> void:
+	print("[Playtest] Steam Input new verbs (carried item B)...")
+	var PT = load("res://scripts/ui/prompt_text.gd")
+	var ad = root.get_node("SteamInputAdapter")
+	var aconsts: Dictionary = ad.get_script().get_script_constant_map()
+	var verbs: Array[String] = ["deep_tree_open", "voice_ptt", "voice_mute"]
+	# --- Manifest: the gameplay set carries the three verbs ---
+	var mtxt := FileAccess.get_file_as_string("res://steam_input/hintergald_actions.vdf")
+	var man := _parse_vdf_150(mtxt)
+	var game: Dictionary = man.get("In Game Actions", {})
+	var sets: Dictionary = game.get("actions", {})
+	var gset: Dictionary = sets.get("gameplay", {})
+	var gbtns: Dictionary = gset.get("Button", {})
+	var loc: Dictionary = (game.get("localization", {}) as Dictionary).get("english", {})
+	for v in verbs:
+		_assert(str(gbtns.get(v, "")) == "#Action_" + v and loc.has("Action_" + v),
+			"cb: manifest gameplay set carries " + v + " with its localization token")
+	var digi: Array = aconsts["DIGITAL_ACTIONS"]
+	var ana: Array = aconsts["ANALOG_ACTIONS"]
+	_assert(gbtns.size() == digi.size(),
+		"cb: manifest gameplay digital count matches the adapter vocabulary")
+	# --- Adapter vocabulary: the verbs are gameplay digitals ---
+	var vocab: Array = aconsts["VOCABULARY"]
+	for v in verbs:
+		_assert(digi.has(v), "cb: DIGITAL_ACTIONS carries " + v + " (a required gameplay handle)")
+		_assert(vocab.has(v), "cb: VOCABULARY carries " + v + " (swap coverage)")
+	# --- Bound-event pins (#196 doctrine): INJECT mirrors the
+	# ACTUAL joypad bindings read from the InputMap, per verb.
+	var inject: Dictionary = aconsts.get("INJECT", {})
+	for v in verbs:
+		var want: Array = []
+		for e in InputMap.action_get_events(v):
+			if e is InputEventJoypadButton:
+				want.append("btn:%d" % (e as InputEventJoypadButton).button_index)
+		want.sort()
+		var got: Array = []
+		var spec: Array = inject.get(v, [])
+		if spec.size() == 2 and str(spec[0]) == "btn":
+			got.append("btn:%d" % int(spec[1]))
+		got.sort()
+		_assert(not want.is_empty() and got == want,
+			"cb: INJECT mirrors the InputMap joypad binding for " + v)
+	# --- Context isolation + binding snapshots (CM3 pattern) ---
+	var saved_scene = current_scene
+	var holder := Node.new()
+	root.add_child(holder)
+	current_scene = holder
+	var stale_markers: Array = get_nodes_in_group("ui_menu_open")
+	for n in stale_markers:
+		n.remove_from_group("ui_menu_open")
+	var desc := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			out.append(e.get_class() + ":" + str(e.get("device")) + ":" + str(e.get("button_index")) + ":" + str(e.get("axis")) + ":" + str(e.get("axis_value")) + ":" + str(e.get("physical_keycode")))
+		out.sort()
+		return out
+	var joy_devices := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			if e is InputEventJoypadButton or e is InputEventJoypadMotion:
+				out.append(int(e.get("device")))
+		out.sort()
+		return out
+	var before: Dictionary = {}
+	for v in verbs:
+		before[v] = desc.call(v)
+	# --- Activation with a complete configuration ---
+	var real_backend = ad.backend
+	var real_inited = bool(ad.get("_input_inited"))
+	var fake := _FakeSteamBackendCM3.new()
+	for i in digi.size():
+		fake.digital_handles[digi[i]] = 100 + i
+	for i in ana.size():
+		fake.analog_handles[ana[i]] = 200 + i
+	var menu_const: Array = aconsts["MENU_DIGITAL_ACTIONS"]
+	for i in menu_const.size():
+		fake.digital_handles[menu_const[i]] = 300 + i
+	fake.origins["deep_tree_open"] = 601
+	fake.origins["voice_ptt"] = 602
+	fake.origins["voice_mute"] = 603
+	ad.set_backend(fake)
+	_assert(bool(ad.try_activate()) and bool(ad.active), "cb: full session activates")
+	_assert(str(ad.get("_active_set")) == "gameplay",
+		"cb: premise — the gameplay set is served (no menu surface open)")
+	# --- Arbitration: the new verbs' bindings swap too ---
+	for v in verbs:
+		_assert(joy_devices.call(v) == [7],
+			"cb: arbitration swaps the joypad binding to the sentinel device for " + v)
+	var sizes_ok := true
+	for v in verbs:
+		if (desc.call(v) as Array).size() != (before[v] as Array).size():
+			sizes_ok = false
+	_assert(sizes_ok, "cb: arbitration keeps every keyboard/mouse binding in place for the three verbs")
+	# --- Origin routing + the #190 prompt tier ---
+	for v in verbs:
+		_assert(int(ad.call("binding_origin_for", v)) == int(fake.origins[v]),
+			"cb: origin routing resolves " + v + " against the gameplay set")
+	_assert(str(PT.call("label", "deep_tree_open", 1)) == "origin_601",
+		"cb: the #190 Steam tier renders deep_tree_open from its Steam origin (no PromptText change needed)")
+	_assert(str(PT.call("label", "voice_ptt", 1)) == "origin_602",
+		"cb: the #190 Steam tier renders voice_ptt from its Steam origin")
+	_assert(str(PT.call("label", "voice_mute", 1)) == "origin_603",
+		"cb: the #190 Steam tier renders voice_mute from its Steam origin")
+	_assert(str(PT.call("label", "deep_tree_open", 0)) == "N",
+		"cb: a keyboard prompt for deep_tree_open never renders a controller origin (source gate)")
+	# --- Edges: Steam-side state lands on the verbs ---
+	ad.emitted.clear()
+	fake.digital["deep_tree_open"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("deep_tree_open"),
+		"cb: a Steam deep_tree_open edge lands on the action")
+	_assert(ad.emitted.size() == 1 and ad.emitted[0][0] == "deep_tree_open" and ad.emitted[0][1] == true,
+		"cb: the deep_tree_open press edge was injected exactly once")
+	fake.digital["deep_tree_open"] = false
+	ad.tick()
+	_assert(not Input.is_action_pressed("deep_tree_open"),
+		"cb: the deep_tree_open release lands")
+	fake.digital["voice_ptt"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("voice_ptt"),
+		"cb: a Steam voice_ptt edge lands (push-to-talk held state)")
+	fake.digital["voice_ptt"] = false
+	ad.tick()
+	_assert(not Input.is_action_pressed("voice_ptt"),
+		"cb: the voice_ptt release lands")
+	fake.digital["voice_mute"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("voice_mute"),
+		"cb: a Steam voice_mute edge lands")
+	fake.digital["voice_mute"] = false
+	ad.tick()
+	_assert(not Input.is_action_pressed("voice_mute"),
+		"cb: the voice_mute release lands")
+	# --- Fail-closed: a missing handle for a new verb fails
+	# the whole activation closed (gameplay discipline — the
+	# fail-soft pattern belongs to the separate menu set) ---
+	ad.deactivate("cb")
+	fake.digital_handles["voice_mute"] = 0
+	_assert(not bool(ad.try_activate()) and not bool(ad.active),
+		"cb: one missing new-verb handle -> native fallback (fail-closed, not fail-soft)")
+	var pristine := true
+	for v in verbs:
+		if desc.call(v) != before[v]:
+			pristine = false
+	_assert(pristine, "cb: bindings pristine after the failed activation")
+	fake.digital_handles["voice_mute"] = 100 + digi.find("voice_mute")
+	# --- Full cycle: re-activate, deactivate, exact restore ---
+	_assert(bool(ad.try_activate()) and bool(ad.active), "cb: re-activation with the complete handle set")
+	ad.deactivate("cb done")
+	var restored := true
+	for v in verbs:
+		if desc.call(v) != before[v]:
+			restored = false
+	_assert(restored, "cb: native bindings for the three verbs restored exactly after the cycle")
+	ad.set_backend(real_backend)
+	ad.set("_input_inited", real_inited)
+	_assert(not bool(ad.active), "cb: adapter left inactive with its real backend")
+	for n in stale_markers:
+		n.add_to_group("ui_menu_open")
+	current_scene = saved_scene
+	holder.free()
+	print("[Playtest] Steam Input new verbs (carried item B) done.")

@@ -4,7 +4,10 @@
 
 - `hintergald_actions.vdf` — the action manifest (Valve "In Game Actions"
   format). Two action sets. The gameplay set: analog `move` / `look` plus
-  14 digital actions named 1:1 after the game's InputMap verbs. The menu
+  17 digital actions named 1:1 after the game's InputMap verbs (the
+  original 14, plus `deep_tree_open` / `voice_ptt` / `voice_mute` —
+  carried item B: the verbs fix-all-12 Phase 5 bound natively, now with
+  a Steam Input basis as well). The menu
   set (fix-all-12 item #3): the 8 `ui_*` verbs the menus consume, so menu
   navigation under Steam Input is served by the game instead of Steam's
   default emulation — the adapter activates the menu set automatically
@@ -46,6 +49,15 @@ exactly — same hands, whichever layer serves the pad:
 | X button            | interact       | Back / View         | inventory    |
 | Left stick click    | dash           | Start / Menu        | pause        |
 | LB and RB (both)    | cycle_ability  | Right stick click   | ping         |
+| B button            | deep_tree_open | Share button        | voice_ptt    |
+| Guide button        | voice_mute     |                     |              |
+
+The B / Share / Guide row is the Phase 5 native pad map for the three
+newer verbs, mirrored like the rest. Guide and Share are
+system-adjacent: on some platforms the OS or the Steam overlay may
+claim them before the game sees them (the caveat recorded for the
+native map in fix-all-12 Phase 5) — no existing verb is displaced by
+either binding.
 
 Menu set defaults (same mirroring rule — the native `ui_*` pad map):
 

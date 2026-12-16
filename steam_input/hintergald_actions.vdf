@@ -34,6 +34,9 @@
 				"ping"			"#Action_ping"
 				"toggle_rod"		"#Action_toggle_rod"
 				"build_menu"		"#Action_build_menu"
+				"deep_tree_open"	"#Action_deep_tree_open"
+				"voice_ptt"		"#Action_voice_ptt"
+				"voice_mute"		"#Action_voice_mute"
 			}
 		}
 		"menu"
@@ -73,6 +76,9 @@
 			"Action_ping"		"Ping"
 			"Action_toggle_rod"	"Toggle Fishing Rod"
 			"Action_build_menu"	"Build Menu"
+			"Action_deep_tree_open"	"Deep Tree"
+			"Action_voice_ptt"	"Voice Push-to-Talk"
+			"Action_voice_mute"	"Voice Mute"
 			"Set_Menu"		"Menu"
 			"Action_ui_accept"	"Accept"
 			"Action_ui_cancel"	"Cancel"

@@ -51,6 +51,25 @@ extends Node
 ## the manifest and publishing an official configuration that
 ## includes the menu set — is Jesse's step (README 5B); until
 ## then, handles do not resolve and native serves, as before.
+##
+## Carried item B: deep_tree_open, voice_ptt, and voice_mute —
+## the verbs fix-all-12 Phase 5 gave native pad bindings and
+## PromptText tokens — join the gameplay set here, so a
+## Steam-virtualized pad has an in-game basis for them too
+## (before this, their prompt tokens failed closed to the
+## native labels while Steam owned the pad). They are ordinary
+## gameplay-set digitals, so they take the gameplay half's
+## discipline, NOT the menu half's: their handles are REQUIRED
+## at activation (fail-closed, like every other gameplay
+## digital — the manifest and this adapter ship in the same
+## build, so a manifest missing them pairs with an adapter
+## that never asks). The INJECT shapes mirror the Phase 5
+## native pad map: B for the tree, Share (MISC1) for push-to-
+## talk, Guide for mute. Guide and Share are system-adjacent —
+## on some platforms the OS or the Steam overlay may claim
+## them first (the caveat Phase 5 recorded for the native
+## map); the sentinel injection reproduces the native
+## bindings' shapes regardless, and no existing verb moves.
 
 const SET_NAME := "gameplay"
 const MENU_SET_NAME := "menu"
@@ -59,6 +78,7 @@ const DIGITAL_ACTIONS: Array[String] = [
 	"jump", "attack", "alt_attack", "interact", "dash", "cycle_ability",
 	"ability", "start_wave", "potion", "inventory", "pause", "ping",
 	"toggle_rod", "build_menu",
+	"deep_tree_open", "voice_ptt", "voice_mute",
 ]
 ## Every action whose joypad bindings the arbitration swap covers
 ## (the full Phase 0/1 vocabulary; ability_1..7 and signature_ability
@@ -69,6 +89,7 @@ const VOCABULARY: Array[String] = [
 	"jump", "attack", "alt_attack", "interact", "dash", "cycle_ability",
 	"ability", "start_wave", "potion", "inventory", "pause", "ping",
 	"toggle_rod", "build_menu",
+	"deep_tree_open", "voice_ptt", "voice_mute",
 	"ability_1", "ability_2", "ability_3", "ability_4", "ability_5",
 	"ability_6", "ability_7", "signature_ability",
 ]
@@ -85,8 +106,10 @@ const SENTINEL_DEVICE := 7
 ## gate: if up reads inverted there, flip this one constant to -1.0.
 const STEAM_ANALOG_Y_SIGN := 1.0
 ## Injection shapes for the digital actions, mirroring the Phase 1
-## pad map (and the manifest's default-bindings table): "btn" =
-## joypad button, "trig" = trigger axis treated as a button.
+## pad map (and the manifest's default-bindings table); the three
+## carried-item-B verbs mirror the Phase 5 pad map instead (B /
+## Share / Guide): "btn" = joypad button, "trig" = trigger axis
+## treated as a button.
 const INJECT := {
 	"jump": ["btn", JOY_BUTTON_A],
 	"attack": ["trig", JOY_AXIS_TRIGGER_RIGHT],
@@ -102,6 +125,9 @@ const INJECT := {
 	"ping": ["btn", JOY_BUTTON_RIGHT_STICK],
 	"toggle_rod": ["btn", JOY_BUTTON_DPAD_LEFT],
 	"build_menu": ["btn", JOY_BUTTON_DPAD_RIGHT],
+	"deep_tree_open": ["btn", JOY_BUTTON_B],
+	"voice_ptt": ["btn", JOY_BUTTON_MISC1],
+	"voice_mute": ["btn", JOY_BUTTON_GUIDE],
 }
 ## The menu set's digital actions (fix-all-12 item #3): the ui_*
 ## verbs the menus consume, named 1:1 after the InputMap actions.
