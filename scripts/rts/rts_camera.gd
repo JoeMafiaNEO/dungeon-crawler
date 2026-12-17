@@ -2,6 +2,10 @@ class_name RTSCamera
 extends Camera3D
 ## Top-down RTS camera. command_view (Tab / pad R3) toggles between FPS and command view.
 ## Left-click/drag to select, right-click to order.
+## FCP Phase 3 (G5; F2/F5/F6): on pad, the right stick drives
+## a virtual cursor — A selects (hold + move drags the box),
+## X orders, LT/RT flicks step the zoom, and while placing,
+## A confirms / B cancels at the cursor. Left stick pans.
 
 var active := false
 ## Issue #302: standalone Warlord matches have no FPS player
@@ -25,6 +29,19 @@ var _radial_ctx: Dictionary = {}
 # in one group) + rally markers for the selected buildings.
 var _control_groups: Dictionary = {}
 var _rally_markers: Array = []
+# FCP Phase 3: the pad commanding layer. The cursor is a
+# screen-space point (INF = not seeded yet; seeds at the
+# viewport centre on first use and keeps its place across
+# view toggles). Every pad verb acts at this point through
+# the same _screen_to_ground projection the mouse uses —
+# one projection model, both devices.
+const PAD_CURSOR_SPEED := 620.0 # px/s — the Deep Tree cursor precedent
+const PAD_STICK_DEADZONE := 0.15 # get_axis is raw — this length gate IS the stick deadzone
+const PAD_ZOOM_COOLDOWN_MS := 220 # the Deep Tree trigger-flick cooldown
+var _pad_cursor := Vector2.INF
+var _pad_cursor_panel: Panel = null
+var _pad_drag_start := Vector2.INF
+var _pad_zoom_ready_msec := 0
 
 
 func _ready() -> void:
@@ -53,6 +70,21 @@ func setup(manager: RTSManager, p_faction: int) -> void:
 	var hud := get_tree().get_first_node_in_group("hud")
 	if hud:
 		hud.add_child(_drag_box)
+	# FCP Phase 3: the pad cursor reticle — a screen-space
+	# panel in the drag box's style, so its size (and
+	# legibility) is constant at every zoom step.
+	_pad_cursor_panel = Panel.new()
+	var pstyle := StyleBoxFlat.new()
+	pstyle.bg_color = Color(0.45, 0.9, 1.0, 0.10)
+	pstyle.border_color = Color(0.55, 0.95, 1.0, 0.95)
+	pstyle.set_border_width_all(2)
+	pstyle.set_corner_radius_all(3)
+	_pad_cursor_panel.add_theme_stylebox_override("panel", pstyle)
+	_pad_cursor_panel.size = Vector2(20, 20)
+	_pad_cursor_panel.visible = false
+	_pad_cursor_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	if hud:
+		hud.add_child(_pad_cursor_panel)
 	# Issue #295: radial wheel, full-rect overlay.
 	_radial = RTSRadialMenu.new()
 	_radial.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -65,6 +97,7 @@ func setup(manager: RTSManager, p_faction: int) -> void:
 
 
 func _process(delta: float) -> void:
+	_refresh_pad_cursor()
 	if not active:
 		return
 	# WASD pan. Fix-all-12 item #5: PHYSICAL key positions, the
@@ -80,20 +113,63 @@ func _process(delta: float) -> void:
 		dir.x -= 1
 	if Input.is_physical_key_pressed(KEY_D):
 		dir.x += 1
-	# Edge scroll (mouse at screen border pans).
-	var vp := get_viewport().get_visible_rect().size
-	var mp := get_viewport().get_mouse_position()
-	var margin := 12.0
-	if mp.x < margin:
-		dir.x -= 1
-	elif mp.x > vp.x - margin:
-		dir.x += 1
-	if mp.y < margin:
-		dir.y -= 1
-	elif mp.y > vp.y - margin:
-		dir.y += 1
+	# FCP Phase 3: left-stick pan, pad family only. The move
+	# actions carry the stick (axes 0/1) beside the WASD/arrow
+	# keys; merged per axis by the stronger deflection, so a
+	# pushed stick never stacks past the shipped pan speed
+	# (the result is normalized below either way). The family
+	# gate is load-bearing, not cosmetic: action strength
+	# matches key LABELS, the poll above reads POSITIONS
+	# (the CM4 #5 convention) — ungated, a key labeled W at
+	# the Z position would masquerade as stick input.
+	if _pad_family():
+		var stick := Vector2(
+			Input.get_axis("move_left", "move_right"),
+			-Input.get_axis("move_back", "move_forward"))
+		if stick.length() > PAD_STICK_DEADZONE:
+			if absf(stick.x) > absf(dir.x):
+				dir.x = stick.x
+			if absf(stick.y) > absf(dir.y):
+				dir.y = stick.y
+	# Edge scroll (mouse at screen border pans). FCP Phase 3:
+	# only while the mouse owns the pointer — with the pad
+	# family live, the OS mouse sits wherever it was left
+	# (often at an edge) and must not pan the pad player's
+	# view.
+	if not _pad_family():
+		var vp := get_viewport().get_visible_rect().size
+		var mp := get_viewport().get_mouse_position()
+		var margin := 12.0
+		if mp.x < margin:
+			dir.x -= 1
+		elif mp.x > vp.x - margin:
+			dir.x += 1
+		if mp.y < margin:
+			dir.y -= 1
+		elif mp.y > vp.y - margin:
+			dir.y += 1
 	if dir != Vector2.ZERO:
 		position += Vector3(dir.x, 0, dir.y).normalized() * _pan_speed * delta
+	# FCP Phase 3: the pad cursor (right stick, the look
+	# actions — the Deep Tree cursor model's speed and
+	# deadzone). While the pad family is live the cursor is
+	# the pointer: the placement ghost and an in-flight drag
+	# box follow it exactly as they follow the mouse.
+	if _pad_family():
+		var look := Vector2(
+			Input.get_axis("look_left", "look_right"),
+			Input.get_axis("look_up", "look_down"))
+		if look.length() > PAD_STICK_DEADZONE:
+			_pad_cursor = _pad_cursor_pos() \
+				+ look * PAD_CURSOR_SPEED * delta
+			_pad_cursor = _pad_cursor.clamp(Vector2.ZERO,
+				get_viewport().get_visible_rect().size)
+		if _placing_type != "" and _ghost != null \
+				and is_instance_valid(_ghost):
+			_update_ghost(_pad_cursor_pos())
+		if _pad_drag_start != Vector2.INF:
+			_update_drag_box(_pad_drag_start, _pad_cursor_pos())
+		_refresh_pad_cursor()
 
 
 func _input(event: InputEvent) -> void:
@@ -168,6 +244,84 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventMouseButton \
 			and get_viewport().gui_get_hovered_control() != null:
 		return
+	# FCP Phase 3 (G5; F2/F5/F6): pad commanding. Every verb
+	# below arrives as a joypad-shaped event matched through
+	# an InputMap action — never a raw button poll — so the
+	# Steam adapter's injected shapes land on the same reads
+	# (jump -> A for ui_accept, deep_tree_open -> B for
+	# ui_cancel, interact -> X, the attack trigger axes for
+	# zoom), and keyboard events can never enter this block:
+	# keyboard behaviour is untouched. Two standing guards:
+	# while a UI control holds focus, pad buttons belong to
+	# the UI (the focus form of the #180 doctrine above);
+	# while the radial is open, its pad verbs belong to
+	# Phase 4, so the core verbs stay out of its way.
+	var focus_owned := get_viewport().gui_get_focus_owner() != null
+	var radial_open := _radial != null and _radial.is_open()
+	if event is InputEventJoypadMotion:
+		# F5: LT/RT flicks step the zoom ladder — the Deep
+		# Tree trigger precedent (axis past 0.5 on a shared
+		# cooldown). RT steps in, LT steps out: the same
+		# steps the wheel takes. While placing, the mouse
+		# wheel cannot zoom either (the placement branch
+		# below returns first), so the flicks yield there.
+		var jm := event as InputEventJoypadMotion
+		if _placing_type == "" \
+				and (jm.axis == JOY_AXIS_TRIGGER_LEFT \
+					or jm.axis == JOY_AXIS_TRIGGER_RIGHT) \
+				and jm.axis_value > 0.5 \
+				and Time.get_ticks_msec() >= _pad_zoom_ready_msec:
+			_pad_zoom_ready_msec = Time.get_ticks_msec() \
+				+ PAD_ZOOM_COOLDOWN_MS
+			_apply_zoom_step(-5.0 if jm.axis \
+				== JOY_AXIS_TRIGGER_RIGHT else 5.0)
+	if event is InputEventJoypadButton:
+		var jbp := event as InputEventJoypadButton
+		if jbp.pressed and not focus_owned and not radial_open:
+			if _placing_type != "":
+				# F6: A confirms at the cursor, B cancels
+				# — ui_accept / ui_cancel, the game's
+				# universal pair. The handled mark claims
+				# the press: this camera's _input runs
+				# ahead of the HUD's, so B's other reader
+				# (deep_tree_open) never sees a placement
+				# cancel.
+				if event.is_action_pressed("ui_accept"):
+					_confirm_placement(_pad_cursor_pos())
+					get_viewport().set_input_as_handled()
+					return
+				elif event.is_action_pressed("ui_cancel"):
+					cancel_placement()
+					get_viewport().set_input_as_handled()
+					return
+			elif event.is_action_pressed("ui_accept"):
+				# Select: the press arms a possible drag
+				# at the cursor; the release decides
+				# click vs box by travel, exactly like
+				# the mouse below.
+				_pad_drag_start = _pad_cursor_pos()
+			elif event.is_action_pressed("interact"):
+				# Order: the right-click handler, at the
+				# cursor.
+				_issue_order(_pad_cursor_pos())
+				get_viewport().set_input_as_handled()
+		elif not jbp.pressed \
+				and event.is_action_released("ui_accept") \
+				and _pad_drag_start != Vector2.INF:
+			var drag_from := _pad_drag_start
+			_pad_drag_start = Vector2.INF
+			_drag_box.visible = false
+			if not focus_owned and not radial_open \
+					and _placing_type == "":
+				# Pad selection is non-additive this
+				# phase: the mouse's Shift modifier has
+				# no pad counterpart yet (Phase 4 owns
+				# pad modifiers).
+				if _pad_cursor_pos().distance_to(drag_from) < 10.0:
+					_select_single(_pad_cursor_pos(), false)
+				else:
+					_select_box(drag_from,
+						_pad_cursor_pos(), false)
 	# Placement mode: ghost follows mouse, left-click places, right-click cancels.
 	if _placing_type != "":
 		if event is InputEventMouseMotion:
@@ -217,11 +371,9 @@ func _input(event: InputEvent) -> void:
 	# Mouse wheel: zoom (Jesse 2026-10-11: 6m close-up to 40m wide).
 	if event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			_zoom = clampf(_zoom - 5.0, 6.0, 40.0)
-			position.y = _zoom
+			_apply_zoom_step(-5.0)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			_zoom = clampf(_zoom + 5.0, 6.0, 40.0)
-			position.y = _zoom
+			_apply_zoom_step(5.0)
 	# Drag box visual.
 	if event is InputEventMouseMotion and _drag_start != Vector2.INF:
 		_update_drag_box(_drag_start, event.position)
@@ -277,6 +429,14 @@ func toggle() -> void:
 				if rhud.has_method("hide_train_menu"):
 					rhud.call("hide_train_menu")
 			cancel_placement()
+			# FCP Phase 3: a view change drops a pad drag
+			# in flight — the pad drag is state, so unlike
+			# the event-scoped mouse drag it must be reset
+			# explicitly or its release would land in the
+			# other view.
+			_pad_drag_start = Vector2.INF
+			if _drag_box != null:
+				_drag_box.visible = false
 	if active:
 		# Position above player's town hall.
 		var th := _find_my_townhall()
@@ -305,6 +465,64 @@ func _screen_to_ground(screen_pos: Vector2) -> Vector3:
 	var plane := Plane(Vector3.UP, 0)
 	var hit = plane.intersects_ray(from, dir)
 	return hit if hit else Vector3.ZERO
+
+
+## The zoom ladder (Jesse 2026-10-11: 6 m close-up to 40 m
+## wide, 5 m steps) — one step function for the mouse wheel
+## and the pad trigger flicks (FCP Phase 3, F5).
+func _apply_zoom_step(step: float) -> void:
+	_zoom = clampf(_zoom + step, 6.0, 40.0)
+	position.y = _zoom
+
+
+## FCP Phase 3: is the pad the live input family? The
+## pointer belongs to whichever family acted last
+## (InputSource): any mouse motion hands it back to the
+## mouse and the pad cursor hides; any pad input takes it
+## over again where the cursor left off.
+func _pad_family() -> bool:
+	return InputSource.is_pad()
+
+
+## The pad cursor's screen position, seeding at the
+## viewport centre on first use.
+func _pad_cursor_pos() -> Vector2:
+	if _pad_cursor == Vector2.INF:
+		_pad_cursor = get_viewport().get_visible_rect().size * 0.5
+	return _pad_cursor
+
+
+## The HUD surface the camera's overlays parent to (the
+## "hud" group, else the host's RTSHUD — the drag box's
+## lazy-parent fallback, shared).
+func _hud_parent() -> Node:
+	var hud := get_tree().get_first_node_in_group("hud")
+	if hud == null:
+		var dungeon := get_tree().get_first_node_in_group("dungeon")
+		hud = dungeon.get_node_or_null("RTSHUD") if dungeon else null
+	return hud
+
+
+## Keep the pad cursor reticle where the cursor is, visible
+## only while this camera is the active view and the pad
+## owns the pointer.
+func _refresh_pad_cursor() -> void:
+	if _pad_cursor_panel == null:
+		return
+	# Lazy-parent: the HUD may not have existed when
+	# setup() ran.
+	if _pad_cursor_panel.get_parent() == null:
+		var hud := _hud_parent()
+		if hud != null:
+			hud.add_child(_pad_cursor_panel)
+		else:
+			return
+	var show := active and _pad_family() \
+		and _pad_cursor != Vector2.INF
+	_pad_cursor_panel.visible = show
+	if show:
+		_pad_cursor_panel.position = _pad_cursor \
+			- _pad_cursor_panel.size * 0.5
 
 
 ## Issue #296 (RTS F3, spec §3): the selection model is
@@ -804,10 +1022,7 @@ func _update_drag_box(p1: Vector2, p2: Vector2) -> void:
 		return
 	# Lazy-parent: the HUD may not have existed when setup() ran.
 	if _drag_box.get_parent() == null:
-		var hud := get_tree().get_first_node_in_group("hud")
-		if hud == null:
-			var dungeon := get_tree().get_first_node_in_group("dungeon")
-			hud = dungeon.get_node_or_null("RTSHUD") if dungeon else null
+		var hud := _hud_parent()
 		if hud != null:
 			hud.add_child(_drag_box)
 		else:

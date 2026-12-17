@@ -372,6 +372,7 @@ func _run() -> void:
 	_test_potion_hint_cc()
 	_test_fcp_command_routing()
 	_test_fcp_ability_wheel()
+	_test_fcp_topdown_pad()
 	_print_results()
 	quit()
 
@@ -49496,6 +49497,15 @@ func _test_rts_conventions_cm4() -> void:
 	# first (headless mouse sits at (0,0), so edge scroll adds a
 	# constant diagonal to every measure — deltas compare
 	# against the no-key baseline, not against zero).
+	# FCP Phase 3 deliberate fixture pin: edge scroll is now
+	# pad-family-gated (mouse-only by design), so the constant-
+	# diagonal premise only holds with the family pinned to
+	# keyboard/mouse for the whole measure — an earlier section
+	# can leave InputSource on PAD. KB_MOUSE is the resting
+	# family; sections that care set their own.
+	var src_node := root.get_node_or_null("InputSource")
+	if src_node != null:
+		src_node.call("set_source", 0) # KB_MOUSE
 	var pan_pos0: Vector3 = cam.position
 	cam.call("_process", 0.05)
 	var base_d: Vector3 = cam.position - pan_pos0
@@ -51041,3 +51051,396 @@ func _test_fcp_ability_wheel() -> void:
 		if is_instance_valid(n):
 			n.add_to_group("train_chart")
 	print("[Playtest] FCP Phase 2 (ability wheel + Q6 reversal) done.")
+
+
+## FCP Phase 3 (G5; F2(a)/F5(a)/F6(a)): top-down pad
+## commanding in rts_camera.gd — the right-stick virtual
+## cursor, A select (tap) + hold-drag box, X order, LT/RT
+## stepped zoom, placement A confirm / B cancel at the
+## cursor, left-stick pan, and the edge-scroll family gate.
+## The fixture is the #180 SubViewport rig (own world, fed
+## mouse state) with #296-style self-calibration: every
+## screen point is derived from the camera's own
+## unproject_position, so the legs read the projection
+## round-trip, not a hardcoded pixel map. New-surface state
+## is read via get()/has_method() so the section fails as
+## designed asserts (never aborts) against the unmodified
+## tree.
+func _test_fcp_topdown_pad() -> void:
+	print("[Playtest] FCP Phase 3 (top-down pad commanding)...")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	var set_family := func(pad: bool) -> void:
+		IS.call("set_source", 1 if pad else 0)
+	# ---------- (a) Bound events (#196 doctrine): the pad
+	# verbs ride the universal pair + interact.
+	var has_btn := func(action_name: String, idx: int) -> bool:
+		for e in InputMap.action_get_events(action_name):
+			if e is InputEventJoypadButton \
+					and int((e as InputEventJoypadButton).button_index) == idx:
+				return true
+		return false
+	_assert(has_btn.call("ui_accept", JOY_BUTTON_A),
+		"fcp3: ui_accept binds pad A (the select / confirm verb)")
+	_assert(has_btn.call("ui_cancel", JOY_BUTTON_B),
+		"fcp3: ui_cancel binds pad B (the placement-cancel verb)")
+	_assert(has_btn.call("interact", JOY_BUTTON_X),
+		"fcp3: interact binds pad X (the order verb)")
+	# ---------- (b) Steam parity (F10(a)): no new action was
+	# needed — the verbs ride shapes the gameplay set already
+	# injects, and the stick polls ride vocabulary actions.
+	var ad = root.get_node("SteamInputAdapter")
+	var aconsts: Dictionary = ad.get_script().get_script_constant_map()
+	var digi: Array = aconsts["DIGITAL_ACTIONS"]
+	var vocab: Array = aconsts["VOCABULARY"]
+	var inject: Dictionary = aconsts["INJECT"]
+	_assert((inject.get("jump", []) as Array) == ["btn", JOY_BUTTON_A],
+		"fcp3: Steam injects A as jump's shape — the button ui_accept reads")
+	_assert((inject.get("deep_tree_open", []) as Array) == ["btn", JOY_BUTTON_B],
+		"fcp3: Steam injects B as deep_tree_open's shape — the button ui_cancel reads")
+	_assert((inject.get("interact", []) as Array) == ["btn", JOY_BUTTON_X],
+		"fcp3: Steam injects X as interact itself (a gameplay digital)")
+	_assert((inject.get("attack", []) as Array) == ["trig", JOY_AXIS_TRIGGER_RIGHT]
+			and (inject.get("alt_attack", []) as Array) == ["trig", JOY_AXIS_TRIGGER_LEFT],
+		"fcp3: Steam injects the triggers as the attack axes — the zoom-flick axes")
+	_assert(digi.has("jump") and digi.has("interact") and digi.has("deep_tree_open"),
+		"fcp3: the A / X / B shape sources are required gameplay handles (fail-closed set complete)")
+	var axes_covered := true
+	for a in ["move_left", "move_right", "move_forward", "move_back",
+			"look_left", "look_right", "look_up", "look_down"]:
+		if not vocab.has(a):
+			axes_covered = false
+	_assert(axes_covered,
+		"fcp3: the move / look actions the cursor + pan poll are in the arbitration vocabulary (Steam sticks reach them)")
+	# ---------- (c) Source pins.
+	var cam_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/rts_camera.gd")
+	_assert(cam_src.contains("event.is_action_pressed(\"ui_accept\")")
+			and cam_src.contains("event.is_action_pressed(\"ui_cancel\")")
+			and cam_src.contains("event.is_action_pressed(\"interact\")"),
+		"fcp3: the camera reads the pad verbs through the ui_accept / ui_cancel / interact actions [source pin]")
+	_assert(cam_src.contains("Input.get_axis(\"look_left\", \"look_right\")"),
+		"fcp3: the cursor polls the look actions (no raw joypad polling) [source pin]")
+	_assert(cam_src.contains("is_physical_key_pressed(KEY_W)"),
+		"fcp3: the shipped WASD physical pan poll is preserved [source pin]")
+	# ---------- Fixture (the #180 SubViewport rig).
+	var displaced: Dictionary = {}
+	for g in ["dungeon", "rts_manager", "rts_camera", "rts_units",
+			"rts_buildings", "players", "rts_resources"]:
+		displaced[g] = []
+		for n in get_nodes_in_group(g):
+			displaced[g].append(n)
+			n.remove_from_group(g)
+	var prev_scene = current_scene
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var CamScript: GDScript = load("res://scripts/rts/rts_camera.gd")
+	var sub := SubViewport.new()
+	sub.size = Vector2i(400, 300)
+	sub.own_world_3d = true
+	sub.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(sub)
+	var holder := Node3D.new()
+	holder.name = "FCP3Holder"
+	sub.add_child(holder)
+	current_scene = holder
+	var mgr: Node = MgrScript.new()
+	holder.add_child(mgr)
+	var dstub := _DungeonStub180.new()
+	holder.add_child(dstub)
+	dstub.add_to_group("dungeon")
+	var stub_rts := Node3D.new()
+	stub_rts.name = "RTS"
+	dstub.add_child(stub_rts)
+	# The camera's overlays lazy-parent to the host's RTSHUD
+	# when no "hud" group node exists (the section-only tree
+	# has none) — a bare namesake is enough: every RTS HUD
+	# call site is has_method-guarded.
+	var stub_hud := Node.new()
+	stub_hud.name = "RTSHUD"
+	dstub.add_child(stub_hud)
+	var mk_unit := func(id: int, utype: String, pos: Vector3) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % id
+		holder.add_child(u)
+		u.call("setup", 0, utype, null)
+		u.set("unit_id", id)
+		u.add_to_group("rts_units")
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var v1 = mk_unit.call(961, "villager", Vector3(460, 0, 460))
+	var v2 = mk_unit.call(962, "villager", Vector3(455, 0, 460))
+	var v3 = mk_unit.call(963, "villager", Vector3(430, 0, 460))
+	var cam = CamScript.new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.position = Vector3(460, 40, 460)
+	cam.rotation = Vector3(-PI / 2, 0, 0)
+	cam.set("active", true)
+	# Rig premise: the projection round-trips in this
+	# viewport (a control leg — it holds on both trees).
+	var premise: Vector3 = cam.call("_screen_to_ground",
+		cam.call("unproject_position", v1.global_position))
+	_assert(premise.distance_to(v1.global_position) < 0.5,
+		"fcp3: rig premise — the camera's projection round-trips in the fixture viewport")
+	# Event + state helpers (guarded for the unmodified tree).
+	var joy_btn := func(idx: int, pressed: bool) -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		return e
+	var trig := func(axis: int, val: float) -> InputEventJoypadMotion:
+		var e := InputEventJoypadMotion.new()
+		e.axis = axis
+		e.axis_value = val
+		return e
+	var mbtn := func(idx: int, pressed: bool, pos: Vector2) -> InputEventMouseButton:
+		var e := InputEventMouseButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		e.position = pos
+		e.global_position = pos
+		return e
+	var mmot := func(pos: Vector2) -> InputEventMouseMotion:
+		var e := InputEventMouseMotion.new()
+		e.position = pos
+		e.global_position = pos
+		return e
+	var set_cursor := func(p: Vector2) -> void:
+		if cam.has_method("_pad_cursor_pos"):
+			cam.set("_pad_cursor", p)
+	var get_cursor := func() -> Variant:
+		return cam.get("_pad_cursor")
+	var reset_cooldown := func() -> void:
+		if cam.has_method("_apply_zoom_step"):
+			cam.set("_pad_zoom_ready_msec", 0)
+	var release_axes := func() -> void:
+		for a in ["look_left", "look_right", "look_up", "look_down",
+				"move_left", "move_right", "move_forward", "move_back"]:
+			Input.action_release(a)
+	set_family.call(true)
+	# ---------- (d) Cursor motion: seed, speed, deadzone.
+	if cam.has_method("_pad_cursor_pos"):
+		cam.call("_pad_cursor_pos")
+	var center = get_cursor.call()
+	_assert(center != null
+			and (center as Vector2).distance_to(Vector2(sub.size) * 0.5) < 1.0,
+		"fcp3: the pad cursor seeds at the viewport centre")
+	Input.action_press("look_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	var after_right = get_cursor.call()
+	_assert(after_right != null
+			and absf((after_right as Vector2).x - ((center as Vector2).x + 62.0)) < 2.0
+			and absf((after_right as Vector2).y - (center as Vector2).y) < 0.5,
+		"fcp3: the right stick moves the cursor at 620 px/s (the Deep Tree model)")
+	Input.action_press("look_down", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	var after_down = get_cursor.call()
+	_assert(after_down != null
+			and absf((after_down as Vector2).y - ((center as Vector2).y + 62.0)) < 2.0,
+		"fcp3: the right stick moves the cursor vertically at the same speed")
+	Input.action_press("look_right", 0.1)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(get_cursor.call() == after_down,
+		"fcp3: a sub-deadzone stick deflection does not move the cursor")
+	_assert(cam.position == Vector3(460, 40, 460),
+		"fcp3: cursor motion never pans the camera")
+	var panel = cam.get("_pad_cursor_panel")
+	_assert(panel != null and bool((panel as Control).visible),
+		"fcp3: the cursor reticle shows while the pad family owns the pointer")
+	# ---------- (e) Single select: the tap.
+	var p_v1: Vector2 = cam.call("unproject_position", v1.global_position)
+	set_cursor.call(p_v1)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(get_cursor.call() != null
+			and cam.get("_pad_drag_start") == p_v1,
+		"fcp3: an A press arms the drag at the cursor")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array) == [v1],
+		"fcp3: an A tap selects the unit at the cursor (through the mouse's own _select_single)")
+	_assert(cam.get("_pad_drag_start") == Vector2.INF
+			and not bool((cam.get("_drag_box") as Control).visible),
+		"fcp3: the tap leaves no drag state behind (no armed box)")
+	# ---------- (f) Drag box: hold + move, release applies;
+	# the mouse over the same rect selects the same set.
+	cam.call("_clear_selection")
+	var box_from: Vector2 = cam.call("unproject_position", v2.global_position) + Vector2(-20, -20)
+	var box_to: Vector2 = cam.call("unproject_position", v1.global_position) + Vector2(20, 20)
+	set_cursor.call(box_from)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	set_cursor.call(box_to)
+	cam.call("_process", 0.016)
+	_assert(bool((cam.get("_drag_box") as Control).visible),
+		"fcp3: holding A and moving the cursor draws the selection box")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	var pad_sel: Array = (cam.get("_selected") as Array).duplicate()
+	_assert(pad_sel.size() == 2 and pad_sel.has(v1) and pad_sel.has(v2),
+		"fcp3: releasing A applies the box — both boxed villagers selected")
+	_assert(not pad_sel.has(v3),
+		"fcp3: the villager outside the box stays unselected")
+	cam.call("_clear_selection")
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_LEFT, true, box_from))
+	cam.call("_input", mmot.call(box_to))
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_LEFT, false, box_to))
+	var mouse_sel: Array = (cam.get("_selected") as Array).duplicate()
+	_assert(mouse_sel.size() == pad_sel.size()
+			and mouse_sel.has(v1) and mouse_sel.has(v2),
+		"fcp3: mouse parity — the same rect by mouse selects the same set")
+	# ---------- (g) Order at the cursor (X), mouse parity.
+	cam.call("_clear_selection")
+	cam.set("_selected", [v1])
+	var gp := Vector3(472, 0, 472)
+	var p_gp: Vector2 = cam.call("unproject_position", gp)
+	var ground_gp: Vector3 = cam.call("_screen_to_ground", p_gp)
+	set_cursor.call(p_gp)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_X, true))
+	_assert((v1.get("_move_target") as Vector3) != Vector3.INF
+			and (v1.get("_move_target") as Vector3).distance_to(ground_gp) < 1.5,
+		"fcp3: X orders a move to the cursor's ground point (the right-click handler's own target)")
+	_assert(v1.get("_attack_target") == null,
+		"fcp3: the order on empty ground is a move, not an attack")
+	v1.set("_move_target", Vector3.INF)
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_RIGHT, true, p_gp))
+	_assert((v1.get("_move_target") as Vector3) != Vector3.INF
+			and (v1.get("_move_target") as Vector3).distance_to(ground_gp) < 1.5,
+		"fcp3: mouse parity — right-click at the same point orders the same move")
+	# ---------- (h) Zoom: trigger flicks step the ladder,
+	# the wheel keeps it.
+	_assert(float(cam.get("_zoom")) == 40.0,
+		"fcp3: zoom premise — the camera starts at the 40 m step")
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	_assert(float(cam.get("_zoom")) == 35.0 and cam.position.y == 35.0,
+		"fcp3: an RT flick steps the zoom in (40 -> 35, the wheel's own step)")
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	_assert(float(cam.get("_zoom")) == 35.0,
+		"fcp3: a second flick inside the cooldown does not step again")
+	reset_cooldown.call()
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_LEFT, 1.0))
+	_assert(float(cam.get("_zoom")) == 40.0,
+		"fcp3: an LT flick steps the zoom back out")
+	reset_cooldown.call()
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_LEFT, 1.0))
+	_assert(float(cam.get("_zoom")) == 40.0,
+		"fcp3: the ladder clamps at 40 m")
+	cam.set("_zoom", 8.0)
+	cam.position.y = 8.0
+	reset_cooldown.call()
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	_assert(float(cam.get("_zoom")) == 6.0,
+		"fcp3: the ladder clamps at 6 m")
+	cam.set("_zoom", 40.0)
+	cam.position.y = 40.0
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_WHEEL_UP, true, Vector2(200, 150)))
+	_assert(float(cam.get("_zoom")) == 35.0,
+		"fcp3: mouse parity — the wheel still steps in")
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_WHEEL_DOWN, true, Vector2(200, 150)))
+	_assert(float(cam.get("_zoom")) == 40.0,
+		"fcp3: mouse parity — the wheel still steps out")
+	# ---------- (i) Placement at the cursor (F6).
+	cam.set("_selected", [v1])
+	cam.call("start_placement", "house")
+	var gp2 := Vector3(478, 0, 478)
+	var p_gp2: Vector2 = cam.call("unproject_position", gp2)
+	set_cursor.call(p_gp2)
+	cam.call("_process", 0.016)
+	var ghost = cam.get("_ghost")
+	var ground_gp2: Vector3 = cam.call("_screen_to_ground", p_gp2)
+	_assert(ghost != null and is_instance_valid(ghost)
+			and absf((ghost as Node3D).global_position.x - ground_gp2.x) < 0.05
+			and absf((ghost as Node3D).global_position.z - ground_gp2.z) < 0.05,
+		"fcp3: the placement ghost follows the pad cursor (the mouse-follow path, at the cursor)")
+	_assert(bool(cam.get("_ghost_valid")),
+		"fcp3: the ghost reads valid on open ground at the cursor")
+	reset_cooldown.call()
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	_assert(float(cam.get("_zoom")) == 40.0,
+		"fcp3: trigger flicks yield while placing (the wheel cannot zoom there either)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(dstub.construction_calls.size() == 1,
+		"fcp3: A confirms the placement at the cursor (construction starts)")
+	if dstub.construction_calls.size() == 1:
+		var call0: Array = dstub.construction_calls[0]
+		_assert(str(call0[1]) == "house"
+				and (call0[3] as Array).has(v1.get_path()),
+			"fcp3: the confirmed placement carries the selected villager as builder")
+	_assert(str(cam.get("_placing_type")) == "",
+		"fcp3: placement state clears after the pad confirm")
+	cam.call("start_placement", "house")
+	set_cursor.call(p_gp2)
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_B, true))
+	_assert(dstub.construction_calls.size() == 1
+			and str(cam.get("_placing_type")) == ""
+			and cam.get("_ghost") == null,
+		"fcp3: B cancels the placement at the cursor (no construction, ghost gone)")
+	# ---------- (j) Left-stick pan.
+	var pos0: Vector3 = cam.position
+	Input.action_press("move_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(absf(cam.position.x - (pos0.x + 2.0)) < 0.05
+			and absf(cam.position.z - pos0.z) < 0.05,
+		"fcp3: the left stick pans at the shipped pan speed")
+	Input.action_press("move_back", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(absf(cam.position.z - (pos0.z + 2.0)) < 0.05,
+		"fcp3: the left stick pans vertically at the same speed")
+	Input.action_press("move_right", 0.1)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(absf(cam.position.x - (pos0.x + 2.0)) < 0.05,
+		"fcp3: a sub-deadzone stick deflection does not pan")
+	# ---------- (k) The reticle hides with the mouse family.
+	set_family.call(false)
+	cam.call("_process", 0.016)
+	_assert(panel != null and not bool((panel as Control).visible),
+		"fcp3: the cursor reticle hides when the mouse family owns the pointer")
+	set_family.call(true)
+	# ---------- (l) Edge scroll: live for the mouse family,
+	# gated for the pad (its mouse may rest at an edge).
+	var cam2 = CamScript.new()
+	holder.add_child(cam2)
+	cam2.call("setup", mgr, 0)
+	cam2.position = Vector3(460, 40, 460)
+	cam2.rotation = Vector3(-PI / 2, 0, 0)
+	cam2.set("active", true)
+	set_family.call(false)
+	sub.push_input(mmot.call(Vector2(2, 150)))
+	cam2.call("_process", 0.1)
+	_assert(absf(cam2.position.x - 458.0) < 0.05,
+		"fcp3: edge scroll still pans for the mouse family (control)")
+	set_family.call(true)
+	var x_before: float = cam2.position.x
+	sub.push_input(mmot.call(Vector2(2, 150)))
+	cam2.call("_process", 0.1)
+	_assert(absf(cam2.position.x - x_before) < 0.001,
+		"fcp3: edge scroll does not pan while the pad family owns the pointer")
+	# ---------- (m) Negative: an inactive camera takes no
+	# pad verbs (the FPS view is not commanded from here).
+	var cam3 = CamScript.new()
+	holder.add_child(cam3)
+	cam3.call("setup", mgr, 0)
+	cam3.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam3.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	cam3.call("_input", joy_btn.call(JOY_BUTTON_X, true))
+	_assert((cam3.get("_selected") as Array).is_empty(),
+		"fcp3: an inactive camera selects nothing on pad verbs")
+	var ds3 = cam3.get("_pad_drag_start")
+	_assert(ds3 == null or ds3 == Vector2.INF,
+		"fcp3: an inactive camera arms no pad drag")
+	# ---------- Restore.
+	release_axes.call()
+	set_family.call(saved_source == 1)
+	current_scene = prev_scene
+	root.remove_child(sub)
+	sub.free()
+	for g in displaced:
+		for n in displaced[g]:
+			if is_instance_valid(n):
+				(n as Node).add_to_group(g)
+	print("[Playtest] FCP Phase 3 (top-down pad commanding) done.")
