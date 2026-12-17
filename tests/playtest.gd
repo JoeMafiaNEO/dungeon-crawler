@@ -370,6 +370,7 @@ func _run() -> void:
 	_test_low_cluster_cm5()
 	_test_steam_verbs_cb()
 	_test_potion_hint_cc()
+	_test_fcp_command_routing()
 	_print_results()
 	quit()
 
@@ -30078,6 +30079,7 @@ func _test_input_vocabulary_144() -> void:
 		"inventory": [K.call(KEY_I), K.call(KEY_TAB), B.call(JOY_BUTTON_BACK)],
 		"pause": [K.call(KEY_ESCAPE), B.call(JOY_BUTTON_START)],
 		"ping": [M.call(MOUSE_BUTTON_MIDDLE), K.call(KEY_G), B.call(JOY_BUTTON_RIGHT_STICK)],
+		"command_view": [K.call(KEY_TAB), B.call(JOY_BUTTON_RIGHT_STICK)],
 		"toggle_rod": [K.call(KEY_V), B.call(JOY_BUTTON_DPAD_LEFT)],
 		"build_menu": [K.call(KEY_B), B.call(JOY_BUTTON_DPAD_RIGHT)],
 		"look_left": [AX.call(JOY_AXIS_RIGHT_X, -1)],
@@ -30123,7 +30125,9 @@ func _test_input_vocabulary_144() -> void:
 	# spec 7.1/9.2) is a new verb, counted in daylight.
 	# The 2026-10-27 fold adds #196's two voice actions
 	# on top: 31 -> 33, both additions counted.
-	_assert(custom == 33, "144: exactly 33 project actions (29 verbs + 4 look; deep_tree_open #215 + 2 voice actions #196)")
+	# FCP Phase 1 (F7) adds command_view, the RTS view
+	# toggle as a real action: 33 -> 34, counted too.
+	_assert(custom == 34, "144: exactly 34 project actions (30 verbs + 4 look; deep_tree_open #215 + 2 voice actions #196 + command_view FCP1)")
 	_assert(InputMap.has_action("ui_accept") and not InputMap.action_get_events("ui_accept").is_empty(),
 		"144: built-in ui actions intact")
 	# Byte-for-byte spot check: the raw poll the game used to read and
@@ -30545,6 +30549,8 @@ func _test_steam_input_150() -> void:
 		"jump", "attack", "alt_attack", "interact", "dash", "cycle_ability",
 		"ability", "start_wave", "potion", "inventory", "pause", "ping",
 		"toggle_rod", "build_menu",
+		# FCP Phase 1 (F7): the view toggle joins the vocabulary.
+		"command_view",
 		# Carried item B: the Phase 5 verbs join the vocabulary.
 		"deep_tree_open", "voice_ptt", "voice_mute",
 		"ability_1", "ability_2", "ability_3", "ability_4", "ability_5",
@@ -34238,8 +34244,8 @@ func _test_prompt_glyph_190() -> void:
 	# -- Q6 + vocabulary: no new tokens.
 	_assert(str(PT.call("resolve", "{ability_3}", 1)) == "{ability_3}",
 		"190(s7): Q6 — {ability_3} is still not a token (left as written, the unknown-token rule)")
-	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 24,
-		"190(s7): the token vocabulary is 24 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; the Q6 absence above still holds)")
+	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 25,
+		"190(s7): the token vocabulary is 25 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; FCP Phase 1 (F7) added command_view; the Q6 absence above still holds)")
 	# -- Central resolution + the migration set [source pins].
 	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
 	_assert(hsrc.contains("%ToastLabel.text = PromptText.resolve(message)"),
@@ -34263,8 +34269,8 @@ func _test_prompt_glyph_190() -> void:
 			and fsrc.contains("\"{interact} — Plant Quality Seed\""),
 		"190(s3): the farm plant prompts tokenized in #155's exact wording shape [source pin]")
 	var dsrc := FileAccess.get_file_as_string("res://scripts/dungeon/dungeon.gd")
-	_assert(dsrc.contains("\"Press TAB for command view. {build_menu} to build. {alt_attack} to order units.\""),
-		"190(s3): the Warlord announce is authored with tokens (TAB stays literal — a raw key with no InputMap action) [source pin]")
+	_assert(dsrc.contains("\"Press {command_view} for command view. {build_menu} to build. {alt_attack} to order units.\""),
+		"190(s3): the Warlord announce is authored with tokens (FCP Phase 1 tokenized the view toggle — command_view is an InputMap action now) [source pin]")
 	var rsrc := FileAccess.get_file_as_string("res://scripts/rts/rts_hud.gd")
 	_assert(rsrc.contains("[{attack_phrase}]  Select units") and rsrc.contains("[{alt_attack}]  Order selected units")
 			and rsrc.contains("{build_menu} — Build | {attack} — Select"),
@@ -49837,9 +49843,9 @@ func _test_low_cluster_cm5() -> void:
 		return ""
 	_assert(row_text.call("Look").contains("Right Stick"),
 		"CM5 #10: the Look summary row names the pad stick alongside the mouse")
-	_assert(row_text.call("Command View (RTS)").contains(
-			"Tab (keyboard)"),
-		"CM5 #10: the Command View row marks Tab keyboard-only (the raw read has no pad leg)")
+	_assert(row_text.call("Command View (RTS)").contains("Tab")
+			and row_text.call("Command View (RTS)").contains("Pad RS Click"),
+		"CM5 #10: FCP Phase 1 (F7) — the Command View row is a LIVE row now: command_view is an InputMap action (Tab + pad R3), read from the actual bindings")
 	_assert(row_text.call("Menu Navigation").contains("Pad A")
 			and row_text.call("Menu Navigation").contains("Pad B"),
 		"CM5 #10: the Menu Navigation row names both input families")
@@ -50282,3 +50288,389 @@ func _test_potion_hint_cc() -> void:
 		"cc: hud.gd derives the hint via _potion_key_hint_text")
 	holder.free()
 	print("[Playtest] Potion key hint (carried item C) done.")
+
+
+## FCP Phase 1: FPS commanding pad routing (G4) + the
+## command_view action (F7) + Steam Input parity (F10).
+## Venue (the CM lessons): handler-level drives on real
+## fixtures — player._input / cam._input called directly,
+## since viewport dispatch is eaten by leaked fixtures.
+## The gameplay fixture follows the #165A shape (displaced
+## group incumbents restored at the end, real units, a real
+## player, a bare real Dungeon for the placement handler).
+func _test_fcp_command_routing() -> void:
+	print("[Playtest] FCP Phase 1 (command routing + command_view)...")
+	var PT = load("res://scripts/ui/prompt_text.gd")
+	# ---------- (a) The action and its ACTUAL bound events
+	# (#196 doctrine: read the events from the InputMap).
+	_assert(InputMap.has_action("command_view"),
+		"fcp1: the command_view action exists (F7)")
+	var has_tab := false
+	var has_r3 := false
+	for e in InputMap.action_get_events("command_view"):
+		if e is InputEventKey and (e as InputEventKey).physical_keycode == KEY_TAB:
+			has_tab = true
+		if e is InputEventJoypadButton and (e as InputEventJoypadButton).button_index == JOY_BUTTON_RIGHT_STICK:
+			has_r3 = true
+	_assert(has_tab, "fcp1: command_view binds physical Tab (the migrated key, same behavior)")
+	_assert(has_r3, "fcp1: command_view binds pad R3 (JOY_BUTTON_RIGHT_STICK)")
+	var claims8: Array = []
+	for a in InputMap.get_actions():
+		for ev in InputMap.action_get_events(a):
+			if ev is InputEventJoypadButton and int((ev as InputEventJoypadButton).button_index) == 8:
+				claims8.append(str(a))
+	claims8.sort()
+	_assert(claims8 == ["command_view", "ping"],
+		"fcp1: R3 is claimed by ping + command_view only (the documented share)")
+	_assert(str(PT.call("label", "command_view", 0)) == "Tab"
+			and str(PT.call("label", "command_view", 1)) == "RS Click",
+		"fcp1: {command_view} renders Tab on keyboard, RS Click on pad")
+	_assert(str(PT.call("resolve", "Press {command_view} to start commanding", 1)) == "Press RS Click to start commanding",
+		"fcp1: a guide template resolves the new token on pad")
+	# ---------- (b) FPS command-mode pad routing.
+	var displaced_dungeons: Array = []
+	for n in get_nodes_in_group("dungeon"):
+		displaced_dungeons.append(n)
+		n.remove_from_group("dungeon")
+	var displaced_mgrs: Array = []
+	for n in get_nodes_in_group("rts_manager"):
+		displaced_mgrs.append(n)
+		n.remove_from_group("rts_manager")
+	# The suite tree carries leaked RTS fixtures from earlier
+	# sections: their units / buildings would enter the
+	# proximity fallback, and a leaked camera would read as a
+	# live one. Displace all three groups (restored at the
+	# end) so the legs below see only this fixture's nodes.
+	var displaced_cams: Array = []
+	for n in get_nodes_in_group("rts_camera"):
+		displaced_cams.append(n)
+		n.remove_from_group("rts_camera")
+	var displaced_units: Array = []
+	for n in get_nodes_in_group("rts_units"):
+		displaced_units.append(n)
+		n.remove_from_group("rts_units")
+	var displaced_buildings: Array = []
+	for n in get_nodes_in_group("rts_buildings"):
+		displaced_buildings.append(n)
+		n.remove_from_group("rts_buildings")
+	var holder := Node3D.new()
+	holder.name = "FCP1Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var mgr = load("res://scripts/rts/rts_manager.gd").new()
+	holder.add_child(mgr)
+	var mk_unit := func(id: int, faction: int, utype: String, pos: Vector3) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % id
+		holder.add_child(u)
+		u.setup(faction, utype, null)
+		u.set("unit_id", id)
+		u.global_position = pos
+		return u
+	var villager = mk_unit.call(901, 0, "villager", Vector3(900, 0, 894))
+	var enemy = mk_unit.call(902, 1, "spearman", Vector3(906, 0, 900))
+	var player = load("res://scenes/player/player.tscn").instantiate()
+	player.class_id = "warrior"
+	holder.add_child(player)
+	player.global_position = Vector3(900, 0, 900)
+	player.set("rts_faction", 0) # a Warlord-match player, as the dungeon assigns on entry
+	player.set("_command_mode", true)
+	player.set("_command_faction", 0)
+	var pcam = player.get("_camera")
+	pcam.rotation.x = -0.26
+	var rt_press := InputEventJoypadMotion.new()
+	rt_press.axis = JOY_AXIS_TRIGGER_RIGHT
+	rt_press.axis_value = 1.0
+	var rt_release := InputEventJoypadMotion.new()
+	rt_release.axis = JOY_AXIS_TRIGGER_RIGHT
+	rt_release.axis_value = 0.0
+	var lt_press := InputEventJoypadMotion.new()
+	lt_press.axis = JOY_AXIS_TRIGGER_LEFT
+	lt_press.axis_value = 1.0
+	var lmb := InputEventMouseButton.new()
+	lmb.button_index = MOUSE_BUTTON_LEFT
+	lmb.pressed = true
+	var rmb := InputEventMouseButton.new()
+	rmb.button_index = MOUSE_BUTTON_RIGHT
+	rmb.pressed = true
+	# (b1) Pad attack selects at the crosshair aim (villager
+	# 6 m ahead, -Z — the #165A geometry).
+	player.call("_input", rt_press)
+	_assert((player.get("_command_selected") as Array).has(villager),
+		"fcp1: pad attack (RT) selects the pointed own-faction unit in command mode")
+	# (b2) Pad alt_attack orders the selection onto the
+	# pointed enemy. The enemy is staged on the player's own
+	# computed aim (the suite tree carries leaked colliders
+	# that can shift where the aim lands — the pin proves
+	# the order follows the aim, wherever the aim is).
+	player.rotation.y = -PI / 2
+	enemy.global_position = player.call("_command_aim_point")
+	player.call("_input", lt_press)
+	_assert(villager.get("_attack_target") == enemy,
+		"fcp1: pad alt_attack (LT) orders an attack on the pointed enemy")
+	# (b3) Pad alt_attack on empty ground orders a move to
+	# the aim (same self-calibration as b2).
+	villager.set("_attack_target", null)
+	player.rotation.y = PI / 2
+	var aim_b3: Vector3 = player.call("_command_aim_point")
+	player.call("_input", lt_press)
+	_assert(villager.get("_attack_target") == null
+			and (villager.get("_move_target") as Vector3).distance_to(aim_b3) < 1.0,
+		"fcp1: pad alt_attack on empty ground orders a move to the aim")
+	# (b4) Pad attack on empty ground (+Z, nothing ahead)
+	# clears the selection — the mouse's deselect, on pad.
+	player.rotation.y = PI
+	player.call("_input", rt_press)
+	_assert((player.get("_command_selected") as Array).is_empty(),
+		"fcp1: pad attack on empty ground clears the selection")
+	# (b5) Negative: the same press does NOT route outside
+	# command mode (combat behavior owns it there; the swing
+	# itself is cooldown-gated off so only routing is read).
+	player.set("_command_mode", false)
+	player.set("_cooldown", 5.0)
+	player.rotation.y = 0.0
+	player.call("_input", rt_press)
+	_assert((player.get("_command_selected") as Array).is_empty(),
+		"fcp1: pad attack does not select outside command mode")
+	player.set("_cooldown", 0.0)
+	# (b6) Negative: a trigger RELEASE does not route.
+	player.set("_command_mode", true)
+	player.call("_input", rt_release)
+	_assert((player.get("_command_selected") as Array).is_empty(),
+		"fcp1: pad attack release does not select (presses only)")
+	# (b7) Mouse parity controls: the mouse routing is the
+	# shipped behavior, unchanged.
+	player.call("_input", lmb)
+	_assert((player.get("_command_selected") as Array).has(villager),
+		"fcp1: mouse LMB still selects in command mode (parity control)")
+	villager.set("_attack_target", null)
+	player.rotation.y = PI / 2
+	var aim_b7: Vector3 = player.call("_command_aim_point")
+	player.call("_input", rmb)
+	_assert(villager.get("_attack_target") == null
+			and (villager.get("_move_target") as Vector3).distance_to(aim_b7) < 1.0,
+		"fcp1: mouse RMB still orders a move in command mode (parity control)")
+	# ---------- (c) Placement on pad inside command mode:
+	# attack confirms, alt_attack cancels (the bare-Dungeon
+	# handler leg from #165A b2, driven through the pad
+	# routing instead of the direct call).
+	var DungeonScript: GDScript = load("res://scripts/dungeon/dungeon.gd")
+	var dgn = DungeonScript.new()
+	dgn.name = "DungeonFCP1"
+	holder.add_child(dgn)
+	dgn.add_to_group("dungeon")
+	var rts_holder := Node3D.new()
+	rts_holder.name = "RTS"
+	dgn.add_child(rts_holder)
+	dgn.set("_rts_manager", mgr)
+	mgr.register_faction(0, 1, "warrior")
+	mgr.add_resource(0, "wood", 500)
+	player.set("_command_selected", [villager])
+	player.set("_placing_type", "barracks")
+	player.set("_placing_valid", true)
+	player.rotation.y = PI / 2 # aim -X at open ground
+	var buildings_before := get_nodes_in_group("rts_buildings").size()
+	player.call("_input", rt_press)
+	_assert(get_nodes_in_group("rts_buildings").size() == buildings_before + 1,
+		"fcp1: pad attack confirms placement in command mode (construction lands)")
+	_assert(str(player.get("_placing_type")) == "",
+		"fcp1: placement state clears after the pad confirm")
+	player.set("_placing_type", "barracks")
+	player.set("_placing_valid", true)
+	player.call("_input", lt_press)
+	_assert(str(player.get("_placing_type")) == ""
+			and get_nodes_in_group("rts_buildings").size() == buildings_before + 1,
+		"fcp1: pad alt_attack cancels placement in command mode (no construction)")
+	# ---------- (d) command_view drives the camera toggle,
+	# both directions, on both devices.
+	var cam = load("res://scripts/rts/rts_camera.gd").new()
+	holder.add_child(cam)
+	cam.add_to_group("rts_camera") # the dungeon groups its camera in production (dungeon.gd)
+	cam.call("setup", mgr, 0)
+	var tab_ev := InputEventKey.new()
+	tab_ev.physical_keycode = KEY_TAB
+	tab_ev.pressed = true
+	var r3_ev := InputEventJoypadButton.new()
+	r3_ev.button_index = JOY_BUTTON_RIGHT_STICK
+	r3_ev.pressed = true
+	cam.call("_input", tab_ev)
+	_assert(bool(cam.get("active")),
+		"fcp1: Tab (via command_view) toggles the camera on")
+	cam.call("_input", tab_ev)
+	_assert(not bool(cam.get("active")),
+		"fcp1: Tab toggles the camera back off")
+	cam.call("_input", r3_ev)
+	_assert(bool(cam.get("active")),
+		"fcp1: pad R3 (command_view) toggles the camera on")
+	cam.call("_input", r3_ev)
+	_assert(not bool(cam.get("active")),
+		"fcp1: pad R3 toggles the camera back off")
+	var label_ev := InputEventKey.new()
+	label_ev.keycode = KEY_TAB
+	label_ev.physical_keycode = KEY_Q
+	label_ev.pressed = true
+	cam.call("_input", label_ev)
+	_assert(not bool(cam.get("active")),
+		"fcp1: the Tab LABEL at another position does not toggle (physical convention)")
+	var cam_src := FileAccess.get_file_as_string("res://scripts/rts/rts_camera.gd")
+	var pl_src := FileAccess.get_file_as_string("res://scripts/player/player.gd")
+	_assert(not cam_src.contains("physical_keycode == KEY_TAB")
+			and cam_src.contains("is_action_pressed(\"command_view\")"),
+		"fcp1: rts_camera reads the command_view action, not the raw Tab key [source pin]")
+	_assert(not pl_src.contains("physical_keycode == KEY_TAB")
+			and pl_src.contains("is_action_pressed(\"command_view\")"),
+		"fcp1: the player's inventory guard reads command_view, not the raw Tab key [source pin]")
+	# ---------- (e) The R3 share: for a Warlord player with
+	# the match camera in the tree, the press is the view
+	# toggle and the pad ping yields; in every other context
+	# ping is untouched (the #193 contract context included).
+	player.set("_command_mode", false)
+	player.set("_ping_cd", 0.0)
+	player.call("_input", r3_ev)
+	_assert(float(player.get("_ping_cd")) == 0.0,
+		"fcp1: pad R3 does not ping for a Warlord player while the match camera stands in the tree (the toggle claims the press)")
+	player.set("rts_faction", -1)
+	player.call("_input", r3_ev)
+	_assert(float(player.get("_ping_cd")) > 0.0,
+		"fcp1: pad R3 pings for a non-Warlord player even with a camera in the tree (the #193 contract context)")
+	player.set("_ping_cd", 0.0)
+	player.set("rts_faction", 0)
+	cam.free()
+	player.call("_input", r3_ev)
+	_assert(float(player.get("_ping_cd")) > 0.0,
+		"fcp1: pad R3 pings again once no RTS camera stands in the tree")
+	# The yield is pad-scoped AND Warlord-scoped in the
+	# branch itself. (A behavioral keyboard leg is
+	# unreachable in this venue: key events read focus from
+	# mouse capture, which the headless display cannot hold
+	# — the CM5 limitation. The G / MMB bindings themselves
+	# are pinned by #144.)
+	_assert(pl_src.contains("var toggle_claims := pad and rts_faction >= 0 and event.is_action_pressed(\"command_view\")"),
+		"fcp1: the ping yield is pad-scoped and Warlord-scoped — keyboard / mouse ping and non-Warlord contexts can never match it [source pin]")
+	# ---------- (f) Steam Input parity (F10, the carried-B
+	# pattern): manifest membership, INJECT vs the actual
+	# InputMap events, sentinel swap + exact restore,
+	# fail-closed handle.
+	var ad = root.get_node("SteamInputAdapter")
+	var aconsts: Dictionary = ad.get_script().get_script_constant_map()
+	var digi: Array = aconsts["DIGITAL_ACTIONS"]
+	var ana: Array = aconsts["ANALOG_ACTIONS"]
+	var vocab: Array = aconsts["VOCABULARY"]
+	var mtxt := FileAccess.get_file_as_string("res://steam_input/hintergald_actions.vdf")
+	var man := _parse_vdf_150(mtxt)
+	var game: Dictionary = man.get("In Game Actions", {})
+	var sets: Dictionary = game.get("actions", {})
+	var gset: Dictionary = sets.get("gameplay", {})
+	var gbtns: Dictionary = gset.get("Button", {})
+	var loc: Dictionary = (game.get("localization", {}) as Dictionary).get("english", {})
+	_assert(str(gbtns.get("command_view", "")) == "#Action_command_view" and loc.has("Action_command_view"),
+		"fcp1: manifest gameplay set carries command_view with its localization token")
+	_assert(gbtns.size() == digi.size(),
+		"fcp1: manifest gameplay digital count matches the adapter vocabulary")
+	_assert(digi.has("command_view"),
+		"fcp1: DIGITAL_ACTIONS carries command_view (a required gameplay handle)")
+	_assert(vocab.has("command_view"),
+		"fcp1: VOCABULARY carries command_view (swap coverage)")
+	var inject: Dictionary = aconsts.get("INJECT", {})
+	var want: Array = []
+	for e in InputMap.action_get_events("command_view"):
+		if e is InputEventJoypadButton:
+			want.append("btn:%d" % (e as InputEventJoypadButton).button_index)
+	want.sort()
+	var got: Array = []
+	var spec: Array = inject.get("command_view", [])
+	if spec.size() == 2 and str(spec[0]) == "btn":
+		got.append("btn:%d" % int(spec[1]))
+	got.sort()
+	_assert(not want.is_empty() and got == want,
+		"fcp1: INJECT mirrors the InputMap joypad binding for command_view")
+	var stale_markers: Array = get_nodes_in_group("ui_menu_open")
+	for n in stale_markers:
+		n.remove_from_group("ui_menu_open")
+	var desc := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			out.append(e.get_class() + ":" + str(e.get("device")) + ":" + str(e.get("button_index")) + ":" + str(e.get("axis")) + ":" + str(e.get("axis_value")) + ":" + str(e.get("physical_keycode")))
+		out.sort()
+		return out
+	var joy_devices := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			if e is InputEventJoypadButton or e is InputEventJoypadMotion:
+				out.append(int(e.get("device")))
+		out.sort()
+		return out
+	var before_cv: Array = desc.call("command_view")
+	var real_backend = ad.backend
+	var real_inited = bool(ad.get("_input_inited"))
+	var fake := _FakeSteamBackendCM3.new()
+	for i in digi.size():
+		fake.digital_handles[digi[i]] = 100 + i
+	for i in ana.size():
+		fake.analog_handles[ana[i]] = 200 + i
+	var menu_const: Array = aconsts["MENU_DIGITAL_ACTIONS"]
+	for i in menu_const.size():
+		fake.digital_handles[menu_const[i]] = 300 + i
+	fake.origins["command_view"] = 701
+	ad.set_backend(fake)
+	_assert(bool(ad.try_activate()) and bool(ad.active),
+		"fcp1: full session activates")
+	_assert(str(ad.get("_active_set")) == "gameplay",
+		"fcp1: premise — the gameplay set is served (no menu surface open)")
+	_assert(joy_devices.call("command_view") == [7],
+		"fcp1: arbitration swaps command_view's joypad binding to the sentinel device")
+	_assert((desc.call("command_view") as Array).size() == before_cv.size(),
+		"fcp1: arbitration keeps command_view's keyboard binding in place")
+	_assert(int(ad.call("binding_origin_for", "command_view")) == 701,
+		"fcp1: origin routing resolves command_view against the gameplay set")
+	_assert(str(PT.call("label", "command_view", 1)) == "origin_701",
+		"fcp1: the #190 Steam tier renders command_view from its Steam origin")
+	_assert(str(PT.call("label", "command_view", 0)) == "Tab",
+		"fcp1: a keyboard prompt for command_view never renders a controller origin (source gate)")
+	ad.emitted.clear()
+	fake.digital["command_view"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("command_view"),
+		"fcp1: a Steam command_view edge lands on the action")
+	_assert(ad.emitted.size() == 1 and ad.emitted[0][0] == "command_view" and ad.emitted[0][1] == true,
+		"fcp1: the command_view press edge was injected exactly once")
+	fake.digital["command_view"] = false
+	ad.tick()
+	_assert(not Input.is_action_pressed("command_view"),
+		"fcp1: the command_view release lands")
+	ad.deactivate("fcp1")
+	fake.digital_handles["command_view"] = 0
+	_assert(not bool(ad.try_activate()) and not bool(ad.active),
+		"fcp1: a missing command_view handle -> native fallback (fail-closed)")
+	_assert(desc.call("command_view") == before_cv,
+		"fcp1: bindings pristine after the failed activation")
+	fake.digital_handles["command_view"] = 100 + digi.find("command_view")
+	_assert(bool(ad.try_activate()) and bool(ad.active),
+		"fcp1: re-activation with the complete handle set")
+	ad.deactivate("fcp1 done")
+	_assert(desc.call("command_view") == before_cv,
+		"fcp1: native bindings for command_view restored exactly after the cycle")
+	ad.set_backend(real_backend)
+	ad.set("_input_inited", real_inited)
+	_assert(not bool(ad.active),
+		"fcp1: adapter left inactive with its real backend")
+	for n in stale_markers:
+		n.add_to_group("ui_menu_open")
+	holder.free()
+	for n in displaced_dungeons:
+		if is_instance_valid(n):
+			n.add_to_group("dungeon")
+	for n in displaced_mgrs:
+		if is_instance_valid(n):
+			n.add_to_group("rts_manager")
+	for n in displaced_cams:
+		if is_instance_valid(n):
+			n.add_to_group("rts_camera")
+	for n in displaced_units:
+		if is_instance_valid(n):
+			n.add_to_group("rts_units")
+	for n in displaced_buildings:
+		if is_instance_valid(n):
+			n.add_to_group("rts_buildings")
+	print("[Playtest] FCP Phase 1 (command routing + command_view) done.")

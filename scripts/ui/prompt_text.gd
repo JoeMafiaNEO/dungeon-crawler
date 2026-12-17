@@ -44,6 +44,10 @@ const LABELS := {
 	"inventory": {"kb": "I", "pad": "View"},
 	"pause": {"kb": "Esc", "pad": "Menu"},
 	"ping": {"kb": "G", "pad": "RS Click"},
+	# FCP Phase 1 (F7): the RTS view toggle is a real InputMap
+	# action now (command_view), so its prompts tokenize like
+	# the rest — it rode a literal "TAB" before.
+	"command_view": {"kb": "Tab", "pad": "RS Click"},
 	"toggle_rod": {"kb": "V", "pad": "D-Pad Left"},
 	"build_menu": {"kb": "B", "pad": "D-Pad Right"},
 	# Fix-all-12 items #6/#9: the Deep Tree's dedicated key and

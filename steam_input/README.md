@@ -4,10 +4,11 @@
 
 - `hintergald_actions.vdf` — the action manifest (Valve "In Game Actions"
   format). Two action sets. The gameplay set: analog `move` / `look` plus
-  17 digital actions named 1:1 after the game's InputMap verbs (the
+  18 digital actions named 1:1 after the game's InputMap verbs (the
   original 14, plus `deep_tree_open` / `voice_ptt` / `voice_mute` —
   carried item B: the verbs fix-all-12 Phase 5 bound natively, now with
-  a Steam Input basis as well). The menu
+  a Steam Input basis as well — plus `command_view`, FCP Phase 1: the
+  RTS view toggle, bound natively to Tab + the right-stick click). The menu
   set (fix-all-12 item #3): the 8 `ui_*` verbs the menus consume, so menu
   navigation under Steam Input is served by the game instead of Steam's
   default emulation — the adapter activates the menu set automatically
@@ -48,9 +49,14 @@ exactly — same hands, whichever layer serves the pad:
 | Left trigger        | alt_attack     | D-pad right         | build_menu   |
 | X button            | interact       | Back / View         | inventory    |
 | Left stick click    | dash           | Start / Menu        | pause        |
-| LB and RB (both)    | cycle_ability  | Right stick click   | ping         |
+| LB and RB (both)    | cycle_ability  | Right stick click   | ping / command_view |
 | B button            | deep_tree_open | Share button        | voice_ptt    |
 | Guide button        | voice_mute     |                     |              |
+
+The right-stick click carries two actions (`ping` and `command_view`
+share the source, exactly as they do natively); in game the view
+toggle claims the press wherever an RTS camera is present and the
+ping yields.
 
 The B / Share / Guide row is the Phase 5 native pad map for the three
 newer verbs, mirrored like the rest. Guide and Share are

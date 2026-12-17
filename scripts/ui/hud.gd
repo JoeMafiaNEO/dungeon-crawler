@@ -147,6 +147,7 @@ const KEYBIND_ACTIONS := [
 	["ping", "Ping"],
 	["toggle_rod", "Fishing Rod"],
 	["build_menu", "Build Menu"],
+	["command_view", "Command View (RTS)"],
 	["look_left", "Look Left"],
 	["look_right", "Look Right"],
 	["look_up", "Look Up"],
@@ -725,15 +726,17 @@ func _build_pause_tabs() -> void:
 
 ## Keybind rows for the Keybinds tab: one row per KEYBIND_ACTIONS
 ## entry — {"action", "display", "bindings"} — with the bindings
-## rendered from the LIVE InputMap, plus three summary rows for
-## controls the per-action list does not carry (look, the RTS
-## command-view toggle, menu navigation). The summary rows are
-## curated prose, not reads — there is no action to read for
-## look or the toggle — so fix-all-12 item #10 writes them to
-## name BOTH device families truthfully instead of the
-## keyboard-only forms they carried before. Pure data: the
-## suite pins coverage and binding truth against this, the
-## panel below only renders it.
+## rendered from the LIVE InputMap, plus two summary rows for
+## controls the per-action list does not carry (look, menu
+## navigation). The summary rows are curated prose, not reads —
+## there is no action to read for look — so fix-all-12 item
+## #10 writes them to name BOTH device families truthfully
+## instead of the keyboard-only forms they carried before.
+## (The command-view toggle used to be the third summary row;
+## FCP Phase 1 (F7) made it the command_view action, so it is
+## a live row in KEYBIND_ACTIONS now.) Pure data: the suite
+## pins coverage and binding truth against this, the panel
+## below only renders it.
 func keybind_rows() -> Array:
 	var rows: Array = []
 	for spec in KEYBIND_ACTIONS:
@@ -744,7 +747,6 @@ func keybind_rows() -> Array:
 			"bindings": _keybind_binding_text(action),
 		})
 	rows.insert(4, {"action": "", "display": "Look", "bindings": "Mouse, Pad Right Stick"})
-	rows.append({"action": "", "display": "Command View (RTS)", "bindings": "Tab (keyboard)"})
 	rows.append({"action": "", "display": "Menu Navigation",
 		"bindings": "Arrow Keys / Pad D-Pad, Enter / Pad A, Esc / Pad B"})
 	return rows

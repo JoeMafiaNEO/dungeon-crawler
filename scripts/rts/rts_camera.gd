@@ -1,11 +1,11 @@
 class_name RTSCamera
 extends Camera3D
-## Top-down RTS camera. Press Tab to toggle between FPS and command view.
+## Top-down RTS camera. command_view (Tab / pad R3) toggles between FPS and command view.
 ## Left-click/drag to select, right-click to order.
 
 var active := false
 ## Issue #302: standalone Warlord matches have no FPS player
-## to toggle from — Tab centers the camera instead.
+## to toggle from — command_view centers the camera instead.
 var standalone_mode := false
 var faction_id := 0
 var _manager: RTSManager = null
@@ -99,9 +99,17 @@ func _process(delta: float) -> void:
 func _input(event: InputEvent) -> void:
 	if _manager == null:
 		return
-	# Tab toggles.
-	# Fix-all-12 item #5: every key read in this handler is
-	# PHYSICAL (key positions), matching the InputMap gameplay
+	# FCP Phase 1 (F7): the view toggle reads the command_view
+	# ACTION (Tab on keyboard, R3 on pad) instead of the raw
+	# Tab key — one binding, both devices, and the keybinds
+	# panel / prompt layer can name it. is_action_pressed
+	# rejects echo by default, matching the old key gate.
+	if event.is_action_pressed("command_view"):
+		toggle()
+		get_viewport().set_input_as_handled()
+		return
+	# Fix-all-12 item #5: every key read below is PHYSICAL
+	# (key positions), matching the InputMap gameplay
 	# convention and the control-group read below. The logical
 	# keycode follows key LABELS — on a non-QWERTY layout these
 	# hotkeys used to sit on different physical keys than the
@@ -109,10 +117,6 @@ func _input(event: InputEvent) -> void:
 	# file and radial_menu.gd stay as-is: Shift is a modifier
 	# STATE, layout-invariant, not a key identity.)
 	if event is InputEventKey and event.pressed and not event.echo:
-		if event.physical_keycode == KEY_TAB:
-			toggle()
-			get_viewport().set_input_as_handled()
-			return
 		# B toggles the build menu in command view.
 		if event.physical_keycode == KEY_B and active:
 			var rhud := _find_rts_hud()

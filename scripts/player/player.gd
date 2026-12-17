@@ -1764,7 +1764,9 @@ func _input(event: InputEvent) -> void:
 	var is_mouse := event is InputEventMouseButton
 	var pad := event is InputEventJoypadButton or event is InputEventJoypadMotion
 	# Jesse 2026-10-11: command mode click handling (warlord domain).
-	# Stays mouse-shaped in this phase — pad commanding is Phase 4.
+	# FCP Phase 1 (G4) adds the pad half of this routing in the
+	# block right below; the RTS camera owns the pad only while
+	# the top-down view is active (the player is inert then).
 	if is_mouse and _command_mode and (hud == null or not hud.is_paused):
 		var mb := event as InputEventMouseButton
 		# Placement mode: left confirms, right cancels.
@@ -1781,8 +1783,32 @@ func _input(event: InputEvent) -> void:
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT:
 			_command_order()
 			return
-	# In command mode the pad's combat verbs stay inert — commanding
-	# is mouse-shaped until Phase 4; interact/build_menu/pause answer.
+	# FCP Phase 1 (G4): pad commanding — the pad half of the
+	# shipped hint's promise ("{attack} select | {alt_attack}
+	# order"). attack selects / confirms placement, alt_attack
+	# orders / cancels, at the same crosshair aim the mouse
+	# block uses (_command_aim_point). Only the two routed
+	# presses are consumed; every other pad event (look,
+	# movement) falls through to its normal branch, so the
+	# crosshair stays aimable with the right stick while
+	# commanding.
+	if pad and _command_mode and (hud == null or not hud.is_paused):
+		if _placing_type != "":
+			if event.is_action_pressed("attack"):
+				_command_confirm_placement()
+				return
+			elif event.is_action_pressed("alt_attack"):
+				command_cancel_placement()
+				return
+		elif event.is_action_pressed("attack"):
+			_command_select()
+			return
+		elif event.is_action_pressed("alt_attack"):
+			_command_order()
+			return
+	# In command mode the pad's attack press was routed to
+	# selection / placement confirm above; this guard keeps the
+	# combat verb itself inert here.
 	if event.is_action_pressed("attack") and not (_command_mode and pad):
 		# Issue #126 Phase 2: rod-out owns the attack verb — hook when
 		# the bite window is open, begin the cast charge otherwise (a
@@ -1863,7 +1889,21 @@ func _input(event: InputEvent) -> void:
 					hud.set_charge_meter(0.0, false)
 		return
 	if event.is_action_pressed("ping") and not (_command_mode and pad):
-		if alive and focused and (hud == null or not hud.is_paused):
+		# FCP Phase 1 (F7): on pad, ping's button (R3) is also
+		# command_view's. For a player IN a Warlord match
+		# (rts_faction assigned — the dungeon sets it on entry,
+		# and >= 0 is the codebase's own in-match test) with the
+		# match's RTS camera standing in the tree, the press is
+		# the view toggle — the camera consumes it in its own
+		# _input — so the ping yields: no marker on a view
+		# flip. The faction gate keeps the yield out of every
+		# other context: a stray camera node elsewhere in the
+		# tree cannot claim a ping (the #193 Steam-chain
+		# contract). Keyboard / mouse ping never matches
+		# command_view and is unaffected.
+		var toggle_claims := pad and rts_faction >= 0 and event.is_action_pressed("command_view") \
+			and get_tree().get_first_node_in_group("rts_camera") != null
+		if alive and focused and not toggle_claims and (hud == null or not hud.is_paused):
 			_try_ping()
 		return
 	if event.is_action_pressed("pause"):
@@ -1998,8 +2038,10 @@ func _input(event: InputEvent) -> void:
 			if hud.inventory_open:
 				hud.toggle_inventory()
 			elif focused:
-				# In Warlord's Domain, Tab toggles the RTS command view.
-				if event is InputEventKey and (event as InputEventKey).physical_keycode == KEY_TAB and get_tree().get_first_node_in_group("rts_camera") != null:
+				# In Warlord's Domain, command_view (Tab / pad
+				# R3) toggles the RTS command view — FCP Phase 1
+				# (F7) reads the action, not the raw Tab key.
+				if event.is_action_pressed("command_view") and get_tree().get_first_node_in_group("rts_camera") != null:
 					return
 				hud.toggle_inventory()
 

@@ -20,9 +20,9 @@ var _guide_panel: PanelContainer = null
 var _guide_timer := 0.0
 ## Issue #190 (section 3): the guide card's lines are
 ## TEMPLATES (action tokens); they resolve at display time
-## and re-render on binding/source changes. TAB stays
-## literal throughout: the command-view toggle is a raw
-## KEY_TAB in code, with no InputMap action to tokenize.
+## and re-render on binding/source changes. The view toggle
+## rode a literal TAB until FCP Phase 1 (F7) gave it the
+## command_view action; its lines tokenize like the rest.
 var _guide_rows: Array = []
 var _guide_dismiss: Label = null
 var _in_command_view := false
@@ -31,7 +31,7 @@ var _in_command_view := false
 var _standalone := false
 
 const GUIDE_LINES := [
-	"[TAB]  Toggle top-down command view",
+	"[{command_view}]  Toggle top-down command view",
 	"[{build_menu}]  Build menu (in command view)",
 	"[{attack_phrase}]  Select units · {attack} building to train · {attack} resource to gather",
 	"[{alt_attack}]  Order selected units (move / attack / gather)",
@@ -41,7 +41,7 @@ const GUIDE_LINES := [
 ## Issue #302: standalone guide card — current RTS controls
 ## (dungeon card keeps GUIDE_LINES unchanged).
 const STANDALONE_GUIDE_LINES := [
-	"[TAB]  Center on your town hall",
+	"[{command_view}]  Center on your town hall",
 	"[F / Middle-click]  Radial orders menu",
 	"[Shift + order]  Queue orders (max 10)",
 	"[T] Attack · [M] Move · [A] Attack-move · [H] Hold",
@@ -177,7 +177,7 @@ func _build_ui() -> void:
 	_hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_hint_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_hint_label.add_theme_font_size_override("font_size", 14)
-	_hint_label.text = "TAB — Command View"
+	_hint_label.text = PromptText.resolve("{command_view} — Command View")
 	add_child(_hint_label)
 	# Small transient toast (e.g. "select villagers before building").
 	_toast_label = Label.new()
@@ -708,8 +708,8 @@ func _render_guide() -> void:
 	if _guide_dismiss != null:
 		# Issue #302: standalone is already commanding —
 		# Tab centers, it does not start commanding.
-		_guide_dismiss.text = PromptText.resolve("This card will fade — press TAB to center on your town hall.") \
-			if _standalone else PromptText.resolve("Press TAB to start commanding — this card will fade.")
+		_guide_dismiss.text = PromptText.resolve("This card will fade — press {command_view} to center on your town hall.") \
+			if _standalone else PromptText.resolve("Press {command_view} to start commanding — this card will fade.")
 
 
 ## Issue #302: standalone guide card.
@@ -748,9 +748,9 @@ func set_command_view(active: bool) -> void:
 	_in_command_view = active
 	if active:
 		hide_guide()
-		_hint_label.text = PromptText.resolve("{build_menu} — Build | {attack} — Select / Train / Gather | {alt_attack} — Order | Drag — Multi-select | TAB — Exit")
+		_hint_label.text = PromptText.resolve("{build_menu} — Build | {attack} — Select / Train / Gather | {alt_attack} — Order | Drag — Multi-select | {command_view} — Exit")
 	else:
-		_hint_label.text = "TAB — Command View"
+		_hint_label.text = PromptText.resolve("{command_view} — Command View")
 
 
 func _process(delta: float) -> void:
