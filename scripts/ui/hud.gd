@@ -4060,15 +4060,29 @@ func _item_summary(item: ItemData) -> String:
 func _ability_hint_text(p) -> String:
 	if p == null:
 		return ""
+	# FCP Phase 2 (F1(a)): on pad the hint also names the
+	# hold-Y ability wheel — the pad path to direct slot
+	# access and (for the mage) to the signature, which
+	# has no other pad verb. Keyboard lines are unchanged.
+	var wheel := " — hold %s for the ability wheel" \
+		% PromptText.label("ability")
 	match String(p.get("class_id")):
 		"rogue":
 			if InputSource.is_pad():
-				return "Press %s to activate" % PromptText.label("ability")
+				return "Press %s to activate" % PromptText.label("ability") + wheel
 			return "Press %s to activate" % _ability_alt_key_label()
 		"warrior":
+			if InputSource.is_pad():
+				return "Press %s to activate" % PromptText.label("ability") + wheel
 			return "Press %s to activate" % PromptText.label("ability")
 		"architect":
+			if InputSource.is_pad():
+				return "%s to activate" % PromptText.label("attack_phrase") + wheel
 			return "%s to activate" % PromptText.label("attack_phrase")
+		"mage":
+			if InputSource.is_pad():
+				return "Hold %s for the ability wheel" \
+					% PromptText.label("ability")
 	return ""
 
 

@@ -90,7 +90,19 @@ const DIGITAL_ACTIONS: Array[String] = [
 ]
 ## Every action whose joypad bindings the arbitration swap covers
 ## (the full Phase 0/1 vocabulary; ability_1..7 and signature_ability
-## carry no joypad bindings — Q6 — and are no-ops here).
+## carry no joypad bindings and are no-ops here). FCP Phase 2
+## assessed giving them Steam digitals and deliberately did
+## NOT: the Q6 reversal gives pad players the slots through the
+## hold-Y ability wheel, which rides `ability` + the `look`
+## analog — both already in this set with handles, vocabulary
+## and INJECT shapes — so a Steam pad gets the wheel identically
+## with no new verb. The eight slot actions have no native pad
+## shape for INJECT to mirror (their bindings are keyboard
+## digits), and as REQUIRED digital handles they would
+## fail-close activation for any published config that omits
+## them, buying zero function. They stay vocabulary-only: the
+## swap leaves their keyboard bindings untouched, and no handle
+## is ever requested for them.
 const VOCABULARY: Array[String] = [
 	"move_left", "move_right", "move_forward", "move_back",
 	"look_left", "look_right", "look_up", "look_down",

@@ -26,9 +26,16 @@ extends RefCounted
 ## mouse legend): the same actions whose sentence form is a word
 ## ("Click", "G") caption as the physical control ("LMB", "MMB").
 ##
-## Q6 holds here too: there are deliberately NO tokens for
-## ability_1..7 / signature_ability — direct-select stays
-## keyboard-only and no prompt can render it for a pad.
+## FCP Phase 2 (the Q6 reversal): ability_1..7 /
+## signature_ability DO carry tokens now. Jesse's full-
+## controller-playability commission superseded Q6: the
+## hold-Y ability wheel (F1(a)) gives every slot a pad
+## path, so a prompt can finally name a slot on both
+## families. The kb labels are the slots' own key labels
+## (the class tables' "key" fields: 1-7, signature 8);
+## the pad label names the wheel verb itself — on pad
+## there is no per-slot button, the wheel IS the path to
+## the slot, and the wheel's own labels name the abilities.
 
 const LABELS := {
 	"interact": {"kb": "E", "pad": "X"},
@@ -39,6 +46,17 @@ const LABELS := {
 	"dash": {"kb": "Shift", "pad": "LS Click"},
 	"ability": {"kb": "T", "pad": "Y"},
 	"cycle_ability": {"kb": "Q", "pad": "LB/RB"},
+	# FCP Phase 2 (Q6 reversal, see header): the direct-
+	# select slots. Pad renders the wheel verb — the one
+	# pad path to any slot.
+	"ability_1": {"kb": "1", "pad": "Hold Y"},
+	"ability_2": {"kb": "2", "pad": "Hold Y"},
+	"ability_3": {"kb": "3", "pad": "Hold Y"},
+	"ability_4": {"kb": "4", "pad": "Hold Y"},
+	"ability_5": {"kb": "5", "pad": "Hold Y"},
+	"ability_6": {"kb": "6", "pad": "Hold Y"},
+	"ability_7": {"kb": "7", "pad": "Hold Y"},
+	"signature_ability": {"kb": "8", "pad": "Hold Y"},
 	"start_wave": {"kb": "R", "pad": "D-Pad Up"},
 	"potion": {"kb": "H", "pad": "D-Pad Down"},
 	"inventory": {"kb": "I", "pad": "View"},

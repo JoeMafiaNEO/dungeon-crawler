@@ -14,10 +14,19 @@
   default emulation — the adapter activates the menu set automatically
   while a menu surface is open (the shared `ui_menu_open` group, the main
   menu scene, the HUD's pause / inventory / deep-tree surfaces) and the
-  gameplay set otherwise. Per Jesse's Q6 ruling, `ability_1`–`ability_7`
-  and `signature_ability` are deliberately NOT Steam actions — pad ability
-  access is cycle-only, and no user configuration can bind a direct-select
-  that does not exist.
+  gameplay set otherwise. `ability_1`–`ability_7` and
+  `signature_ability` are deliberately NOT Steam actions. Since
+  FCP Phase 2 (the Q6 reversal), pad ability access is the
+  hold-Y ability wheel — tap Y fires the selected ability,
+  hold Y opens the wheel, right stick aims, release casts,
+  signature included — and the wheel rides the `ability`
+  digital plus the `look` analog, both already in the
+  gameplay set, so a Steam pad gets it identically with
+  nothing new to bind. The eight slot actions stay out of
+  the manifest: they have no native pad binding for a
+  configuration to mirror, and as required handles they
+  would fail-close activation for any published config
+  omitting them.
 
 ## Packaging (read this before cutting a depot)
 
@@ -57,6 +66,13 @@ The right-stick click carries two actions (`ping` and `command_view`
 share the source, exactly as they do natively); in game the view
 toggle claims the press wherever an RTS camera is present and the
 ping yields.
+
+The Y button (`ability`) is a tap/hold split since FCP Phase 2:
+a tap fires the selected ability, a hold opens the ability
+wheel and the right stick (`look`) aims it; releasing Y casts.
+No separate Steam action exists for the wheel — it is the
+`ability` edge's duration plus the `look` deflection, both of
+which this set already serves.
 
 The B / Share / Guide row is the Phase 5 native pad map for the three
 newer verbs, mirrored like the rest. Guide and Share are

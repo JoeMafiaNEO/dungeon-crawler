@@ -253,6 +253,22 @@ var unlocked_abilities: Array = []
 var selected_ability := 0
 var totem_charges := 0
 var ability_cds := {}  # ability id -> cooldown remaining
+## FCP Phase 2 (F1(a)): the hold-Y ability wheel. On pad,
+## the ability verb is a tap/hold split: a tap fires the
+## selected ability exactly as shipped (the fire lands on
+## release, inside the hold window); holding past
+## ABILITY_WHEEL_HOLD_S opens the wheel (ability_wheel.gd)
+## over the unlocked list + the mage signature, the right
+## stick aims, and releasing casts the aimed slice — a
+## centred release, death, or a HUD panel opening cancels
+## without casting. _ability_hold_t < 0 = no pad press is
+## pending resolution.
+const ABILITY_WHEEL_HOLD_S := 0.20
+var _ability_hold_t := -1.0
+var _wheel_open := false
+var _wheel_slices: Array = []  # [{index|-1, id, label, signature}]
+var _wheel_ctrl: AbilityWheel = null
+var _wheel_layer: CanvasLayer = null
 var eagle_eye_used_wave := -1
 ## Affinity Families: specialization in one skill, family collections.
 var specialization := ""  # skill_id, or "" for none
@@ -1744,7 +1760,10 @@ func _input(event: InputEvent) -> void:
 	if not is_multiplayer_authority() or not alive:
 		return
 	if event is InputEventMouseMotion:
-		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		# FCP Phase 2: while the ability wheel is open the
+		# right stick owns the aim — mouse motion must not
+		# swing the camera under it.
+		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and not _wheel_open:
 			var mm := event as InputEventMouseMotion
 			var sens := look_sens_setting()
 			var inv := -1.0 if look_invert_y_setting() else 1.0
@@ -1809,7 +1828,7 @@ func _input(event: InputEvent) -> void:
 	# In command mode the pad's attack press was routed to
 	# selection / placement confirm above; this guard keeps the
 	# combat verb itself inert here.
-	if event.is_action_pressed("attack") and not (_command_mode and pad):
+	if event.is_action_pressed("attack") and not (_command_mode and pad) and not _wheel_open:
 		# Issue #126 Phase 2: rod-out owns the attack verb — hook when
 		# the bite window is open, begin the cast charge otherwise (a
 		# bobber already out swallows the press). Attacks stay disabled.
@@ -1853,13 +1872,13 @@ func _input(event: InputEvent) -> void:
 			else:
 				_do_attack()
 		return
-	if event.is_action_released("attack") and not (_command_mode and pad):
+	if event.is_action_released("attack") and not (_command_mode and pad) and not _wheel_open:
 		# Issue #126 Phase 2: releasing the attack verb fires the charged cast.
 		if rod_out and _cast_charge >= 0.0:
 			_release_cast()
 			get_viewport().set_input_as_handled()
 		return
-	if (event.is_action_pressed("alt_attack") or event.is_action_released("alt_attack")) and not (_command_mode and pad):
+	if (event.is_action_pressed("alt_attack") or event.is_action_released("alt_attack")) and not (_command_mode and pad) and not _wheel_open:
 		var alt_pressed := event.is_action_pressed("alt_attack")
 		# Issue #126 Phase 2: rod-out owns the alt verb — reel the
 		# bobber in (never during the bite window; attack/interact hook).
@@ -2002,7 +2021,41 @@ func _input(event: InputEvent) -> void:
 			_cycle_ability()
 	if event.is_action_pressed("ability"):
 		if alive and focused and (hud == null or not hud.is_paused):
-			_use_class_ability()
+			# FCP Phase 2 (F1(a)): on pad the verb is a
+			# tap/hold split — the press only PENDS; a tap
+			# fires on release (below) and a hold opens the
+			# ability wheel (_tick_ability_wheel). Keyboard
+			# keeps the shipped press-fire, byte for byte.
+			# The split never pends where Y already has a
+			# job: FPS command mode (Y fires / exits via the
+			# Command selection) and the placement-aim phase
+			# (Y re-triggers the armed ability's toggle).
+			if event is InputEventJoypadButton and not _command_mode \
+					and _aim_ability == "" \
+					and _build_wheel_slices().size() >= 2:
+				_ability_hold_t = 0.0
+			else:
+				_use_class_ability()
+	if event.is_action_released("ability"):
+		if _wheel_open:
+			# Release-to-cast: the aimed slice fires; a
+			# centred release cancels without casting.
+			# The entry is snapshotted before the close
+			# clears the slice list.
+			var pick := _wheel_ctrl.aimed_index() \
+				if _wheel_ctrl != null else -1
+			var entry: Dictionary = {}
+			if pick >= 0 and pick < _wheel_slices.size():
+				entry = _wheel_slices[pick]
+			_close_ability_wheel()
+			if not entry.is_empty():
+				_cast_wheel_entry(entry)
+		elif _ability_hold_t >= 0.0:
+			# The tap lands: exactly the shipped press
+			# behaviour, one release later.
+			_ability_hold_t = -1.0
+			if alive and focused and (hud == null or not hud.is_paused):
+				_use_class_ability()
 	if event.is_action_pressed("toggle_rod"):
 		# Issue #126 Phase 1: the rod verb. (The spec proposed F,
 		# but F already fires the class ability — V is the free
@@ -2772,6 +2825,149 @@ func _use_class_ability() -> void:
 	elif class_id == "rogue":
 		_notify_echo_ability(_selected_ability_id())
 		_activate_rogue_ability()
+
+
+# --- FCP Phase 2 (F1(a)): the hold-Y ability wheel ---
+## The wheel's contents derive from the SAME sources the
+## shipped paths read — never a mirror list (the #310
+## lesson): unlocked_abilities (built by refresh_abilities
+## from Player.class_abilities + run-scoped family
+## signatures + the Warlord Command grant) for the regular
+## slices, and family_signature() — the exact lookup
+## _activate_mage_signature consults — for the mage's
+## signature slice, the one signature refresh_abilities
+## keeps OUT of the cycle. Warrior/rogue signatures ride
+## unlocked_abilities already, so they are ordinary
+## slices. The wheel is unavailable in FPS command mode
+## and during the placement-aim phase (the routing gate
+## in _input); Y keeps its shipped meaning in both.
+
+## The mage signature available to the wheel right now,
+## or {} — mirrors _activate_mage_signature's own lookup.
+func _wheel_signature_dict() -> Dictionary:
+	if class_id != "mage" or specialization == "":
+		return {}
+	return family_signature(Player.family_of(specialization))
+
+
+## Wheel slices in display order: the unlocked list in
+## its own order, the mage signature (when earned) last.
+## "index" is the unlocked_abilities index to select, or
+## -1 for the signature slice (fired directly).
+func _build_wheel_slices() -> Array:
+	var out: Array = []
+	for i in unlocked_abilities.size():
+		var a: Dictionary = unlocked_abilities[i]
+		out.append({"index": i, "id": String(a.get("id", "")),
+			"label": String(a.get("name", "")), "signature": false})
+	var sig := _wheel_signature_dict()
+	if not sig.is_empty():
+		var sid := String(sig.get("id", ""))
+		var present := false
+		for s in out:
+			if String((s as Dictionary).get("id", "")) == sid:
+				present = true
+		if not present:
+			out.append({"index": -1, "id": sid,
+				"label": String(sig.get("name", sid)),
+				"signature": true})
+	return out
+
+
+func _ensure_wheel() -> void:
+	if _wheel_ctrl != null:
+		return
+	_wheel_layer = CanvasLayer.new()
+	_wheel_layer.layer = 40
+	add_child(_wheel_layer)
+	_wheel_ctrl = AbilityWheel.new()
+	_wheel_ctrl.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_wheel_ctrl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_wheel_ctrl.visible = false
+	_wheel_layer.add_child(_wheel_ctrl)
+
+
+func _open_ability_wheel() -> void:
+	_wheel_slices = _build_wheel_slices()
+	if _wheel_slices.size() < 2:
+		return
+	_ensure_wheel()
+	_wheel_ctrl.open_wheel(_wheel_slices)
+	_wheel_open = true
+
+
+func _close_ability_wheel() -> void:
+	_wheel_open = false
+	_wheel_slices = []
+	if _wheel_ctrl != null:
+		_wheel_ctrl.close_wheel()
+
+
+## Fire the selected ability through its class's own cast
+## entry — the same calls the shipped verbs make: warrior
+## / rogue (and the Command toggle) via _use_class_ability,
+## mage via _cast_spell, architect via
+## _cast_architect_ability. Placement abilities ARM their
+## aim phase inside those entries, exactly as a click
+## does; the wheel changes how the ability is CHOSEN,
+## never how it casts.
+func _fire_selected_ability() -> void:
+	if _selected_ability_id() == "command":
+		_use_class_ability()
+	elif class_id == "mage":
+		_cast_spell()
+	elif class_id == "architect":
+		_cast_architect_ability()
+	else:
+		_use_class_ability()
+
+
+## Cast wheel slice `idx` (valid while the wheel is
+## open): select it through the shipped selection path,
+## then fire it.
+func _cast_wheel_slice(idx: int) -> void:
+	if idx < 0 or idx >= _wheel_slices.size():
+		return
+	_cast_wheel_entry(_wheel_slices[idx])
+
+
+## Cast one wheel entry. The signature slice fires
+## through _activate_mage_signature itself; a regular
+## slice selects then fires via _fire_selected_ability.
+func _cast_wheel_entry(s: Dictionary) -> void:
+	if bool(s.get("signature", false)):
+		_activate_mage_signature()
+		return
+	_select_ability(int(s.get("index", -1)))
+	_fire_selected_ability()
+
+
+## Per-tick wheel drive (called from _physics_process):
+## the pending pad press ages into the wheel at the hold
+## threshold, and while the wheel is open the right stick
+## aims it. Death or a HUD panel opening cancels the
+## wheel (and drops a pending press) without casting.
+func _tick_ability_wheel(delta: float) -> void:
+	if _wheel_open or _ability_hold_t >= 0.0:
+		if not alive or _hud_panels_open():
+			_ability_hold_t = -1.0
+			if _wheel_open:
+				_close_ability_wheel()
+			return
+	if _ability_hold_t >= 0.0:
+		if not Input.is_action_pressed("ability"):
+			# The release is _input's to resolve; this is
+			# only a safety against a swallowed event.
+			_ability_hold_t = -1.0
+			return
+		_ability_hold_t += delta
+		if _ability_hold_t >= ABILITY_WHEEL_HOLD_S:
+			_ability_hold_t = -1.0
+			_open_ability_wheel()
+	if _wheel_open and _wheel_ctrl != null:
+		var lk := Input.get_vector("look_left", "look_right",
+			"look_up", "look_down", look_deadzone_setting())
+		_wheel_ctrl.aim_at(lk)
 
 
 # --- Issue #232: the shared placement aim phase ---
@@ -4405,11 +4601,15 @@ func _physics_process(delta: float) -> void:
 			if ls != _rod_legend_cache:
 				_rod_legend_cache = ls
 				click_state_changed.emit()
+		# FCP Phase 2: the ability wheel's hold/aim tick —
+		# while the wheel is open the right stick aims IT
+		# (below), not the camera.
+		_tick_ability_wheel(delta)
 		# Issue #144 Phase 1 (Q2): right-stick look — rate-based and
 		# focus-gated like the mouse path, sensitivity / deadzone /
 		# invert-Y from the settings phase.
 		var lk := Input.get_vector("look_left", "look_right", "look_up", "look_down", look_deadzone_setting())
-		if lk != Vector2.ZERO and not menu_locked and gameplay_focused() and (hud == null or not hud.is_paused):
+		if lk != Vector2.ZERO and not menu_locked and not _wheel_open and gameplay_focused() and (hud == null or not hud.is_paused):
 			var lsens := look_sens_setting()
 			_yaw -= lk.x * LOOK_STICK_RATE * lsens * delta
 			var pd := -lk.y * LOOK_STICK_RATE * lsens * delta

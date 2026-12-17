@@ -371,6 +371,7 @@ func _run() -> void:
 	_test_steam_verbs_cb()
 	_test_potion_hint_cc()
 	_test_fcp_command_routing()
+	_test_fcp_ability_wheel()
 	_print_results()
 	quit()
 
@@ -30053,8 +30054,11 @@ func _test_annex_floor_147() -> void:
 ## Issue #144 Phases 0+1: the InputMap verb vocabulary (characterization
 ## §1.1 gameplay + §1.2 fishing). Bindings mirror today's raw reads
 ## EXACTLY — physical keycodes, because the dispatch compares
-## physical_keycode — plus the Phase 1 joypad bindings. Q6: the
-## direct-select and signature actions carry NO joypad events.
+## physical_keycode — plus the Phase 1 joypad bindings. The
+## direct-select and signature actions carry NO joypad events
+## (under Q6 by ruling; since FCP Phase 2 by design — their
+## pad path is the hold-Y wheel on `ability`, not bindings
+## on the slot actions themselves).
 func _test_input_vocabulary_144() -> void:
 	print("[Playtest] Input vocabulary (issue #144 phases 0+1)...")
 	var K := func(c: int) -> String: return "K%d" % c
@@ -30109,13 +30113,16 @@ func _test_input_vocabulary_144() -> void:
 		want.sort()
 		_assert(describe.call(action) == want,
 			"144: %s bound to today's keys/buttons + the phase 1 pad map" % action)
-	# Q6, stated plainly: no joypad event on direct select / signature.
+	# Stated plainly: no joypad event on direct select / signature.
+	# FCP Phase 2 keeps this TRUE by design — the pad reaches the
+	# slots through the hold-Y wheel on `ability`, so the slot
+	# actions themselves stay keyboard-bound.
 	for action in ["ability_1", "ability_4", "ability_7", "signature_ability"]:
 		var has_pad := false
 		for d in describe.call(action):
 			if str(d).begins_with("B") or str(d).begins_with("A"):
 				has_pad = true
-		_assert(not has_pad, "144: Q6 — %s stays keyboard-only" % action)
+		_assert(not has_pad, "144: %s carries no joypad binding (FCP Phase 2: the wheel is the pad path)" % action)
 	var custom := 0
 	for a in InputMap.get_actions():
 		if not str(a).begins_with("ui_"):
@@ -30495,7 +30502,7 @@ func _parse_vdf_150(src: String) -> Dictionary:
 ## Issue #150 (#144 Phase 5A): the Steam Input adapter — fail-closed
 ## activation, sentinel arbitration, edge/held/analog translation,
 ## disconnect release, and the manifest's structural contract
-## (incl. Q6 absence) — all against a fake backend.
+## (incl. the slot actions' manifest absence) — all against a fake backend.
 func _test_steam_input_150() -> void:
 	print("[Playtest] Steam Input adapter (issue #150)...")
 	# --- Manifest structure (Valve IGA format) ---
@@ -30528,10 +30535,14 @@ func _test_steam_input_150() -> void:
 	for name in ana:
 		_assert(spg.has(name) and loc.has("Action_" + name),
 			"150: localization token resolves for analog " + name)
-	# --- Q6 at the manifest level ---
+	# --- The slot actions at the manifest level: absent by
+	# design. FCP Phase 2 (the Q6 reversal) reaches the slots
+	# on pad through the hold-Y wheel on `ability` + `look`,
+	# both already Steam actions — the eight slot actions have
+	# no native pad shape to mirror and stay out of the set.
 	for n in 7:
-		_assert(not mtxt.contains("\"ability_%d\"" % (n + 1)), "150: Q6 — no ability_%d Steam action" % (n + 1))
-	_assert(not mtxt.contains("\"signature_ability\""), "150: Q6 — no signature_ability Steam action")
+		_assert(not mtxt.contains("\"ability_%d\"" % (n + 1)), "150: no ability_%d Steam action (FCP Phase 2: the wheel rides ability + look)" % (n + 1))
+	_assert(not mtxt.contains("\"signature_ability\""), "150: no signature_ability Steam action (FCP Phase 2: the wheel rides ability + look)")
 	# --- Binding descriptors snapshot (arbitration restore proof) ---
 	var desc := func(action_name: String) -> Array:
 		var out: Array = []
@@ -31166,8 +31177,10 @@ func _test_prompt_text_152() -> void:
 		"152-2: token-free text passes through unchanged")
 	_assert(pt.resolve("{bogus} stays", 0) == "{bogus} stays",
 		"152-2: unknown tokens stay visible, never silently dropped")
-	_assert(pt.resolve("{ability_1} {signature_ability}", 1) == "{ability_1} {signature_ability}",
-		"152-2: Q6 — no direct-select tokens exist for a pad prompt to render")
+	_assert(pt.resolve("{ability_1} {signature_ability}", 1) == "Hold Y Hold Y",
+		"152-2: FCP Phase 2 (Q6 reversed) — the slot tokens render the wheel verb on pad")
+	_assert(pt.resolve("{ability_1} {signature_ability}", 0) == "1 8",
+		"152-2: FCP Phase 2 — the slot tokens render their key labels on keyboard")
 	_assert(pt.resolve("Level up! +3 stat points ({pause} to spend).", 0)
 		== "Level up! +3 stat points (Esc to spend).",
 		"152-2: level-up toast template renders the legacy KB string")
@@ -34241,11 +34254,13 @@ func _test_prompt_glyph_190() -> void:
 		"190(s2): the SAME text renders 'V' on keyboard (the #177 sentence, tokenized)")
 	_assert(str(PT.call("resolve", rod_desc, 1)) == "A trusty dock rod. Equip it in the TOOL slot to fish at marked spots. Press D-Pad Left to ready your rod.",
 		"190(s2): and 'D-Pad Left' on a native pad")
-	# -- Q6 + vocabulary: no new tokens.
-	_assert(str(PT.call("resolve", "{ability_3}", 1)) == "{ability_3}",
-		"190(s7): Q6 — {ability_3} is still not a token (left as written, the unknown-token rule)")
-	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 25,
-		"190(s7): the token vocabulary is 25 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; FCP Phase 1 (F7) added command_view; the Q6 absence above still holds)")
+	# -- Q6 reversed (FCP Phase 2): the slot tokens exist now.
+	_assert(str(PT.call("resolve", "{ability_3}", 1)) == "Hold Y",
+		"190(s7): FCP Phase 2 (Q6 reversed) — {ability_3} IS a token and renders the wheel verb on pad")
+	_assert(str(PT.call("resolve", "{ability_3}", 0)) == "3",
+		"190(s7): FCP Phase 2 — {ability_3} renders its key label on keyboard")
+	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 33,
+		"190(s7): the token vocabulary is 33 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; FCP Phase 1 (F7) added command_view; FCP Phase 2 reversed Q6 with ability_1..7 + signature_ability)")
 	# -- Central resolution + the migration set [source pins].
 	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
 	_assert(hsrc.contains("%ToastLabel.text = PromptText.resolve(message)"),
@@ -35924,11 +35939,11 @@ func _test_ability_bar_233() -> void:
 	hud.call("refresh_abilities", rogue)
 	IS.call("set_source", 1)
 	_assert(caps_of.call() == ["", "", ""]
-		and str(hint.text) == "Press Y to activate",
-		"233: on pad the numbers follow #190 (removed) and the hint names Y")
+		and str(hint.text) == "Press Y to activate — hold Y for the ability wheel",
+		"233: on pad the numbers follow #190 (removed) and the hint names Y + the FCP Phase 2 wheel")
 	hud.call("refresh_abilities", arch)
-	_assert(str(hint.text) == "RT to activate",
-		"233: on pad the architect hint names RT")
+	_assert(str(hint.text) == "RT to activate — hold Y for the ability wheel",
+		"233: on pad the architect hint names RT + the FCP Phase 2 wheel")
 	IS.call("set_source", 0)
 	hud.call("refresh_abilities", null)
 	_assert(str(hint.text) == "" and not bool(hint.visible),
@@ -49880,8 +49895,8 @@ func _test_low_cluster_cm5() -> void:
 		"CM5 #10: restoring F restores the hint (binding restored exactly)")
 	IS.call("set_source", 1)
 	_assert(str(hud10.call("_ability_hint_text", rp))
-			== "Press Y to activate",
-		"CM5 #10: the rogue hint on pad names the pad verb (control)")
+			== "Press Y to activate — hold Y for the ability wheel",
+		"CM5 #10: the rogue hint on pad names the pad verb + the FCP Phase 2 wheel")
 	IS.call("set_source", saved_source)
 	rp.free()
 	holder10.free()
@@ -50674,3 +50689,355 @@ func _test_fcp_command_routing() -> void:
 		if is_instance_valid(n):
 			n.add_to_group("rts_buildings")
 	print("[Playtest] FCP Phase 1 (command routing + command_view) done.")
+
+
+## FCP Phase 2 (F1(a) + the Q6 reversal): the hold-Y ability
+## wheel — tap/hold split, stick aim, release-to-cast, the
+## mage signature closure (G1), wheel derivation from the
+## authoritative sources, PromptText slot tokens, the HUD
+## hint's pad wheel clause, and the Steam parity decision
+## (the eight slot actions stay OUT of the digital set —
+## the wheel rides `ability` + `look`). New-surface state is
+## read via get()/call() so the section fails as designed
+## asserts (never aborts) against the unmodified tree.
+func _test_fcp_ability_wheel() -> void:
+	print("[Playtest] FCP Phase 2 (ability wheel + Q6 reversal)...")
+	var PT = load("res://scripts/ui/prompt_text.gd")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	# Leaked fixtures from earlier sections would poison the
+	# derivation (a leaked warlord dungeon grants Command)
+	# and the pad focus predicate (a leaked train chart) —
+	# displace both groups, restored at the end (FCP1 pattern).
+	var displaced_dungeons: Array = []
+	for n in get_nodes_in_group("dungeon"):
+		displaced_dungeons.append(n)
+		n.remove_from_group("dungeon")
+	var displaced_charts: Array = []
+	for n in get_nodes_in_group("train_chart"):
+		displaced_charts.append(n)
+		n.remove_from_group("train_chart")
+	var holder := Node3D.new()
+	holder.name = "FCP2Holder"
+	root.add_child(holder)
+	current_scene = holder
+	var mk_player := func(cid: String, lvl: int) -> Node:
+		var p = load("res://scenes/player/player.tscn").instantiate()
+		p.class_id = cid
+		holder.add_child(p)
+		p.set("level", lvl)
+		p.call("refresh_abilities")
+		return p
+	var y_press := InputEventJoypadButton.new()
+	y_press.button_index = JOY_BUTTON_Y
+	y_press.pressed = true
+	var y_release := InputEventJoypadButton.new()
+	y_release.button_index = JOY_BUTTON_Y
+	y_release.pressed = false
+	var tick := func(p: Node, d: float) -> void:
+		# Guarded: on the unmodified tree the tick does not
+		# exist and call() would abort the section — the
+		# red-before run must fail as asserts, not as an abort.
+		if p.has_method("_tick_ability_wheel"):
+			p.call("_tick_ability_wheel", d)
+	var truthy := func(v) -> bool: return v != null and bool(v)
+	var hold_open := func(p: Node) -> void:
+		p.call("_input", y_press)
+		Input.action_press("ability")
+		tick.call(p, 0.25)
+	var release_all := func() -> void:
+		Input.action_release("ability")
+		Input.action_release("look_left")
+		Input.action_release("look_right")
+		Input.action_release("look_up")
+		Input.action_release("look_down")
+
+	# ---------- (a) Wheel derivation: the contents ARE the
+	# authoritative lists (change-sensitive — the pin reads
+	# the game's own unlocked list + family_signature source,
+	# never a copied literal).
+	var mage = mk_player.call("mage", 30)
+	mage.set("specialization", "fireball")
+	mage.set("run_signatures", {"fire": true})
+	var unlocked: Array = mage.get("unlocked_abilities")
+	var slices = mage.call("_build_wheel_slices") \
+		if mage.has_method("_build_wheel_slices") else null
+	_assert(slices != null and (slices as Array).size() == unlocked.size() + 1,
+		"fcp2: the mage wheel carries every unlocked ability + the signature slice")
+	var ids_ok := slices != null
+	if ids_ok:
+		for i in unlocked.size():
+			if str((slices[i] as Dictionary).get("id", "")) != str(unlocked[i]["id"]):
+				ids_ok = false
+	_assert(ids_ok, "fcp2: wheel slices mirror unlocked_abilities in order (derived, not hardcoded)")
+	_assert(slices != null and str((slices[(slices as Array).size() - 1] as Dictionary).get("id", "")) == "inferno"
+			and bool((slices[(slices as Array).size() - 1] as Dictionary).get("signature", false)),
+		"fcp2: the last slice is the run-earned signature (Inferno), flagged as signature")
+	mage.set("run_signatures", {})
+	var slices2 = mage.call("_build_wheel_slices") \
+		if mage.has_method("_build_wheel_slices") else null
+	_assert(slices2 != null and (slices2 as Array).size() == unlocked.size(),
+		"fcp2: with no run signature earned, the signature slice leaves the wheel (same source, change-sensitive)")
+	mage.set("run_signatures", {"fire": true})
+
+	# ---------- (b) The tap/hold split (warrior, 5 totems).
+	var war = mk_player.call("warrior", 30)
+	# Tap: the press alone fires NOTHING yet (the split
+	# defers to release); the release fires the selected
+	# ability — the shipped behaviour, one release later.
+	war.call("_input", y_press)
+	var ht = war.get("_ability_hold_t")
+	_assert(ht != null and float(ht) >= 0.0 and str(war.get("_aim_ability")) == "",
+		"fcp2: a pad Y press pends the tap/hold split — nothing fires on the press itself")
+	war.call("_input", y_release)
+	_assert(str(war.get("_aim_ability")) == "reciprocity",
+		"fcp2: a pad Y tap fires the selected ability on release (reciprocity arms its aim)")
+	war.call("_aim_disarm")
+	# Hold: past the threshold the wheel opens.
+	hold_open.call(war)
+	_assert(truthy.call(war.get("_wheel_open")),
+		"fcp2: holding Y past 200 ms opens the ability wheel")
+	# Aim right -> slice 1 (bulwark); release casts it:
+	# selection moves AND its aim phase arms.
+	Input.action_press("look_right", 1.0)
+	tick.call(war, 0.016)
+	release_all.call()
+	war.call("_input", y_release)
+	_assert(int(war.get("selected_ability")) == 1 and str(war.get("_aim_ability")) == "bulwark",
+		"fcp2: release with the stick aimed right casts that slice (Bulwark selected + aim armed)")
+	_assert(not truthy.call(war.get("_wheel_open")),
+		"fcp2: the wheel closes on release")
+	war.call("_aim_disarm")
+	# Centred release cancels: nothing selected, nothing cast.
+	hold_open.call(war)
+	release_all.call()
+	war.call("_input", y_release)
+	_assert(int(war.get("selected_ability")) == 1 and str(war.get("_aim_ability")) == ""
+			and (war.get("ability_cds") as Dictionary).is_empty(),
+		"fcp2: a centred release cancels the wheel — no selection change, no cast")
+
+	# ---------- (c) The <2-slice boundary: a lone ability
+	# keeps the shipped press-fire (no split to resolve).
+	var war1 = mk_player.call("warrior", 1)
+	war1.call("_input", y_press)
+	_assert(str(war1.get("_aim_ability")) == "reciprocity" and not truthy.call(war1.get("_wheel_open")),
+		"fcp2: with a single slice the pad press fires immediately, exactly as shipped")
+	war1.call("_input", y_release)
+
+	# ---------- (d) Rogue: an instant-cast slice through
+	# the wheel (aim down -> slice 1, Smoke Veil).
+	var rog = mk_player.call("rogue", 4)
+	hold_open.call(rog)
+	Input.action_press("look_down", 1.0)
+	tick.call(rog, 0.016)
+	release_all.call()
+	rog.call("_input", y_release)
+	_assert(int(rog.get("selected_ability")) == 1 and bool(rog.get("stealthed"))
+			and (rog.get("ability_cds") as Dictionary).has("smoke_veil"),
+		"fcp2: the rogue's wheel release casts the aimed slice (Smoke Veil: stealthed + cooldown running)")
+
+	# ---------- (e) Mage: a placement slice arms its aim,
+	# and the SIGNATURE casts through the wheel (G1 closed).
+	hold_open.call(mage)
+	Input.action_press("look_down", 1.0)
+	tick.call(mage, 0.016)
+	release_all.call()
+	mage.call("_input", y_release)
+	_assert(str(mage.get("_aim_ability")) == "meteor",
+		"fcp2: the mage's wheel release on Meteor arms its placement aim (the class cast entry)")
+	mage.call("_aim_disarm")
+	# Signature slice (index 6 of 7) aims up-left; releasing
+	# on it fires Inferno — the cast that had NO pad path.
+	var sel_before_sig := int(mage.get("selected_ability"))
+	hold_open.call(mage)
+	Input.action_press("look_left", 0.6235)
+	Input.action_press("look_up", 0.7818)
+	tick.call(mage, 0.016)
+	release_all.call()
+	mage.call("_input", y_release)
+	_assert((mage.get("ability_cds") as Dictionary).has("inferno"),
+		"fcp2: G1 CLOSED — the mage signature (Inferno) casts from the pad wheel")
+	_assert(int(mage.get("selected_ability")) == sel_before_sig,
+		"fcp2: the signature slice fires directly — it never enters the selection")
+
+	# ---------- (f) Architect: structures arm through the
+	# wheel (aim up -> slice 0, Sentry Turret).
+	var arch = mk_player.call("architect", 30)
+	hold_open.call(arch)
+	Input.action_press("look_up", 1.0)
+	tick.call(arch, 0.016)
+	release_all.call()
+	arch.call("_input", y_release)
+	_assert(str(arch.get("_aim_ability")) == "sentry_turret",
+		"fcp2: the architect's wheel release arms the Sentry Turret placement")
+
+	# ---------- (g) Gates: the wheel never pends where Y
+	# already has a job, and a panel opening cancels it.
+	var wcmd = mk_player.call("warrior", 30)
+	wcmd.set("_command_mode", true)
+	wcmd.call("_input", y_press)
+	_assert(not truthy.call(wcmd.get("_wheel_open")) and str(wcmd.get("_aim_ability")) == "",
+		"fcp2: in FPS command mode the pad Y press does not pend the wheel (Y keeps its command meaning)")
+	wcmd.call("_input", y_release)
+	var warm = mk_player.call("warrior", 30)
+	warm.call("_aim_begin", "reciprocity")
+	warm.call("_input", y_press)
+	_assert(not truthy.call(warm.get("_wheel_open")) and str(warm.get("_aim_ability")) == "",
+		"fcp2: with an aim armed, pad Y keeps its shipped toggle (disarm) — the wheel does not pend")
+	warm.call("_input", y_release)
+	var hud = load("res://scenes/ui/hud.tscn").instantiate()
+	holder.add_child(hud)
+	war.set("hud", hud)
+	hud.set("is_paused", true)
+	war.call("_input", y_press)
+	var ht2 = war.get("_ability_hold_t")
+	_assert((ht2 == null or float(ht2) < 0.0) and not truthy.call(war.get("_wheel_open")),
+		"fcp2: with the pause panel open the pad Y press is inert (the shipped ability gate)")
+	war.call("_input", y_release)
+	hud.set("is_paused", false)
+	hold_open.call(war)
+	_assert(truthy.call(war.get("_wheel_open")), "fcp2: the wheel reopens cleanly for the cancel leg")
+	hud.set("is_paused", true)
+	tick.call(war, 0.016)
+	_assert(not truthy.call(war.get("_wheel_open")) and str(war.get("_aim_ability")) == "",
+		"fcp2: a HUD panel opening mid-wheel cancels it without casting")
+	hud.set("is_paused", false)
+	war.set("hud", null)
+	release_all.call()
+
+	# ---------- (h) Controls: keyboard + cycle behaviour is
+	# byte-for-byte the shipped behaviour.
+	# The keyboard legs drive the branch's own callees
+	# directly: the _input keyboard arm is capture-gated
+	# (focused = mouse captured), which the headless venue
+	# cannot hold (the CM5 venue fact) — the pad legs above
+	# drive _input itself, since pad focus is
+	# device-independent. The branch routing for keys is
+	# the shipped code, untouched by this phase.
+	var wk = mk_player.call("warrior", 30)
+	wk.call("_use_class_ability")
+	_assert(str(wk.get("_aim_ability")) == "reciprocity",
+		"fcp2: the keyboard ability arm's callee still fires the selected ability (control, unchanged)")
+	wk.call("_aim_disarm")
+	var lb_press := InputEventJoypadButton.new()
+	lb_press.button_index = JOY_BUTTON_LEFT_SHOULDER
+	lb_press.pressed = true
+	wk.call("_input", lb_press)
+	_assert(int(wk.get("selected_ability")) == 1,
+		"fcp2: LB still cycles the selection (control, unchanged)")
+	mage.call("_select_ability_by_key", "3")
+	_assert(str((mage.get("unlocked_abilities")[int(mage.get("selected_ability"))] as Dictionary)["id"]) == "lightning"
+			and str(mage.get("_aim_ability")) == "",
+		"fcp2: the direct-select callee still SELECTS Chain Lightning without casting (control, unchanged)")
+	mage.set("ability_cds", {})
+	mage.call("_activate_mage_signature")
+	_assert((mage.get("ability_cds") as Dictionary).has("inferno"),
+		"fcp2: the signature callee still fires the mage signature directly (control, unchanged)")
+
+	# ---------- (i) The wheel control itself: vector aim
+	# math in the radial's layout (slice 0 at twelve
+	# o'clock, clockwise), centred = no slice.
+	var AW = load("res://scripts/ui/ability_wheel.gd")
+	_assert(AW != null, "fcp2: the ability wheel control exists")
+	if AW != null:
+		var wheel = AW.new()
+		holder.add_child(wheel)
+		wheel.call("open_wheel", [
+			{"id": "a", "label": "A", "signature": false},
+			{"id": "b", "label": "B", "signature": false},
+			{"id": "c", "label": "C", "signature": false},
+			{"id": "d", "label": "D", "signature": false}])
+		_assert(int(wheel.call("aim_at", Vector2.UP)) == 0,
+			"fcp2: aiming up selects the top slice (slice 0 at twelve o'clock)")
+		_assert(int(wheel.call("aim_at", Vector2.RIGHT)) == 1,
+			"fcp2: aiming right selects the clockwise-next slice")
+		_assert(int(wheel.call("aim_at", Vector2.DOWN)) == 2,
+			"fcp2: aiming down selects the bottom slice")
+		_assert(int(wheel.call("aim_at", Vector2.LEFT)) == 3,
+			"fcp2: aiming left selects the last slice")
+		_assert(int(wheel.call("aim_at", Vector2.ZERO)) == -1,
+			"fcp2: a centred stick aims no slice (release would cancel)")
+		wheel.call("close_wheel")
+		_assert(not bool(wheel.call("is_open")), "fcp2: the wheel closes")
+
+	# ---------- (j) PromptText: the Q6 reversal — every
+	# slot token resolves on both families.
+	for n in 7:
+		_assert(str(PT.call("label", "ability_%d" % (n + 1), 0)) == str(n + 1),
+			"fcp2: {ability_%d} renders its key label on keyboard" % (n + 1))
+		_assert(str(PT.call("label", "ability_%d" % (n + 1), 1)) == "Hold Y",
+			"fcp2: {ability_%d} renders the wheel verb on pad" % (n + 1))
+	_assert(str(PT.call("label", "signature_ability", 0)) == "8"
+			and str(PT.call("label", "signature_ability", 1)) == "Hold Y",
+		"fcp2: {signature_ability} renders 8 on keyboard, the wheel verb on pad")
+	_assert(str(PT.call("resolve", "Cast {signature_ability} when ready", 0)) == "Cast 8 when ready",
+		"fcp2: a slot-carrying template resolves on keyboard")
+	_assert(str(PT.call("resolve", "Cast {signature_ability} when ready", 1)) == "Cast Hold Y when ready",
+		"fcp2: the same template resolves the wheel verb on pad")
+	var psrc := FileAccess.get_file_as_string("res://scripts/ui/prompt_text.gd")
+	_assert(not psrc.contains("deliberately NO tokens") and psrc.contains("Q6 reversal"),
+		"fcp2: the Q6 note in prompt_text.gd is replaced by the reversal record [source pin]")
+
+	# ---------- (k) The HUD hint names the wheel on pad;
+	# keyboard lines are the shipped strings.
+	var HudScene: PackedScene = load("res://scenes/ui/hud.tscn")
+	var hud2 = HudScene.instantiate()
+	holder.add_child(hud2)
+	var mk_bare := func(cid: String) -> Node:
+		var p = load("res://scenes/player/player.tscn").instantiate()
+		p.set("class_id", cid)
+		return p
+	var bp_mage = mk_bare.call("mage")
+	var bp_war = mk_bare.call("warrior")
+	var bp_arch = mk_bare.call("architect")
+	IS.call("set_source", 1)
+	_assert(str(hud2.call("_ability_hint_text", bp_mage)) == "Hold Y for the ability wheel",
+		"fcp2: on pad the mage hint names the wheel (the signature's only pad path)")
+	_assert(str(hud2.call("_ability_hint_text", bp_war)) == "Press Y to activate — hold Y for the ability wheel",
+		"fcp2: on pad the warrior hint names tap + wheel")
+	_assert(str(hud2.call("_ability_hint_text", bp_arch)) == "RT to activate — hold Y for the ability wheel",
+		"fcp2: on pad the architect hint names RT + wheel")
+	IS.call("set_source", 0)
+	_assert(str(hud2.call("_ability_hint_text", bp_mage)) == "",
+		"fcp2: on keyboard the mage still gets no hint line (control, unchanged)")
+	_assert(str(hud2.call("_ability_hint_text", bp_war)) == "Press T to activate",
+		"fcp2: on keyboard the warrior hint is the shipped string (control, unchanged)")
+	bp_mage.free()
+	bp_war.free()
+	bp_arch.free()
+
+	# ---------- (l) Steam parity, as decided: the wheel
+	# adds NO digital action — its verbs (ability, look)
+	# were already in the set. The eight slot actions stay
+	# vocabulary-only (the swap covers them; no handle is
+	# requested; INJECT has no shape for them).
+	var ad = root.get_node("SteamInputAdapter")
+	var aconsts: Dictionary = ad.get_script().get_script_constant_map()
+	var digi: Array = aconsts["DIGITAL_ACTIONS"]
+	var vocab: Array = aconsts["VOCABULARY"]
+	var inject: Dictionary = aconsts["INJECT"]
+	var slots := ["ability_1", "ability_2", "ability_3", "ability_4",
+		"ability_5", "ability_6", "ability_7", "signature_ability"]
+	var clean := true
+	for s in slots:
+		if digi.has(s) or inject.has(s):
+			clean = false
+	_assert(clean, "fcp2: the eight slot actions are NOT Steam digitals and carry no INJECT shape (no native pad shape exists to mirror)")
+	var all_in_vocab := true
+	for s in slots:
+		if not vocab.has(s):
+			all_in_vocab = false
+	_assert(all_in_vocab, "fcp2: the eight slot actions remain in the adapter vocabulary (the arbitration swap still covers their keyboard bindings)")
+	_assert((inject["ability"] as Array) == ["btn", JOY_BUTTON_Y],
+		"fcp2: the wheel's own verb — ability — keeps its Steam shape (Y button); the wheel rides it + the look analog")
+
+	IS.call("set_source", saved_source)
+	release_all.call()
+	holder.queue_free()
+	for n in displaced_dungeons:
+		if is_instance_valid(n):
+			n.add_to_group("dungeon")
+	for n in displaced_charts:
+		if is_instance_valid(n):
+			n.add_to_group("train_chart")
+	print("[Playtest] FCP Phase 2 (ability wheel + Q6 reversal) done.")
