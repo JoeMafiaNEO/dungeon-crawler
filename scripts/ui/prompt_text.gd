@@ -66,6 +66,12 @@ const LABELS := {
 	# action now (command_view), so its prompts tokenize like
 	# the rest — it rode a literal "TAB" before.
 	"command_view": {"kb": "Tab", "pad": "RS Click"},
+	# FCP Phase 4 (G6/G7): the top-down wheels' open verbs.
+	# The kb labels name each wheel's keyboard path (F for
+	# the radial; the number keys for the groups) — on pad
+	# the shoulders are the verbs themselves.
+	"command_radial": {"kb": "F", "pad": "RB"},
+	"command_groups": {"kb": "1-9", "pad": "LB"},
 	"toggle_rod": {"kb": "V", "pad": "D-Pad Left"},
 	"build_menu": {"kb": "B", "pad": "D-Pad Right"},
 	# Fix-all-12 items #6/#9: the Deep Tree's dedicated key and

@@ -148,6 +148,8 @@ const KEYBIND_ACTIONS := [
 	["toggle_rod", "Fishing Rod"],
 	["build_menu", "Build Menu"],
 	["command_view", "Command View (RTS)"],
+	["command_radial", "Command Radial (RTS)"],
+	["command_groups", "Command Groups (RTS)"],
 	["look_left", "Look Left"],
 	["look_right", "Look Right"],
 	["look_up", "Look Up"],

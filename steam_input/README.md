@@ -4,11 +4,13 @@
 
 - `hintergald_actions.vdf` — the action manifest (Valve "In Game Actions"
   format). Two action sets. The gameplay set: analog `move` / `look` plus
-  18 digital actions named 1:1 after the game's InputMap verbs (the
+  20 digital actions named 1:1 after the game's InputMap verbs (the
   original 14, plus `deep_tree_open` / `voice_ptt` / `voice_mute` —
   carried item B: the verbs fix-all-12 Phase 5 bound natively, now with
   a Steam Input basis as well — plus `command_view`, FCP Phase 1: the
-  RTS view toggle, bound natively to Tab + the right-stick click). The menu
+  RTS view toggle, bound natively to Tab + the right-stick click —
+  plus `command_radial` / `command_groups`, FCP Phase 4: the top-down
+  wheels' open verbs, bound natively to RB / LB). The menu
   set (fix-all-12 item #3): the 8 `ui_*` verbs the menus consume, so menu
   navigation under Steam Input is served by the game instead of Steam's
   default emulation — the adapter activates the menu set automatically
@@ -59,6 +61,7 @@ exactly — same hands, whichever layer serves the pad:
 | X button            | interact       | Back / View         | inventory    |
 | Left stick click    | dash           | Start / Menu        | pause        |
 | LB and RB (both)    | cycle_ability  | Right stick click   | ping / command_view |
+| RB                  | command_radial | LB                  | command_groups |
 | B button            | deep_tree_open | Share button        | voice_ptt    |
 | Guide button        | voice_mute     |                     |              |
 
@@ -73,6 +76,19 @@ wheel and the right stick (`look`) aims it; releasing Y casts.
 No separate Steam action exists for the wheel — it is the
 `ability` edge's duration plus the `look` deflection, both of
 which this set already serves.
+
+The shoulders carry a second pair of actions since FCP
+Phase 4 (`command_radial` on RB, `command_groups` on LB):
+natively LB and RB both feed `cycle_ability`, whose single
+injection shape mirrors LB only, so a Steam pad could
+never tell the shoulders apart — and the top-down wheels
+(the F3 orders radial, the F4 control-group wheel) are
+opened one-per-shoulder. The configurator binds each
+shoulder to BOTH its actions (cycle_ability and the wheel
+verb), exactly as the right-stick click carries two; in
+the top-down view the camera claims a shoulder press
+whenever its wheel can open, and everywhere else the
+press cycles abilities as it always has.
 
 The B / Share / Guide row is the Phase 5 native pad map for the three
 newer verbs, mirrored like the rest. Guide and Share are

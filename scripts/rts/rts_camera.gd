@@ -6,6 +6,12 @@ extends Camera3D
 ## a virtual cursor — A selects (hold + move drags the box),
 ## X orders, LT/RT flicks step the zoom, and while placing,
 ## A confirms / B cancels at the cursor. Left stick pans.
+## FCP Phase 4 (G6/G7/G8; F3(a)/F4(a)): the shoulders join
+## the pad layer — RB (command_radial) taps open the orders
+## radial at the cursor, LB (command_groups) taps open the
+## control-group wheel; either shoulder HELD is the pad's
+## Shift (additive select / recall, queued picks); the
+## build menu reads the build_menu action (B / D-Pad Right).
 
 var active := false
 ## Issue #302: standalone Warlord matches have no FPS player
@@ -42,6 +48,24 @@ var _pad_cursor := Vector2.INF
 var _pad_cursor_panel: Panel = null
 var _pad_drag_start := Vector2.INF
 var _pad_zoom_ready_msec := 0
+# FCP Phase 4: the two wheels share the one radial control;
+# the mode says which vocabulary its picks speak ("orders"
+# = the #295 slices, "groups" = control groups 1-9). The
+# shoulders pend on press and resolve on release (see
+# _pad_wheel_input): a tap opens/dismisses, a hold spent
+# on an A press is the additive modifier instead.
+var _radial_mode := ""
+const GROUP_ASSIGN_HOLD_MS := 250 # the ability wheel's hold, lengthened a notch: assign overwrites
+var _lb_held := false
+var _rb_held := false
+var _lb_pend := "" # "", "open", "dismiss"
+var _rb_pend := ""
+var _lb_used := false
+var _rb_used := false
+var _pad_a_held := false
+var _group_press_armed := false
+var _group_press_msec := 0
+var _group_press_idx := -1
 
 
 func _ready() -> void:
@@ -169,6 +193,27 @@ func _process(delta: float) -> void:
 			_update_ghost(_pad_cursor_pos())
 		if _pad_drag_start != Vector2.INF:
 			_update_drag_box(_pad_drag_start, _pad_cursor_pos())
+		# FCP Phase 4 (F3(a)): an open wheel aims where the
+		# cursor is — hover = aim, the mouse's own model.
+		if _radial != null and _radial.is_open():
+			_radial.aim_at(_pad_cursor_pos())
+		# FCP Phase 4 (F4(a)): the group wheel's assign
+		# long-press — A held on one slice past the
+		# threshold assigns the current selection to that
+		# group and closes (the tap that stays under the
+		# threshold recalls on release instead).
+		if _group_press_armed:
+			if not _pad_a_held or _radial_mode != "groups":
+				_group_press_armed = false
+			elif Time.get_ticks_msec() - _group_press_msec \
+					>= GROUP_ASSIGN_HOLD_MS \
+					and _radial != null \
+					and _group_press_idx >= 0 \
+					and _radial.hovered_slice() \
+						== _group_press_idx:
+				_group_press_armed = false
+				assign_control_group(_group_press_idx + 1)
+				_close_radial()
 		_refresh_pad_cursor()
 
 
@@ -184,6 +229,24 @@ func _input(event: InputEvent) -> void:
 		toggle()
 		get_viewport().set_input_as_handled()
 		return
+	# FCP Phase 4 (G8): the build menu reads the build_menu
+	# ACTION (physical B on keyboard, D-Pad Right on pad) —
+	# the Phase 1 command_view pattern. The action already
+	# carried both bindings, so the keyboard key is the same
+	# key through the action and the pad button gains the
+	# route it never had. A pad press yields while a UI
+	# control holds focus: D-Pad Right is also ui_right, and
+	# an open panel owns it for navigation (the Phase 3
+	# focus doctrine) — the panel's close verb there is
+	# ui_cancel (rts_hud's own handler).
+	if active and event.is_action_pressed("build_menu"):
+		if not (event is InputEventJoypadButton) \
+				or get_viewport().gui_get_focus_owner() == null:
+			var bhud := _find_rts_hud()
+			if bhud != null and bhud.has_method("toggle_build_menu"):
+				bhud.call("toggle_build_menu")
+			get_viewport().set_input_as_handled()
+			return
 	# Fix-all-12 item #5: every key read below is PHYSICAL
 	# (key positions), matching the InputMap gameplay
 	# convention and the control-group read below. The logical
@@ -193,13 +256,8 @@ func _input(event: InputEvent) -> void:
 	# file and radial_menu.gd stay as-is: Shift is a modifier
 	# STATE, layout-invariant, not a key identity.)
 	if event is InputEventKey and event.pressed and not event.echo:
-		# B toggles the build menu in command view.
-		if event.physical_keycode == KEY_B and active:
-			var rhud := _find_rts_hud()
-			if rhud != null and rhud.has_method("toggle_build_menu"):
-				rhud.call("toggle_build_menu")
-			get_viewport().set_input_as_handled()
-			return
+		# (The build-menu toggle reads the build_menu action
+		# above since FCP Phase 4 — B and D-Pad Right alike.)
 		# Esc cancels placement.
 		if event.physical_keycode == KEY_ESCAPE and _placing_type != "":
 			cancel_placement()
@@ -277,6 +335,11 @@ func _input(event: InputEvent) -> void:
 				== JOY_AXIS_TRIGGER_RIGHT else 5.0)
 	if event is InputEventJoypadButton:
 		var jbp := event as InputEventJoypadButton
+		# FCP Phase 4: the shoulder gestures + the open
+		# wheel's verbs run ahead of the core verbs (which
+		# keep yielding while a wheel is open, as shipped).
+		if _pad_wheel_input(jbp, focus_owned):
+			return
 		if jbp.pressed and not focus_owned and not radial_open:
 			if _placing_type != "":
 				# F6: A confirms at the cursor, B cancels
@@ -313,15 +376,19 @@ func _input(event: InputEvent) -> void:
 			_drag_box.visible = false
 			if not focus_owned and not radial_open \
 					and _placing_type == "":
-				# Pad selection is non-additive this
-				# phase: the mouse's Shift modifier has
-				# no pad counterpart yet (Phase 4 owns
-				# pad modifiers).
+				# FCP Phase 4 pays Phase 3's named debt:
+				# the pad modifier is a held shoulder —
+				# either one down at the release makes
+				# the select additive, matching Shift
+				# (which the pad read also honours, the
+				# mouse's own poll).
+				var additive := _lb_held or _rb_held \
+					or Input.is_key_pressed(KEY_SHIFT)
 				if _pad_cursor_pos().distance_to(drag_from) < 10.0:
-					_select_single(_pad_cursor_pos(), false)
+					_select_single(_pad_cursor_pos(), additive)
 				else:
 					_select_box(drag_from,
-						_pad_cursor_pos(), false)
+						_pad_cursor_pos(), additive)
 	# Placement mode: ghost follows mouse, left-click places, right-click cancels.
 	if _placing_type != "":
 		if event is InputEventMouseMotion:
@@ -435,6 +502,10 @@ func toggle() -> void:
 			# explicitly or its release would land in the
 			# other view.
 			_pad_drag_start = Vector2.INF
+			# FCP Phase 4: the same for the shoulder
+			# gestures — a pend must never resolve in
+			# the other view.
+			_reset_pad_gestures()
 			if _drag_box != null:
 				_drag_box.visible = false
 	if active:
@@ -1124,6 +1195,9 @@ func _find_rts_hud() -> Node:
 ## Enter building placement mode (from the build menu).
 func start_placement(btype: String) -> void:
 	cancel_placement()
+	# FCP Phase 4: placement owns the pad from here — any
+	# shoulder pend in flight is void.
+	_reset_pad_gestures()
 	_placing_type = btype
 	# Issue #165 pin finding: do NOT clear the selection here —
 	# _confirm_placement takes its builders FROM the selection
@@ -1212,17 +1286,198 @@ func _open_radial(screen_pos: Vector2) -> void:
 		str(_radial_ctx.get("cursor", "ground")))
 	if slices.is_empty():
 		return
+	_radial_mode = "orders"
 	_radial.open_at(screen_pos, slices, queue_count)
 
 
+## FCP Phase 4 (F4(a)): the control-group wheel — the same
+## radial control over group slices derived from the LIVE
+## group state (occupancy counted over valid members, so a
+## group whose units died reads empty, like recall finds
+## it). Opens at the pad cursor; see _pad_wheel_open_input
+## for its gestures.
+func _open_group_wheel() -> void:
+	if _radial == null:
+		return
+	var counts: Array = []
+	for slot in range(1, 10):
+		var c := 0
+		for n in (_control_groups.get(slot, []) as Array):
+			if is_instance_valid(n):
+				c += 1
+		counts.append(c)
+	_radial_mode = "groups"
+	_radial.open_at(_pad_cursor_pos(),
+		RTSRadialMenu.derive_group_slices(counts), 0)
+
+
 func _close_radial() -> void:
+	_radial_mode = ""
+	_lb_pend = ""
+	_rb_pend = ""
+	_group_press_armed = false
 	if _radial != null:
 		_radial.close()
 
 
 func _on_radial_slice(id: String, queued: bool) -> void:
+	var mode := _radial_mode
 	_close_radial()
+	if mode == "groups":
+		# A mouse click on the group wheel lands here too:
+		# recall, Shift-additive like the keyboard.
+		if id.begins_with("group:"):
+			recall_control_group(int(id.substr(6)), queued)
+		return
 	_issue_slice(id, queued)
+
+
+## FCP Phase 4: drop every in-flight pad gesture (view
+## toggles and placement starts land here) so no pend can
+## resolve against a state that no longer exists.
+func _reset_pad_gestures() -> void:
+	_lb_held = false
+	_rb_held = false
+	_lb_pend = ""
+	_rb_pend = ""
+	_lb_used = false
+	_rb_used = false
+	_pad_a_held = false
+	_group_press_armed = false
+
+
+## FCP Phase 4 (G6/G7): the shoulder gesture machine + the
+## open wheel's verbs. Returns true when the event was
+## consumed. Shoulders are read through the command_radial
+## (RB) / command_groups (LB) actions — one binding each —
+## never raw polls, so the Steam adapter's injected shapes
+## land on the same reads. A shoulder press PENDS: the
+## press is claimed (kept from the player's cycle_ability)
+## only when its wheel could open or dismiss; the release
+## resolves — open, dismiss, or nothing when the hold was
+## spent as the modifier (a commanding press landed while
+## the shoulder was down). A press that cannot pend is
+## never claimed and falls through to cycle_ability
+## exactly as before Phase 4.
+func _pad_wheel_input(jbp: InputEventJoypadButton,
+		focus_owned: bool) -> bool:
+	# Held state tracks every shoulder / A event first, so
+	# no release ever resolves against a stale flag.
+	if jbp.button_index == JOY_BUTTON_LEFT_SHOULDER:
+		_lb_held = jbp.pressed
+	elif jbp.button_index == JOY_BUTTON_RIGHT_SHOULDER:
+		_rb_held = jbp.pressed
+	elif jbp.button_index == JOY_BUTTON_A:
+		_pad_a_held = jbp.pressed
+	if focus_owned or _placing_type != "":
+		# Panels own the shoulders (focus navigation) and
+		# placement owns A/B — no pend is set or resolved.
+		return false
+	if _radial_mode != "":
+		return _pad_wheel_open_input(jbp)
+	if jbp.pressed:
+		if jbp.is_action_pressed("command_radial"):
+			if not _selected.is_empty():
+				_rb_pend = "open"
+				_rb_used = false
+				get_viewport().set_input_as_handled()
+				return true
+		elif jbp.is_action_pressed("command_groups"):
+			_lb_pend = "open"
+			_lb_used = false
+			get_viewport().set_input_as_handled()
+			return true
+		elif jbp.is_action_pressed("ui_accept") \
+				or jbp.is_action_pressed("interact"):
+			# A commanding press while a shoulder is down
+			# spends the hold as the additive modifier.
+			if _lb_held:
+				_lb_used = true
+			if _rb_held:
+				_rb_used = true
+		return false
+	if jbp.is_action_released("command_radial"):
+		var rpend := _rb_pend
+		_rb_pend = ""
+		if rpend == "open" and not _rb_used \
+				and not _selected.is_empty():
+			_open_radial(_pad_cursor_pos())
+			get_viewport().set_input_as_handled()
+			return true
+	elif jbp.is_action_released("command_groups"):
+		var lpend := _lb_pend
+		_lb_pend = ""
+		if lpend == "open" and not _lb_used:
+			_open_group_wheel()
+			get_viewport().set_input_as_handled()
+			return true
+	return false
+
+
+## FCP Phase 4: the pad verbs while a wheel is open.
+## Orders (F3(a)): A picks the aimed slice — the held
+## opposite shoulder (or Shift) queues, like Shift+click —
+## B dismisses, an RB tap dismisses. Groups (F4(a)): A
+## tap recalls on release (RB held = additive, Shift's
+## semantics), A held past GROUP_ASSIGN_HOLD_MS on one
+## slice assigns (the _process tick fires it), B or an LB
+## tap dismisses; RB held is the recall modifier.
+func _pad_wheel_open_input(jbp: InputEventJoypadButton) -> bool:
+	if jbp.pressed:
+		if jbp.is_action_pressed("ui_accept"):
+			if _radial_mode == "orders":
+				if _lb_held:
+					_lb_used = true
+				_radial.pick_at(_pad_cursor_pos(),
+					_lb_held or Input.is_key_pressed(KEY_SHIFT))
+			else:
+				_group_press_armed = true
+				_group_press_msec = Time.get_ticks_msec()
+				_group_press_idx = _radial.hovered_slice()
+			get_viewport().set_input_as_handled()
+			return true
+		if jbp.is_action_pressed("ui_cancel"):
+			_radial.dismiss()
+			get_viewport().set_input_as_handled()
+			return true
+		if jbp.is_action_pressed("command_radial") \
+				and _radial_mode == "orders":
+			_rb_pend = "dismiss"
+			get_viewport().set_input_as_handled()
+			return true
+		if jbp.is_action_pressed("command_groups") \
+				and _radial_mode == "groups":
+			_lb_pend = "dismiss"
+			get_viewport().set_input_as_handled()
+			return true
+		return false
+	if jbp.is_action_released("ui_accept") \
+			and _radial_mode == "groups" and _group_press_armed:
+		_group_press_armed = false
+		var idx := _radial.hovered_slice()
+		if idx >= 0:
+			recall_control_group(idx + 1,
+				_rb_held or Input.is_key_pressed(KEY_SHIFT))
+			_close_radial()
+		else:
+			_radial.dismiss()
+		get_viewport().set_input_as_handled()
+		return true
+	if jbp.is_action_released("command_radial") \
+			and _rb_pend == "dismiss":
+		_rb_pend = ""
+		if _radial_mode == "orders":
+			_close_radial()
+			get_viewport().set_input_as_handled()
+			return true
+	if jbp.is_action_released("command_groups") \
+			and _lb_pend == "dismiss":
+		_lb_pend = ""
+		if _radial_mode == "groups":
+			_close_radial()
+			get_viewport().set_input_as_handled()
+			return true
+	return false
 
 
 ## Issue one radial slice / hotkey order through the same

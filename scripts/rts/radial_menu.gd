@@ -115,6 +115,22 @@ static func derive_slices(kinds: Array, cursor: String) -> Array:
 	return out
 
 
+## FCP Phase 4 (F4(a)): control-group slices for the group
+## wheel — the same wheel machinery, fed group occupancy
+## instead of a selection. counts[i] is group (i + 1)'s live
+## member count; the bracket key carries the occupancy, so
+## the #316 pill reads "Group 3 [2]" / "Group 4 [empty]".
+## Pure derivation, like derive_slices.
+static func derive_group_slices(counts: Array) -> Array:
+	var out: Array = []
+	for i in 9:
+		var c := int(counts[i]) if i < counts.size() else 0
+		out.append({"id": "group:%d" % (i + 1),
+			"label": "Group %d" % (i + 1),
+			"key": str(c) if c > 0 else "empty"})
+	return out
+
+
 ## Issue #316: the full text drawn for a slice (label +
 ## hotkey), shared by the draw pass, the label layout and
 ## the open clamp so all three measure the same string.
@@ -180,6 +196,13 @@ func open_at(pos: Vector2, slices: Array, queue_count: int) -> void:
 	queue_redraw()
 
 
+## The slice the aim currently rests on (-1 = none) —
+## the mouse's hover, driven by the pad cursor on pad
+## (FCP Phase 4 reads it for the group wheel's gestures).
+func hovered_slice() -> int:
+	return _hover
+
+
 func close() -> void:
 	visible = false
 	_slices = []
@@ -190,17 +213,63 @@ func is_open() -> bool:
 
 
 ## Slice index for a screen position, -1 = center/outside.
+## The +SEAM_EPS on the angle is load-bearing (FCP Phase 4
+## found it; the ability wheel's SEAM_EPS lesson one level
+## down): Vector2.angle() is float32, so a point exactly
+## above the centre sums angle + PI/2 to a hair BELOW zero
+## and the wrap below would read the LAST slice — a
+## resting pad cursor sits exactly on that line, and a
+## mouse can too. The epsilon moves the seam a hair
+## clockwise for every caller, mouse and pad alike.
+const SEAM_EPS := 0.001
+
 func slice_at(pos: Vector2) -> int:
 	if _slices.is_empty():
 		return -1
 	var d := pos.distance_to(_center)
 	if d < INNER or d > RADIUS + 24.0:
 		return -1
-	var ang := (pos - _center).angle() + PI / 2.0
+	var ang := (pos - _center).angle() + PI / 2.0 + SEAM_EPS
 	if ang < 0.0:
 		ang += TAU
 	var step := TAU / float(_slices.size())
 	return int(ang / step) % _slices.size()
+
+
+## FCP Phase 4 (F3(a)): the pad aim — the virtual cursor
+## aims the wheel exactly where mouse motion does (hover =
+## aim, through the same slice_at; its SEAM_EPS covers the
+## resting-cursor-on-the-seam case for both families).
+func aim_at(pos: Vector2) -> void:
+	if not is_open():
+		return
+	var h := slice_at(pos)
+	if h != _hover:
+		_hover = h
+		queue_redraw()
+
+
+## FCP Phase 4 (F3(a)): the pad pick — the click branch of
+## _gui_input with the queued flag supplied by the caller
+## (the pad's modifier state, where the mouse reads Shift):
+## a slice under the cursor emits slice_picked, anywhere
+## else dismisses.
+func pick_at(pos: Vector2, queued: bool) -> void:
+	if not is_open():
+		return
+	var idx := slice_at(pos)
+	if idx >= 0:
+		slice_picked.emit(
+			str((_slices[idx] as Dictionary).get("id", "")), queued)
+	else:
+		dismissed.emit()
+
+
+## FCP Phase 4: the pad dismiss (B) — the same signal a
+## click outside the slices emits.
+func dismiss() -> void:
+	if is_open():
+		dismissed.emit()
 
 
 func _gui_input(event: InputEvent) -> void:

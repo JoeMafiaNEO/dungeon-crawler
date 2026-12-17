@@ -60,6 +60,10 @@ var _train_panel: PanelContainer = null
 var _train_title: Label = null
 var _train_buttons: Dictionary = {}
 var _train_building: Node3D = null
+## FCP Phase 4 (G8): the train panel's gear button, kept as
+## the focus chain's fallback primary (a tech-only panel has
+## no train buttons).
+var _train_gear_btn: Button = null
 # Issue #303: scroll caps (px) for the two queue
 # screens. 720p is the verified resolution: the queue
 # popup cap leaves room for its panel frame, the train
@@ -260,6 +264,7 @@ func _build_panels() -> void:
 	gear.text = "⚙ Queue"
 	gear.pressed.connect(_toggle_queue_popup)
 	tvb.add_child(gear)
+	_train_gear_btn = gear
 	call_deferred("_cap_train_grid")
 	add_child(_train_panel)
 	_build_queue_popup()
@@ -293,8 +298,56 @@ func toggle_build_menu() -> void:
 	_build_panel.visible = not _build_panel.visible
 	if _build_panel.visible:
 		_train_panel.visible = false
+		_release_focus_within(_train_panel)
 		_refresh_build_buttons()
 		call_deferred("_pin_build_panel")
+		# FCP Phase 4 (G8): seed pad focus on open — the
+		# panel is an explicit-verb surface, so it seeds
+		# for every family (the train-chart precedent);
+		# the primary is the first build button the
+		# player can actually press.
+		FocusChain.apply(_build_panel, _build_primary())
+
+
+## FCP Phase 4: the build menu's focus primary — the
+## first focusable build button in menu order.
+func _build_primary() -> Control:
+	for btype in _build_buttons:
+		var btn: Button = _build_buttons[btype]
+		if FocusChain.is_focusable(btn):
+			return btn
+	return null
+
+
+## FCP Phase 4: the train panel's focus primary — the
+## first focusable train button, else a tech button, else
+## the gear.
+func _train_primary() -> Control:
+	for utype in _train_buttons:
+		var btn: Button = _train_buttons[utype]
+		if FocusChain.is_focusable(btn):
+			return btn
+	for tech_id in _tech_buttons:
+		var tbtn: Button = _tech_buttons[tech_id]
+		if FocusChain.is_focusable(tbtn):
+			return tbtn
+	return _train_gear_btn
+
+
+## FCP Phase 4: if the pad focus owner lives inside a
+## panel that is going away, release it — a hidden owner
+## still reads as focus-owned to the camera's pad layer
+## and would strand every pad verb there.
+func _release_focus_within(panel: Control) -> void:
+	if panel == null or not is_inside_tree():
+		return
+	var vp := get_viewport()
+	if vp == null:
+		return
+	var owner := vp.gui_get_focus_owner()
+	if owner != null and is_instance_valid(owner) \
+			and panel.is_ancestor_of(owner):
+		vp.gui_release_focus()
 
 
 ## Pin the build panel so its bottom sits 16px above the screen bottom,
@@ -323,6 +376,7 @@ func _pin_panel_bottom(panel: Control) -> void:
 
 
 func hide_build_menu() -> void:
+	_release_focus_within(_build_panel)
 	_build_panel.visible = false
 
 
@@ -366,6 +420,7 @@ func show_train_menu(building: Node3D) -> void:
 	# train panel would hide (spec §1.5a) — it gets the
 	# farm panel instead.
 	if CivData.is_farm_type(btype):
+		_release_focus_within(_train_panel)
 		_train_panel.visible = false
 		_train_building = null
 		_train_group = []
@@ -374,6 +429,7 @@ func show_train_menu(building: Node3D) -> void:
 		_refresh_farm_panel()
 		return
 	if _farm_panel != null:
+		_release_focus_within(_farm_panel)
 		_farm_panel.visible = false
 		_farm_building = null
 	# Issue #297: civ-filtered production (unique replaces slot).
@@ -388,6 +444,7 @@ func show_train_menu(building: Node3D) -> void:
 		return
 	_train_building = building
 	_train_group = [building]
+	_release_focus_within(_build_panel)
 	_build_panel.visible = false
 	_train_panel.visible = true
 	call_deferred("_pin_train_panel")
@@ -417,15 +474,53 @@ func show_train_menu(building: Node3D) -> void:
 			_tech_buttons[tech_id] = tbtn
 	_refresh_train_buttons()
 	call_deferred("_cap_train_grid")
+	_seed_train_focus()
+
+
+## FCP Phase 4 (G8): seed pad focus on the train panel.
+## The panel opens implicitly on selection, so it seeds
+## ONLY while the pad family is live — a mouse selection
+## must not grow a focus frame or hand the commanding
+## layer over mid-flow. Re-applied on every show:
+## FocusChain never steals a live in-surface focus, so a
+## re-show keeps the player's place in the panel.
+func _seed_train_focus() -> void:
+	if InputSource.is_pad():
+		FocusChain.apply(_train_panel, _train_primary())
 
 
 func hide_train_menu() -> void:
+	_release_focus_within(_train_panel)
 	_train_panel.visible = false
 	_train_building = null
 	_train_group = []
 	if _farm_panel != null:
+		_release_focus_within(_farm_panel)
 		_farm_panel.visible = false
 		_farm_building = null
+
+
+## FCP Phase 4 (G8): the panels' pad close — ui_cancel
+## (pad B / Esc), the train-chart pattern. The topmost
+## open surface closes back to the commanding view; the
+## hide paths release its focus with it, so the camera's
+## pad verbs own the next press. Camera-claimed
+## ui_cancels (placement cancel, wheel dismiss) are
+## marked handled in the camera's _input and never
+## reach here.
+func _unhandled_input(event: InputEvent) -> void:
+	if not event.is_action_pressed("ui_cancel"):
+		return
+	if _queue_popup != null and _queue_popup.visible:
+		_queue_popup.visible = false
+	elif _build_panel != null and _build_panel.visible:
+		hide_build_menu()
+	elif (_train_panel != null and _train_panel.visible) \
+			or (_farm_panel != null and _farm_panel.visible):
+		hide_train_menu()
+	else:
+		return
+	get_viewport().set_input_as_handled()
 
 
 ## Issue #296 (RTS F3): train panel for a building group.
@@ -451,6 +546,7 @@ func show_train_menu_group(buildings: Array) -> void:
 		return
 	_train_building = group[0]
 	_train_group = group
+	_release_focus_within(_build_panel)
 	_build_panel.visible = false
 	_train_panel.visible = true
 	call_deferred("_pin_train_panel")
@@ -477,6 +573,7 @@ func show_train_menu_group(buildings: Array) -> void:
 		_train_buttons[utype] = btn
 	_refresh_train_buttons()
 	call_deferred("_cap_train_grid")
+	_seed_train_focus()
 
 
 func _unit_button_text(utype: String) -> String:
@@ -503,6 +600,11 @@ func _refresh_train_buttons() -> void:
 		tbtn.disabled = state != "" \
 			or not _manager.can_afford(_faction_id, def.get("cost", {}))
 		tbtn.text = _tech_button_text(tech_id)
+	# FCP Phase 4: a refresh that disables the focused
+	# button re-seeds (#156's disable-under-focus case);
+	# rescue never steals a live focus.
+	if _train_panel.visible and InputSource.is_pad():
+		FocusChain.rescue(_train_panel, _train_primary())
 
 
 ## Issue #297: tech button label — name, cost, state.

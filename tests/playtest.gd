@@ -373,6 +373,7 @@ func _run() -> void:
 	_test_fcp_command_routing()
 	_test_fcp_ability_wheel()
 	_test_fcp_topdown_pad()
+	_test_fcp_topdown_completion()
 	_print_results()
 	quit()
 
@@ -30135,7 +30136,9 @@ func _test_input_vocabulary_144() -> void:
 	# on top: 31 -> 33, both additions counted.
 	# FCP Phase 1 (F7) adds command_view, the RTS view
 	# toggle as a real action: 33 -> 34, counted too.
-	_assert(custom == 34, "144: exactly 34 project actions (30 verbs + 4 look; deep_tree_open #215 + 2 voice actions #196 + command_view FCP1)")
+	# FCP Phase 4 adds command_radial / command_groups,
+	# the top-down wheels' open verbs: 34 -> 36, counted.
+	_assert(custom == 36, "144: exactly 36 project actions (30 verbs + 4 look; deep_tree_open #215 + 2 voice actions #196 + command_view FCP1 + command_radial/command_groups FCP4)")
 	_assert(InputMap.has_action("ui_accept") and not InputMap.action_get_events("ui_accept").is_empty(),
 		"144: built-in ui actions intact")
 	# Byte-for-byte spot check: the raw poll the game used to read and
@@ -30563,6 +30566,8 @@ func _test_steam_input_150() -> void:
 		"toggle_rod", "build_menu",
 		# FCP Phase 1 (F7): the view toggle joins the vocabulary.
 		"command_view",
+		# FCP Phase 4: the top-down wheels' open verbs join.
+		"command_radial", "command_groups",
 		# Carried item B: the Phase 5 verbs join the vocabulary.
 		"deep_tree_open", "voice_ptt", "voice_mute",
 		"ability_1", "ability_2", "ability_3", "ability_4", "ability_5",
@@ -34260,8 +34265,8 @@ func _test_prompt_glyph_190() -> void:
 		"190(s7): FCP Phase 2 (Q6 reversed) — {ability_3} IS a token and renders the wheel verb on pad")
 	_assert(str(PT.call("resolve", "{ability_3}", 0)) == "3",
 		"190(s7): FCP Phase 2 — {ability_3} renders its key label on keyboard")
-	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 33,
-		"190(s7): the token vocabulary is 33 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; FCP Phase 1 (F7) added command_view; FCP Phase 2 reversed Q6 with ability_1..7 + signature_ability)")
+	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 35,
+		"190(s7): the token vocabulary is 35 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; FCP Phase 1 (F7) added command_view; FCP Phase 2 reversed Q6 with ability_1..7 + signature_ability; FCP Phase 4 added command_radial + command_groups)")
 	# -- Central resolution + the migration set [source pins].
 	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
 	_assert(hsrc.contains("%ToastLabel.text = PromptText.resolve(message)"),
@@ -51444,3 +51449,643 @@ func _test_fcp_topdown_pad() -> void:
 			if is_instance_valid(n):
 				(n as Node).add_to_group(g)
 	print("[Playtest] FCP Phase 3 (top-down pad commanding) done.")
+
+
+## FCP Phase 4 (G6/G7/G8; F3(a)/F4(a) as ruled): top-down
+## completion. The shoulders join the pad layer as two new
+## actions — command_radial (RB) opens the orders radial at
+## the Phase 3 cursor, command_groups (LB) opens the
+## control-group wheel; either shoulder HELD is the pad's
+## Shift (additive select / additive recall / queued
+## picks). In the orders wheel A picks and B dismisses
+## (one code path with the mouse: hover = aim through the
+## same slice_at, pick = the click branch); in the group
+## wheel an A tap recalls on release and an A long-press
+## assigns. The build menu reads the build_menu action
+## (B / D-Pad Right) instead of the raw B key, and the RTS
+## HUD's build menu + train panel gain FocusChain seeding
+## with a ui_cancel close. Steam parity (F10(a)) ships in
+## the same landing: the two verbs are required gameplay
+## digitals, because natively both shoulders feed
+## cycle_ability (whose INJECT mirrors LB only) — a Steam
+## pad could never tell them apart without distinct
+## actions to read.
+func _test_fcp_topdown_completion() -> void:
+	print("[Playtest] FCP Phase 4 (top-down completion)...")
+	var PT = load("res://scripts/ui/prompt_text.gd")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	var set_family := func(pad: bool) -> void:
+		IS.call("set_source", 1 if pad else 0)
+	# ---------- (a) Bound events (#196 doctrine) + the
+	# shoulder claims census.
+	var has_btn := func(action_name: String, idx: int) -> bool:
+		for e in InputMap.action_get_events(action_name):
+			if e is InputEventJoypadButton \
+					and int((e as InputEventJoypadButton).button_index) == idx:
+				return true
+		return false
+	var has_key := func(action_name: String, code: int) -> bool:
+		for e in InputMap.action_get_events(action_name):
+			if e is InputEventKey \
+					and int((e as InputEventKey).physical_keycode) == code:
+				return true
+		return false
+	_assert(InputMap.has_action("command_radial")
+			and has_btn.call("command_radial", JOY_BUTTON_RIGHT_SHOULDER)
+			and InputMap.action_get_events("command_radial").size() == 1,
+		"fcp4: command_radial exists and binds pad RB only (the radial-open verb)")
+	_assert(InputMap.has_action("command_groups")
+			and has_btn.call("command_groups", JOY_BUTTON_LEFT_SHOULDER)
+			and InputMap.action_get_events("command_groups").size() == 1,
+		"fcp4: command_groups exists and binds pad LB only (the group-wheel verb)")
+	var claims9: Array = []
+	var claims10: Array = []
+	for a in InputMap.get_actions():
+		for ev in InputMap.action_get_events(a):
+			if ev is InputEventJoypadButton:
+				var bi := int((ev as InputEventJoypadButton).button_index)
+				if bi == JOY_BUTTON_LEFT_SHOULDER:
+					claims9.append(str(a))
+				elif bi == JOY_BUTTON_RIGHT_SHOULDER:
+					claims10.append(str(a))
+	claims9.sort()
+	claims10.sort()
+	_assert(claims9 == ["command_groups", "cycle_ability", "ui_focus_prev"],
+		"fcp4: LB is claimed by cycle_ability + ui_focus_prev + command_groups only (the claims census)")
+	_assert(claims10 == ["command_radial", "cycle_ability", "ui_focus_next"],
+		"fcp4: RB is claimed by cycle_ability + ui_focus_next + command_radial only (the claims census)")
+	_assert(has_key.call("build_menu", KEY_B)
+			and has_btn.call("build_menu", JOY_BUTTON_DPAD_RIGHT),
+		"fcp4: build_menu binds physical B + D-Pad Right (the G8 migration premise: one action, both families)")
+	_assert(str(PT.call("label", "command_radial", 1)) == "RB"
+			and str(PT.call("label", "command_radial", 0)) == "F",
+		"fcp4: {command_radial} renders RB on pad, F (its keyboard path) on keyboard")
+	_assert(str(PT.call("label", "command_groups", 1)) == "LB"
+			and str(PT.call("label", "command_groups", 0)) == "1-9",
+		"fcp4: {command_groups} renders LB on pad, 1-9 (its keyboard path) on keyboard")
+	# ---------- (b) Steam parity (F10(a)): the two verbs
+	# are required gameplay digitals with mirrored INJECT
+	# shapes (the carried-B / Phase 1 pattern).
+	var ad = root.get_node("SteamInputAdapter")
+	var aconsts: Dictionary = ad.get_script().get_script_constant_map()
+	var digi: Array = aconsts["DIGITAL_ACTIONS"]
+	var vocab: Array = aconsts["VOCABULARY"]
+	var inject: Dictionary = aconsts["INJECT"]
+	var mtxt := FileAccess.get_file_as_string(
+		"res://steam_input/hintergald_actions.vdf")
+	var man := _parse_vdf_150(mtxt)
+	var game: Dictionary = man.get("In Game Actions", {})
+	var sets: Dictionary = game.get("actions", {})
+	var gbtns: Dictionary = (sets.get("gameplay", {}) as Dictionary).get("Button", {})
+	var loc: Dictionary = (game.get("localization", {}) as Dictionary).get("english", {})
+	_assert(str(gbtns.get("command_radial", "")) == "#Action_command_radial"
+			and loc.has("Action_command_radial")
+			and str(gbtns.get("command_groups", "")) == "#Action_command_groups"
+			and loc.has("Action_command_groups"),
+		"fcp4: the manifest gameplay set carries both wheel verbs with localization tokens")
+	_assert(gbtns.size() == digi.size(),
+		"fcp4: manifest gameplay digital count matches the adapter vocabulary")
+	_assert(digi.has("command_radial") and digi.has("command_groups")
+			and vocab.has("command_radial") and vocab.has("command_groups"),
+		"fcp4: DIGITAL_ACTIONS + VOCABULARY carry both verbs (required handles, swap coverage)")
+	for vn in ["command_radial", "command_groups"]:
+		var want: Array = []
+		for e in InputMap.action_get_events(vn):
+			if e is InputEventJoypadButton:
+				want.append("btn:%d" % (e as InputEventJoypadButton).button_index)
+		want.sort()
+		var got: Array = []
+		var spec: Array = inject.get(vn, [])
+		if spec.size() == 2 and str(spec[0]) == "btn":
+			got.append("btn:%d" % int(spec[1]))
+		got.sort()
+		_assert(not want.is_empty() and got == want,
+			"fcp4: INJECT mirrors the InputMap joypad binding for " + vn)
+	var desc := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			out.append(e.get_class() + ":" + str(e.get("device")) + ":" + str(e.get("button_index")) + ":" + str(e.get("axis")) + ":" + str(e.get("axis_value")) + ":" + str(e.get("physical_keycode")))
+		out.sort()
+		return out
+	var joy_devices := func(action_name: String) -> Array:
+		var out: Array = []
+		for e in InputMap.action_get_events(action_name):
+			if e is InputEventJoypadButton or e is InputEventJoypadMotion:
+				out.append(int(e.get("device")))
+		out.sort()
+		return out
+	var before_cr: Array = desc.call("command_radial")
+	var before_cg: Array = desc.call("command_groups")
+	var real_backend = ad.backend
+	var real_inited = bool(ad.get("_input_inited"))
+	var fake := _FakeSteamBackendCM3.new()
+	for i in digi.size():
+		fake.digital_handles[digi[i]] = 100 + i
+	var ana: Array = aconsts["ANALOG_ACTIONS"]
+	for i in ana.size():
+		fake.analog_handles[ana[i]] = 200 + i
+	var menu_const: Array = aconsts["MENU_DIGITAL_ACTIONS"]
+	for i in menu_const.size():
+		fake.digital_handles[menu_const[i]] = 300 + i
+	ad.set_backend(fake)
+	_assert(bool(ad.try_activate()) and bool(ad.active),
+		"fcp4: full session activates with both wheel verbs handled")
+	_assert(joy_devices.call("command_radial") == [7]
+			and joy_devices.call("command_groups") == [7],
+		"fcp4: arbitration swaps both wheel verbs' joypad bindings to the sentinel device")
+	fake.digital["command_radial"] = true
+	ad.tick()
+	_assert(Input.is_action_pressed("command_radial"),
+		"fcp4: a Steam command_radial edge lands on the action")
+	fake.digital["command_radial"] = false
+	fake.digital["command_groups"] = true
+	ad.tick()
+	_assert(not Input.is_action_pressed("command_radial")
+			and Input.is_action_pressed("command_groups"),
+		"fcp4: the shoulders stay distinct under Steam (the release lands, the LB edge lands)")
+	fake.digital["command_groups"] = false
+	ad.tick()
+	ad.deactivate("fcp4")
+	fake.digital_handles["command_groups"] = 0
+	_assert(not bool(ad.try_activate()) and not bool(ad.active),
+		"fcp4: a missing command_groups handle -> native fallback (fail-closed)")
+	_assert(desc.call("command_radial") == before_cr
+			and desc.call("command_groups") == before_cg,
+		"fcp4: bindings pristine after the failed activation")
+	fake.digital_handles["command_groups"] = 100 + digi.find("command_groups")
+	_assert(bool(ad.try_activate()) and bool(ad.active),
+		"fcp4: re-activation with the complete handle set")
+	ad.deactivate("fcp4 done")
+	_assert(desc.call("command_radial") == before_cr
+			and desc.call("command_groups") == before_cg,
+		"fcp4: native bindings for both wheel verbs restored exactly after the cycle")
+	ad.set_backend(real_backend)
+	ad.set("_input_inited", real_inited)
+	# ---------- (c) Source pins.
+	var cam_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/rts_camera.gd")
+	_assert(cam_src.contains("is_action_pressed(\"command_radial\")")
+			and cam_src.contains("is_action_pressed(\"command_groups\")"),
+		"fcp4: the camera reads the wheel verbs through their actions [source pin]")
+	_assert(cam_src.contains("event.is_action_pressed(\"build_menu\")")
+			and not cam_src.contains("physical_keycode == KEY_B"),
+		"fcp4: the build menu reads the build_menu action; the raw KEY_B read is gone [source pin]")
+	var rhud_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/rts_hud.gd")
+	_assert(rhud_src.contains("FocusChain.apply(_build_panel")
+			and rhud_src.contains("FocusChain.apply(_train_panel"),
+		"fcp4: the RTS HUD seeds focus through FocusChain on both panels [source pin]")
+	# Keybind rows for the new verbs (live-read bindings).
+	var prev_scene_kb = current_scene
+	var holder_kb := Node.new()
+	root.add_child(holder_kb)
+	current_scene = holder_kb
+	var hud_kb = load("res://scenes/ui/hud.tscn").instantiate()
+	holder_kb.add_child(hud_kb)
+	var kb_rows: Array = hud_kb.call("keybind_rows")
+	var kb_text := func(disp: String) -> String:
+		for r in kb_rows:
+			var row := r as Dictionary
+			if str(row.get("display", "")) == disp:
+				return str(row.get("bindings", ""))
+		return ""
+	_assert(kb_text.call("Command Radial (RTS)").contains("Pad RB"),
+		"fcp4: the keybinds tab names command_radial's live pad binding")
+	_assert(kb_text.call("Command Groups (RTS)").contains("Pad LB"),
+		"fcp4: the keybinds tab names command_groups' live pad binding")
+	holder_kb.free()
+	current_scene = prev_scene_kb
+	# ---------- Fixture (the #180 SubViewport rig, a real
+	# RTSHUD under the dungeon stub this time).
+	var displaced: Dictionary = {}
+	for g in ["dungeon", "rts_manager", "rts_camera", "rts_units",
+			"rts_buildings", "players", "rts_resources"]:
+		displaced[g] = []
+		for n in get_nodes_in_group(g):
+			displaced[g].append(n)
+			n.remove_from_group(g)
+	var prev_scene = current_scene
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var CamScript: GDScript = load("res://scripts/rts/rts_camera.gd")
+	var sub := SubViewport.new()
+	sub.size = Vector2i(400, 300)
+	sub.own_world_3d = true
+	sub.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(sub)
+	var holder := Node3D.new()
+	holder.name = "FCP4Holder"
+	sub.add_child(holder)
+	current_scene = holder
+	var mgr: Node = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 99999,
+		"food": 99999, "gold": 99999, "stone": 99999}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var dstub := _DungeonStub180.new()
+	holder.add_child(dstub)
+	dstub.add_to_group("dungeon")
+	var stub_rts := Node3D.new()
+	stub_rts.name = "RTS"
+	dstub.add_child(stub_rts)
+	var rhud = load("res://scripts/rts/rts_hud.gd").new()
+	rhud.name = "RTSHUD"
+	dstub.add_child(rhud)
+	rhud.set("_manager", mgr)
+	rhud.set("_faction_id", 0)
+	rhud.visible = true
+	var mk_unit := func(id: int, utype: String, pos: Vector3) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % id
+		holder.add_child(u)
+		u.call("setup", 0, utype, null)
+		u.set("unit_id", id)
+		u.add_to_group("rts_units")
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var v1 = mk_unit.call(971, "villager", Vector3(460, 0, 460))
+	var v2 = mk_unit.call(972, "villager", Vector3(455, 0, 460))
+	var s1 = mk_unit.call(973, "spearman", Vector3(445, 0, 460))
+	var barracks = load("res://scripts/rts/building.gd").new()
+	barracks.name = "RTSBuilding_FCP4"
+	holder.add_child(barracks)
+	barracks.setup(0, "barracks",
+		load("res://scripts/rts/civ_data.gd").new())
+	barracks.global_position = Vector3(470, 0, 470)
+	barracks.set("rts_manager", mgr)
+	barracks.set_process(false)
+	var cam = CamScript.new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.position = Vector3(460, 40, 460)
+	cam.rotation = Vector3(-PI / 2, 0, 0)
+	cam.set("active", true)
+	var radial = cam.get("_radial")
+	if radial != null:
+		if radial.get_parent() != null:
+			radial.get_parent().remove_child(radial)
+		holder.add_child(radial)
+	var premise: Vector3 = cam.call("_screen_to_ground",
+		cam.call("unproject_position", v1.global_position))
+	_assert(premise.distance_to(v1.global_position) < 0.5,
+		"fcp4: rig premise — the camera's projection round-trips in the fixture viewport")
+	var joy_btn := func(idx: int, pressed: bool) -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		return e
+	var mbtn := func(idx: int, pressed: bool, pos: Vector2) -> InputEventMouseButton:
+		var e := InputEventMouseButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		e.position = pos
+		e.global_position = pos
+		return e
+	var key_ev := func(code: int, ctrl: bool = false,
+			shift: bool = false) -> InputEventKey:
+		var e := InputEventKey.new()
+		e.physical_keycode = code
+		e.pressed = true
+		e.ctrl_pressed = ctrl
+		e.shift_pressed = shift
+		return e
+	var set_cursor := func(p: Vector2) -> void:
+		cam.set("_pad_cursor", p)
+	var wheel_open := func() -> bool:
+		return radial != null and bool(radial.call("is_open"))
+	# New-surface reads, has_method-guarded so the section
+	# censuses cleanly against the unmodified tree (a call()
+	# on a missing method aborts the whole section).
+	var hovered := func() -> int:
+		return int(radial.call("hovered_slice")) \
+			if radial != null and radial.has_method("hovered_slice") else -99
+	var build_primary := func() -> Variant:
+		return rhud.call("_build_primary") \
+			if rhud.has_method("_build_primary") else null
+	var close_press := func() -> void:
+		if rhud.has_method("_unhandled_input"):
+			rhud.call("_unhandled_input",
+				joy_btn.call(JOY_BUTTON_B, true))
+	set_family.call(true)
+	# ---------- (d) The orders radial on pad (F3(a)).
+	cam.set("_selected", [s1])
+	var gp := Vector3(472, 0, 472)
+	var p_gp: Vector2 = cam.call("unproject_position", gp)
+	var ground_gp: Vector3 = cam.call("_screen_to_ground", p_gp)
+	set_cursor.call(p_gp)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, true))
+	_assert(not wheel_open.call(),
+		"fcp4: an RB press alone does not open the radial (the tap resolves on release)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, false))
+	_assert(wheel_open.call()
+			and str(cam.get("_radial_mode")) == "orders",
+		"fcp4: an RB tap opens the orders radial at the pad cursor")
+	var center: Vector2 = radial.get("_center")
+	var aim_up := center + Vector2(0, -80)
+	set_cursor.call(aim_up)
+	cam.call("_process", 0.016)
+	_assert(int(radial.call("slice_at", aim_up)) == 0
+			and hovered.call() == 0,
+		"fcp4: the cursor aims through the same slice_at the mouse uses (slice 0 = Move, aimed)")
+	s1.set("_move_target", Vector3.INF)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert((s1.get("_move_target") as Vector3) != Vector3.INF
+			and (s1.get("_move_target") as Vector3).distance_to(ground_gp) < 1.5
+			and not wheel_open.call(),
+		"fcp4: A picks the aimed slice — Move issues at the cursor's ground point and the wheel closes")
+	# B dismisses (nothing issues).
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, false))
+	s1.set("_move_target", Vector3.INF)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_B, true))
+	_assert(not wheel_open.call()
+			and str(cam.get("_radial_mode")) == ""
+			and (s1.get("_move_target") as Vector3) == Vector3.INF,
+		"fcp4: B dismisses the radial — nothing issues")
+	# Queued pick: LB held in the orders wheel = Shift.
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, false))
+	set_cursor.call(radial.get("_center") + Vector2(0, -80))
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert((s1.get("_order_queue") as Array).size() == 1
+			and not wheel_open.call(),
+		"fcp4: LB held + A picks queued (the pad's Shift+click — the order appends)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	# The losing candidates never open a wheel (the claims
+	# census legs): Y (ability), L3 (dash), D-Pad Up/Down/
+	# Left are all live verbs elsewhere in the game.
+	var losers_ok := true
+	for btn in [JOY_BUTTON_Y, JOY_BUTTON_LEFT_STICK,
+			JOY_BUTTON_DPAD_UP, JOY_BUTTON_DPAD_DOWN,
+			JOY_BUTTON_DPAD_LEFT]:
+		cam.call("_input", joy_btn.call(btn, true))
+		cam.call("_input", joy_btn.call(btn, false))
+		if wheel_open.call():
+			losers_ok = false
+	_assert(losers_ok,
+		"fcp4: Y / L3 / D-Pad Up / D-Pad Down / D-Pad Left never open a wheel (not inert elsewhere — not the wheel verbs)")
+	# RB with an empty selection falls through (no claim,
+	# no wheel) — the press belongs to cycle_ability.
+	cam.call("_clear_selection")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, false))
+	_assert(not wheel_open.call(),
+		"fcp4: RB with an empty selection opens nothing (the radial needs a selection, like F)")
+	cam.set("_selected", [s1])
+	# Mouse parity controls: MMB opens, click picks,
+	# click outside dismisses.
+	var p_s1: Vector2 = cam.call("unproject_position", s1.global_position)
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_MIDDLE, true, p_s1))
+	_assert(wheel_open.call()
+			and str(cam.get("_radial_mode")) == "orders",
+		"fcp4: mouse control — middle-click still opens the radial")
+	s1.set("_move_target", Vector3.INF)
+	radial.call("_gui_input", mbtn.call(MOUSE_BUTTON_LEFT, true,
+		radial.get("_center") + Vector2(0, -80)))
+	_assert((s1.get("_move_target") as Vector3) != Vector3.INF
+			and not wheel_open.call(),
+		"fcp4: mouse control — a click still picks the slice under it")
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_MIDDLE, true, p_s1))
+	s1.set("_move_target", Vector3.INF)
+	radial.call("_gui_input", mbtn.call(MOUSE_BUTTON_LEFT, true,
+		radial.get("_center") + Vector2(0, 220)))
+	_assert(not wheel_open.call()
+			and (s1.get("_move_target") as Vector3) == Vector3.INF,
+		"fcp4: mouse control — a click outside the slices still dismisses")
+	# Keyboard control: F opens at the mouse, Esc dismisses.
+	cam.call("_input", key_ev.call(KEY_F))
+	_assert(wheel_open.call(),
+		"fcp4: keyboard control — F still opens the radial")
+	cam.call("_input", key_ev.call(KEY_ESCAPE))
+	_assert(not wheel_open.call(),
+		"fcp4: keyboard control — Esc still dismisses the radial")
+	# ---------- (e) The control-group wheel (F4(a)).
+	# Keyboard control first: Ctrl+1 assigns [v1, v2].
+	cam.set("_selected", [v1, v2])
+	cam.call("_input", key_ev.call(KEY_1, true))
+	var groups: Dictionary = cam.get("_control_groups")
+	_assert((groups.get(1, []) as Array).size() == 2
+			and (groups.get(1, []) as Array).has(v1)
+			and (groups.get(1, []) as Array).has(v2),
+		"fcp4: keyboard control — Ctrl+1 still assigns the selection")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	_assert(not wheel_open.call(),
+		"fcp4: an LB press alone does not open the group wheel (tap resolves on release)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	_assert(wheel_open.call()
+			and str(cam.get("_radial_mode")) == "groups",
+		"fcp4: an LB tap opens the control-group wheel")
+	var slice_key := func(id: String) -> String:
+		for s in radial.get("_slices"):
+			if str((s as Dictionary).get("id", "")) == id:
+				return str((s as Dictionary).get("key", ""))
+		return "<missing>"
+	_assert(slice_key.call("group:1") == "2"
+			and slice_key.call("group:2") == "empty",
+		"fcp4: the wheel's slices derive from the LIVE group state (group 1 occupied by 2, group 2 empty)")
+	# Tap recall: aim group 1 (slice 0, straight up), A tap.
+	cam.call("_clear_selection")
+	set_cursor.call(radial.get("_center") + Vector2(0, -80))
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array).size() == 2
+			and (cam.get("_selected") as Array).has(v1)
+			and (cam.get("_selected") as Array).has(v2)
+			and not wheel_open.call(),
+		"fcp4: an A tap on a group slice recalls that group and closes")
+	# Additive recall: RB held while tapping group 2.
+	cam.set("_selected", [s1])
+	cam.call("_input", key_ev.call(KEY_2, true))
+	cam.set("_selected", [v1])
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, true))
+	set_cursor.call(radial.get("_center") + Vector2(69.28, -40))
+	cam.call("_process", 0.016)
+	_assert(hovered.call() == 1,
+		"fcp4: the cursor aims group 2's slice in the wheel")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, false))
+	_assert((cam.get("_selected") as Array).size() == 2
+			and (cam.get("_selected") as Array).has(v1)
+			and (cam.get("_selected") as Array).has(s1)
+			and not wheel_open.call(),
+		"fcp4: RB held + A tap recalls additively (Shift+N's semantics — the selection keeps v1 and gains s1)")
+	# Long-press assign: A held on group 3's slice.
+	cam.set("_selected", [s1])
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	set_cursor.call(radial.get("_center") + Vector2(78.78, 13.89))
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.set("_group_press_msec", Time.get_ticks_msec() - 300)
+	cam.call("_process", 0.016)
+	_assert((groups.get(3, []) as Array).size() == 1
+			and (groups.get(3, []) as Array).has(s1)
+			and not wheel_open.call(),
+		"fcp4: an A long-press on a slice assigns the current selection to that group and closes")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	# A tap on an EMPTY group is the keyboard's no-op.
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	set_cursor.call(radial.get("_center") + Vector2(51.42, 61.28))
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array) == [s1]
+			and not wheel_open.call(),
+		"fcp4: recalling an empty group changes nothing (the keyboard's semantics)")
+	# Empty-selection assign clears the group — first the
+	# keyboard's own behaviour as the control, then the
+	# wheel matching it.
+	cam.set("_selected", [v1])
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	set_cursor.call(radial.get("_center") + Vector2(0, 80))
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.set("_group_press_msec", Time.get_ticks_msec() - 300)
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((groups.get(5, []) as Array) == [v1],
+		"fcp4: long-press assigns group 5 to the selection (setup for the empty-assign leg)")
+	cam.set("_selected", [])
+	cam.call("_input", key_ev.call(KEY_5, true))
+	_assert((groups.get(5, []) as Array).is_empty(),
+		"fcp4: keyboard control — Ctrl+5 with an empty selection stores an empty group")
+	cam.set("_selected", [v1])
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	set_cursor.call(radial.get("_center") + Vector2(0, 80))
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.set("_group_press_msec", Time.get_ticks_msec() - 300)
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	cam.set("_selected", [])
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	set_cursor.call(radial.get("_center") + Vector2(0, 80))
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.set("_group_press_msec", Time.get_ticks_msec() - 300)
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((groups.get(5, []) as Array).is_empty(),
+		"fcp4: the wheel's empty-selection assign clears the group, exactly like Ctrl+5")
+	# Keyboard recall controls: plain N replaces, Shift+N adds.
+	cam.set("_selected", [])
+	cam.call("_input", key_ev.call(KEY_2))
+	_assert((cam.get("_selected") as Array) == [s1],
+		"fcp4: keyboard control — plain 2 still recalls group 2 (replace)")
+	cam.call("_input", key_ev.call(KEY_1, false, true))
+	_assert((cam.get("_selected") as Array).size() == 3
+			and (cam.get("_selected") as Array).has(v1)
+			and (cam.get("_selected") as Array).has(s1),
+		"fcp4: keyboard control — Shift+1 still recalls additively")
+	# ---------- (f) Additive selection (the pad modifier).
+	var p_v1: Vector2 = cam.call("unproject_position", v1.global_position)
+	var p_v2: Vector2 = cam.call("unproject_position", v2.global_position)
+	cam.set("_selected", [s1])
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	set_cursor.call(p_v2)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array).size() == 2
+			and (cam.get("_selected") as Array).has(s1)
+			and (cam.get("_selected") as Array).has(v2),
+		"fcp4: LB held + A tap selects additively (s1 kept, v2 added — Shift+click's semantics)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	_assert(not wheel_open.call(),
+		"fcp4: a shoulder spent as the modifier does not open its wheel on release")
+	var box_from: Vector2 = p_v2 + Vector2(-20, -20)
+	var box_to: Vector2 = p_v1 + Vector2(20, 20)
+	cam.set("_selected", [s1])
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, true))
+	set_cursor.call(box_from)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	set_cursor.call(box_to)
+	cam.call("_process", 0.016)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array).size() == 3
+			and (cam.get("_selected") as Array).has(s1)
+			and (cam.get("_selected") as Array).has(v1)
+			and (cam.get("_selected") as Array).has(v2),
+		"fcp4: RB held + drag-box selects additively (the boxed pair joins s1)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, false))
+	_assert(not wheel_open.call(),
+		"fcp4: RB spent on the drag does not open the radial on release")
+	cam.set("_selected", [s1])
+	set_cursor.call(p_v2)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array) == [v2],
+		"fcp4: control — an unmodified A tap still replaces the selection")
+	# ---------- (g) Build menu routing + focus (G8).
+	cam.call("_input", joy_btn.call(JOY_BUTTON_DPAD_RIGHT, true))
+	_assert(bool(rhud.call("is_build_menu_open")),
+		"fcp4: D-Pad Right (the build_menu action) opens the build menu top-down")
+	var focus_owner = sub.gui_get_focus_owner()
+	_assert(focus_owner != null
+			and focus_owner == build_primary.call(),
+		"fcp4: opening the build menu seeds focus on its primary (the first pressable build button)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_DPAD_RIGHT, true))
+	_assert(bool(rhud.call("is_build_menu_open")),
+		"fcp4: D-Pad Right while the panel owns focus navigates instead of toggling (ui_right keeps its job)")
+	close_press.call()
+	_assert(not bool(rhud.call("is_build_menu_open"))
+			and sub.gui_get_focus_owner() == null,
+		"fcp4: ui_cancel closes the build menu and focus releases back to the commanding view")
+	cam.call("_input", key_ev.call(KEY_B))
+	_assert(bool(rhud.call("is_build_menu_open"))
+			and sub.gui_get_focus_owner() == build_primary.call(),
+		"fcp4: keyboard B still toggles the build menu (the same key, through the action) and seeds focus")
+	close_press.call()
+	# ---------- (h) Train panel focus (G8).
+	rhud.call("show_train_menu", barracks)
+	var train_btns: Dictionary = rhud.get("_train_buttons")
+	_assert(bool((rhud.get("_train_panel") as Control).visible)
+			and sub.gui_get_focus_owner() != null
+			and train_btns.values().has(sub.gui_get_focus_owner()),
+		"fcp4: the train panel seeds focus on a train button when it opens on pad")
+	cam.set("_selected", [s1])
+	set_cursor.call(p_v1)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array) == [s1],
+		"fcp4: while the train panel owns focus, the camera's A does not select (the panel owns the pad)")
+	rhud.call("_toggle_queue_popup")
+	_assert(bool((rhud.get("_queue_popup") as Control).visible),
+		"fcp4: the queue popup opens over the train panel (setup for the close-priority leg)")
+	close_press.call()
+	_assert(not bool((rhud.get("_queue_popup") as Control).visible)
+			and bool((rhud.get("_train_panel") as Control).visible),
+		"fcp4: ui_cancel closes the queue popup first, leaving the train panel open")
+	close_press.call()
+	_assert(not bool((rhud.get("_train_panel") as Control).visible)
+			and sub.gui_get_focus_owner() == null,
+		"fcp4: a second ui_cancel closes the train panel and releases focus")
+	set_family.call(false)
+	rhud.call("show_train_menu", barracks)
+	_assert(bool((rhud.get("_train_panel") as Control).visible)
+			and sub.gui_get_focus_owner() == null,
+		"fcp4: the train panel does NOT seed focus for the mouse family (mouse flow untouched)")
+	rhud.call("hide_train_menu")
+	# ---------- Restore.
+	set_family.call(saved_source == 1)
+	current_scene = prev_scene
+	root.remove_child(sub)
+	sub.free()
+	for g in displaced:
+		for n in displaced[g]:
+			if is_instance_valid(n):
+				(n as Node).add_to_group(g)
+	print("[Playtest] FCP Phase 4 (top-down completion) done.")

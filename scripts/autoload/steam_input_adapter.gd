@@ -77,6 +77,17 @@ extends Node
 ## click it shares with ping (in game, the toggle claims the
 ## press wherever an RTS camera stands and the ping yields —
 ## see player.gd's ping branch).
+##
+## FCP Phase 4 (G6/G7): command_radial / command_groups —
+## the top-down wheels' open verbs — join the same way.
+## They exist as actions precisely because the shoulders
+## needed distinct Steam shapes: natively LB and RB both
+## feed cycle_ability (whose INJECT mirrors LB only), so a
+## Steam pad could never tell the shoulders apart in the
+## top-down view — the wheel verbs read these two actions
+## instead, each with its own required handle and INJECT
+## shape (RB / LB). cycle_ability keeps its shipped shape;
+## outside the top-down view the shoulders cycle as ever.
 
 const SET_NAME := "gameplay"
 const MENU_SET_NAME := "menu"
@@ -84,7 +95,7 @@ const ANALOG_ACTIONS: Array[String] = ["move", "look"]
 const DIGITAL_ACTIONS: Array[String] = [
 	"jump", "attack", "alt_attack", "interact", "dash", "cycle_ability",
 	"ability", "start_wave", "potion", "inventory", "pause", "ping",
-	"command_view",
+	"command_view", "command_radial", "command_groups",
 	"toggle_rod", "build_menu",
 	"deep_tree_open", "voice_ptt", "voice_mute",
 ]
@@ -108,7 +119,7 @@ const VOCABULARY: Array[String] = [
 	"look_left", "look_right", "look_up", "look_down",
 	"jump", "attack", "alt_attack", "interact", "dash", "cycle_ability",
 	"ability", "start_wave", "potion", "inventory", "pause", "ping",
-	"command_view",
+	"command_view", "command_radial", "command_groups",
 	"toggle_rod", "build_menu",
 	"deep_tree_open", "voice_ptt", "voice_mute",
 	"ability_1", "ability_2", "ability_3", "ability_4", "ability_5",
@@ -145,6 +156,8 @@ const INJECT := {
 	"pause": ["btn", JOY_BUTTON_START],
 	"ping": ["btn", JOY_BUTTON_RIGHT_STICK],
 	"command_view": ["btn", JOY_BUTTON_RIGHT_STICK],
+	"command_radial": ["btn", JOY_BUTTON_RIGHT_SHOULDER],
+	"command_groups": ["btn", JOY_BUTTON_LEFT_SHOULDER],
 	"toggle_rod": ["btn", JOY_BUTTON_DPAD_LEFT],
 	"build_menu": ["btn", JOY_BUTTON_DPAD_RIGHT],
 	"deep_tree_open": ["btn", JOY_BUTTON_B],
