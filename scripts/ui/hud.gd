@@ -3769,6 +3769,18 @@ func _on_bag_row_pressed(_index: int) -> void:
 
 
 func _on_bag_row_gui_input(event: InputEvent, index: int) -> void:
+	# FCP Phase 5 (G11): the double-click equip is
+	# mouse-only BY DECISION, not by gap — the pad path
+	# is the shipped #152 §2.1 doctrine (the focused
+	# row's activation selects it; the action row's
+	# Equip button performs the equip), the same
+	# two-step the slot boxes use, so the function is
+	# fully reachable on pad. A double-press-A gesture
+	# was considered and rejected: the first press must
+	# land as the selection, so a same-row double-press
+	# cannot be told apart from two deliberate selects.
+	# The parity is pinned end-to-end in the suite
+	# (FCP Phase 5 census section).
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.pressed and mb.double_click and mb.button_index == MOUSE_BUTTON_LEFT:

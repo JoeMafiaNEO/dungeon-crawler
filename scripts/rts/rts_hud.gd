@@ -114,6 +114,7 @@ var _train_group: Array = []
 var _farm_panel: PanelContainer = null
 var _farm_building: Node3D = null
 var _farm_count_label: Label = null
+var _farm_plus_btn: Button = null
 
 
 func _ready() -> void:
@@ -427,6 +428,7 @@ func show_train_menu(building: Node3D) -> void:
 		_farm_building = building
 		_farm_panel.visible = true
 		_refresh_farm_panel()
+		_seed_farm_focus()
 		return
 	if _farm_panel != null:
 		_release_focus_within(_farm_panel)
@@ -489,6 +491,17 @@ func _seed_train_focus() -> void:
 		FocusChain.apply(_train_panel, _train_primary())
 
 
+## FCP Phase 5 (carried B): the farm panel gets the
+## train panel's seeding treatment — pad-only, primary
+## = the + button (posting a worker is the panel's
+## main verb). FocusChain never steals a live
+## in-surface focus, so a re-show keeps the player's
+## place in the panel.
+func _seed_farm_focus() -> void:
+	if InputSource.is_pad() and _farm_panel != null:
+		FocusChain.apply(_farm_panel, _farm_plus_btn)
+
+
 func hide_train_menu() -> void:
 	_release_focus_within(_train_panel)
 	_train_panel.visible = false
@@ -512,7 +525,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if not event.is_action_pressed("ui_cancel"):
 		return
 	if _queue_popup != null and _queue_popup.visible:
-		_queue_popup.visible = false
+		_close_queue_popup()
 	elif _build_panel != null and _build_panel.visible:
 		hide_build_menu()
 	elif (_train_panel != null and _train_panel.visible) \
@@ -850,7 +863,7 @@ func set_command_view(active: bool) -> void:
 	_in_command_view = active
 	if active:
 		hide_guide()
-		_hint_label.text = PromptText.resolve("{build_menu} — Build | {attack} — Select / Train / Gather | {alt_attack} — Order | Drag — Multi-select | {command_view} — Exit")
+		_hint_label.text = PromptText.resolve("{build_menu} — Build | {command_select} — Select / Train / Gather | {command_order} — Order | {command_drag} — Multi-select | {command_view} — Exit")
 	else:
 		_hint_label.text = PromptText.resolve("{command_view} — Command View")
 
@@ -1003,10 +1016,12 @@ func _build_farm_panel() -> void:
 	plus.text = "+"
 	plus.pressed.connect(_on_farm_allocate.bind(1))
 	row.add_child(plus)
+	_farm_plus_btn = plus
 	vb.add_child(row)
 	var close := Button.new()
 	close.text = "Close"
 	close.pressed.connect(func() -> void:
+		_release_focus_within(_farm_panel)
 		_farm_panel.visible = false
 		_farm_building = null)
 	vb.add_child(close)
@@ -1014,10 +1029,18 @@ func _build_farm_panel() -> void:
 
 
 func _refresh_farm_panel() -> void:
-	if _farm_panel == null or _farm_building == null:
+	if _farm_panel == null:
 		return
+	# FCP Phase 5 (carried B): the hide must key on
+	# validity, not on the null check — a freed building
+	# reads == null in this engine, so the shipped
+	# guard order (null-return first) made this hide
+	# unreachable and a destroyed farm left its panel
+	# (and any pad focus resting in it) standing.
 	if not is_instance_valid(_farm_building):
-		_farm_panel.visible = false
+		if _farm_panel.visible:
+			_release_focus_within(_farm_panel)
+			_farm_panel.visible = false
 		_farm_building = null
 		return
 	var title := _farm_panel.get_node("VBoxContainer/FarmTitle") as Label
@@ -1059,9 +1082,38 @@ func _cap_queue_popup() -> void:
 
 
 func _toggle_queue_popup() -> void:
-	_queue_popup.visible = not _queue_popup.visible
 	if _queue_popup.visible:
-		_refresh_queue_popup()
+		_close_queue_popup()
+		return
+	_queue_popup.visible = true
+	_refresh_queue_popup()
+	_seed_queue_focus()
+
+
+## FCP Phase 5 (carried B): the queue popup gets the
+## panels' seeding treatment — pad-only, primary = the
+## first focusable row control. FocusChain.apply never
+## steals a live in-surface focus, so the refresh
+## re-seed below only lands when the focus is dead
+## (e.g. the refresh freed the row that held it).
+func _seed_queue_focus() -> void:
+	if InputSource.is_pad() and _queue_popup != null \
+			and _queue_popup.visible:
+		FocusChain.apply(_queue_popup, null)
+
+
+## FCP Phase 5 (carried B): the popup's one close
+## path — release its focus with it, and hand focus
+## back to the train panel's gear button (the control
+## that opened it) when the train panel is still up.
+func _close_queue_popup() -> void:
+	if _queue_popup == null:
+		return
+	_release_focus_within(_queue_popup)
+	_queue_popup.visible = false
+	if _train_panel != null and _train_panel.visible \
+			and InputSource.is_pad():
+		FocusChain.apply(_train_panel, _train_gear_btn)
 
 
 func _queue_of(b: Node) -> Array:
@@ -1172,12 +1224,16 @@ func _refresh_queue_popup() -> void:
 	var close := Button.new()
 	close.text = "Close"
 	close.pressed.connect(func() -> void:
-		_queue_popup.visible = false)
+		_close_queue_popup())
 	_queue_rows.add_child(close)
 	# Fit-to-screen: cap the scroll height, then recenter
 	# once rows have sized.
 	call_deferred("_cap_queue_popup")
 	call_deferred("_recenter_queue_popup")
+	# FCP Phase 5 (carried B): a refresh rebuilds the
+	# rows — if the row that held pad focus was freed
+	# with them, re-seed inside the popup.
+	_seed_queue_focus()
 
 
 func _recenter_queue_popup() -> void:

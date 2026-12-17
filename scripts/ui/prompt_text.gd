@@ -72,6 +72,18 @@ const LABELS := {
 	# the shoulders are the verbs themselves.
 	"command_radial": {"kb": "F", "pad": "RB"},
 	"command_groups": {"kb": "1-9", "pad": "LB"},
+	# FCP Phase 5 (carried A): DISPLAY tokens for the
+	# top-down command verbs — labels, not actions (the
+	# move/look/choose precedent). The camera reads
+	# ui_accept / interact there, whose bindings are
+	# shared with every other surface, so no per-verb
+	# action exists to label; the family split is the
+	# point: on pad the shipped {attack}/{alt_attack}
+	# labels (RT/LT) name the ZOOM triggers in that
+	# view, not select/order.
+	"command_select": {"kb": "Click", "pad": "A"},
+	"command_order": {"kb": "Right Click", "pad": "X"},
+	"command_drag": {"kb": "Drag", "pad": "Hold A"},
 	"toggle_rod": {"kb": "V", "pad": "D-Pad Left"},
 	"build_menu": {"kb": "B", "pad": "D-Pad Right"},
 	# Fix-all-12 items #6/#9: the Deep Tree's dedicated key and

@@ -705,6 +705,11 @@ var _panel_box: VBoxContainer
 var _buy_btn: Button
 var _search_edit: LineEdit
 var _search_lbl: Label
+var _osk_layer: Control = null
+var _osk_label: Label = null
+var _osk_first_key: Button = null
+var _osk_target_text := ""
+var _osk_suppress := false
 
 signal panel_focus_entered
 
@@ -765,6 +770,7 @@ func _build_chrome() -> void:
 	_search_edit.placeholder_text = "Search the tree..."
 	_search_edit.custom_minimum_size = Vector2(220, 0)
 	_search_edit.text_changed.connect(_on_search_changed)
+	_search_edit.focus_entered.connect(_request_search_entry)
 	bar.add_child(_search_edit)
 	var prev := Button.new()
 	prev.text = "<"
@@ -800,6 +806,8 @@ func open_for(player: Variant, abilities: Array) -> void:
 
 
 func close_surface() -> void:
+	if _osk_layer != null:
+		_osk_layer.visible = false
 	visible = false
 	surface_closed.emit()
 
@@ -1117,7 +1125,7 @@ func _refresh_panel() -> void:
 
 
 func _emit_panel_focus() -> void:
-	if visible and _in_panel:
+	if visible and _in_panel and not search_osk_open():
 		panel_focus_entered.emit()
 
 
@@ -1285,6 +1293,152 @@ func _fly_to(id: int) -> void:
 
 
 # ------------------------------------------------------------------
+# Search on-screen keyboard (FCP Phase 5, G10 / F9(b)).
+# A compact LOCAL port of the main menu's OSK — the
+# fork, named: the main menu's keyboard is bound to
+# its host-password field (echo masking, its own
+# button styling), so a shared extraction would have
+# meant touching the #191-pinned main-menu surface;
+# this port mirrors its seam exactly (focus_entered
+# -> deferred summon, pad-only, return-focus
+# suppress) in ~120 lines and leaves the menu's
+# alone. The one deliberate divergence: commits are
+# LIVE (each keypress lands in the field and filters
+# at once) because a search box's whole point is the
+# narrowing — the menu's name field commits on Done.
+# ------------------------------------------------------------------
+
+const SEARCH_OSK_ROWS := ["1234567890", "qwertyuiop",
+	"asdfghjkl", "zxcvbnm"]
+
+
+func search_osk_open() -> bool:
+	return _osk_layer != null and _osk_layer.visible
+
+
+func _request_search_entry() -> void:
+	if _osk_suppress:
+		_osk_suppress = false
+		return
+	if not InputSource.is_pad():
+		return
+	call_deferred("_open_search_osk")
+
+
+func _open_search_osk() -> void:
+	if _osk_layer == null:
+		_build_search_osk()
+	_osk_target_text = _search_edit.text
+	_update_osk_label()
+	_osk_layer.visible = true
+	FocusChain.apply(_osk_layer, _osk_first_key)
+
+
+func _build_search_osk() -> void:
+	_osk_layer = Control.new()
+	_osk_layer.set_anchors_preset(PRESET_FULL_RECT)
+	_osk_layer.mouse_filter = MOUSE_FILTER_STOP
+	var dim := ColorRect.new()
+	dim.color = Color(0.02, 0.02, 0.05, 0.88)
+	dim.set_anchors_preset(PRESET_FULL_RECT)
+	_osk_layer.add_child(dim)
+	var center := CenterContainer.new()
+	center.set_anchors_preset(PRESET_FULL_RECT)
+	_osk_layer.add_child(center)
+	var panel := PanelContainer.new()
+	center.add_child(panel)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 6)
+	panel.add_child(vb)
+	var title := Label.new()
+	title.text = "Search the tree"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(title)
+	_osk_label = Label.new()
+	_osk_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(_osk_label)
+	for row_text in SEARCH_OSK_ROWS:
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 4)
+		row.alignment = BoxContainer.ALIGNMENT_CENTER
+		for ch in row_text:
+			var b := Button.new()
+			b.text = ch
+			b.custom_minimum_size = Vector2(44, 44)
+			b.pressed.connect(_osk_press.bind(ch))
+			row.add_child(b)
+			if _osk_first_key == null:
+				_osk_first_key = b
+		vb.add_child(row)
+	var wide := HBoxContainer.new()
+	wide.add_theme_constant_override("separation", 4)
+	wide.alignment = BoxContainer.ALIGNMENT_CENTER
+	var space := Button.new()
+	space.text = "Space"
+	space.custom_minimum_size = Vector2(220, 44)
+	space.pressed.connect(_osk_press.bind(" "))
+	wide.add_child(space)
+	var back := Button.new()
+	back.text = "Backspace"
+	back.custom_minimum_size = Vector2(130, 44)
+	back.pressed.connect(_osk_backspace)
+	wide.add_child(back)
+	var clear := Button.new()
+	clear.text = "Clear"
+	clear.custom_minimum_size = Vector2(100, 44)
+	clear.pressed.connect(_osk_clear)
+	wide.add_child(clear)
+	var done := Button.new()
+	done.text = "Done"
+	done.custom_minimum_size = Vector2(100, 44)
+	done.pressed.connect(_osk_done)
+	wide.add_child(done)
+	vb.add_child(wide)
+	_osk_layer.visible = false
+	add_child(_osk_layer)
+
+
+func _osk_press(ch: String) -> void:
+	_osk_target_text += ch
+	_osk_commit()
+
+
+func _osk_backspace() -> void:
+	if not _osk_target_text.is_empty():
+		_osk_target_text = _osk_target_text.left(
+			_osk_target_text.length() - 1)
+	_osk_commit()
+
+
+func _osk_clear() -> void:
+	_osk_target_text = ""
+	_osk_commit()
+
+
+## Commit the OSK text into the field through the
+## field's own change path: a programmatic text set
+## does NOT emit text_changed in this engine (user
+## edits only), so the commit calls the handler the
+## signal would have invoked — the tree filters
+## exactly as keyboard typing does.
+func _osk_commit() -> void:
+	_search_edit.text = _osk_target_text
+	_on_search_changed(_osk_target_text)
+	_update_osk_label()
+
+
+func _update_osk_label() -> void:
+	if _osk_label != null:
+		_osk_label.text = _osk_target_text + "_"
+
+
+func _osk_done() -> void:
+	_osk_layer.visible = false
+	_osk_suppress = true
+	_search_edit.grab_focus()
+
+
+# ------------------------------------------------------------------
 # Input (spec 6): mouse, keyboard, pad.
 # ------------------------------------------------------------------
 
@@ -1357,6 +1511,11 @@ func _zoom_at(screen: Vector2, factor: float) -> void:
 func _input(event: InputEvent) -> void:
 	if not visible:
 		return
+	# FCP Phase 5 (G10): while the search OSK is up it
+	# owns the pad — the canvas's own verbs stand down
+	# (the OSK's buttons take input through the GUI).
+	if search_osk_open():
+		return
 	if event is InputEventKey:
 		var k := event as InputEventKey
 		if not k.pressed or k.echo:
@@ -1401,7 +1560,24 @@ func _input(event: InputEvent) -> void:
 				_pad_move(Vector2.RIGHT)
 			JOY_BUTTON_A:
 				if not _in_panel:
-					_select(_focus_id)
+					# FCP Phase 5 (carried C + G10):
+					# in cursor mode the press acts
+					# where the player is looking —
+					# the search field first (its pad
+					# twin of a mouse click), then the
+					# hovered node under the cursor.
+					# The shipped code always selected
+					# _focus_id, so a cursor-mode press
+					# acted on a node the player was
+					# not looking at whenever hover
+					# and focus differed.
+					if _cursor_mode and _search_edit != null \
+							and _search_edit.get_global_rect().has_point(_cursor_pos):
+						_search_edit.grab_focus()
+					elif _cursor_mode and _hover_id != -999999:
+						_select(_hover_id)
+					else:
+						_select(_focus_id)
 			JOY_BUTTON_B:
 				if _in_panel:
 					_in_panel = false
@@ -1505,7 +1681,7 @@ func _process(delta: float) -> void:
 		if _cam_offset.distance_to(target) < 1.0:
 			_ease_to = {}
 		queue_redraw()
-	if _cursor_mode and visible:
+	if _cursor_mode and visible and not search_osk_open():
 		busy = true
 		var stick := Vector2(Input.get_axis(
 			"look_left", "look_right"), Input.get_axis(

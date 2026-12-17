@@ -217,7 +217,7 @@ func _do_faction_setup() -> void:
 	_setup_pending = false
 	_setup_complete = true
 	if _civ_select != null:
-		_civ_select.visible = false
+		_civ_select.hide_surface()
 	var peers := multiplayer.get_peers()
 	peers.sort()
 	var humans: Array[int] = [1]
@@ -653,7 +653,7 @@ func client_setup_warlord_match(my_faction: int, my_civ_id: String,
 	var class_id := _class_from_civ(my_civ_id)
 	_rts_manager.register_faction(my_faction, multiplayer.get_unique_id(), class_id, my_civ_id, my_team)
 	if _civ_select != null:
-		_civ_select.visible = false
+		_civ_select.hide_surface()
 	_setup_complete = true
 	_setup_local_presentation(my_faction)
 

@@ -374,6 +374,8 @@ func _run() -> void:
 	_test_fcp_ability_wheel()
 	_test_fcp_topdown_pad()
 	_test_fcp_topdown_completion()
+	_test_fcp_census_closure()
+	_test_fcp_pad_acceptance()
 	_print_results()
 	quit()
 
@@ -34265,8 +34267,8 @@ func _test_prompt_glyph_190() -> void:
 		"190(s7): FCP Phase 2 (Q6 reversed) — {ability_3} IS a token and renders the wheel verb on pad")
 	_assert(str(PT.call("resolve", "{ability_3}", 0)) == "3",
 		"190(s7): FCP Phase 2 — {ability_3} renders its key label on keyboard")
-	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 35,
-		"190(s7): the token vocabulary is 35 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; FCP Phase 1 (F7) added command_view; FCP Phase 2 reversed Q6 with ability_1..7 + signature_ability; FCP Phase 4 added command_radial + command_groups)")
+	_assert((PT.get_script_constant_map()["LABELS"] as Dictionary).size() == 38,
+		"190(s7): the token vocabulary is 38 entries (fix-all-12 items #6/#9 added deep_tree_open, voice_ptt, voice_mute; FCP Phase 1 (F7) added command_view; FCP Phase 2 reversed Q6 with ability_1..7 + signature_ability; FCP Phase 4 added command_radial + command_groups; FCP Phase 5 added the command_select/command_order/command_drag display tokens)")
 	# -- Central resolution + the migration set [source pins].
 	var hsrc := FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
 	_assert(hsrc.contains("%ToastLabel.text = PromptText.resolve(message)"),
@@ -34294,8 +34296,8 @@ func _test_prompt_glyph_190() -> void:
 		"190(s3): the Warlord announce is authored with tokens (FCP Phase 1 tokenized the view toggle — command_view is an InputMap action now) [source pin]")
 	var rsrc := FileAccess.get_file_as_string("res://scripts/rts/rts_hud.gd")
 	_assert(rsrc.contains("[{attack_phrase}]  Select units") and rsrc.contains("[{alt_attack}]  Order selected units")
-			and rsrc.contains("{build_menu} — Build | {attack} — Select"),
-		"190(s3): the RTS guide card + command hint tokenized [source pin]")
+			and rsrc.contains("{build_menu} — Build | {command_select} — Select"),
+		"190(s3): the RTS guide card + command hint tokenized (FCP Phase 5 deliberate update: the command hint's select verb rides the command_select display token — on pad {attack} renders RT, the top-down zoom trigger, not select) [source pin]")
 	for tres in ["seed_packet", "seed_packet_fine", "fertilizer", "field_wrench"]:
 		var d := str(load("res://data/items/" + tres + ".tres").get("description"))
 		_assert(d.contains("{interact}") and not d.contains("Hold E") and not d.contains(" E at") and not d.contains("hold E"),
@@ -52089,3 +52091,1060 @@ func _test_fcp_topdown_completion() -> void:
 			if is_instance_valid(n):
 				(n as Node).add_to_group(g)
 	print("[Playtest] FCP Phase 4 (top-down completion) done.")
+
+
+func _test_fcp_census_closure() -> void:
+	print("[Playtest] FCP Phase 5 (census closure)...")
+	var PT = load("res://scripts/ui/prompt_text.gd")
+	var FC = load("res://scripts/ui/focus_chain.gd")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	var set_family := func(pad: bool) -> void:
+		IS.call("set_source", 1 if pad else 0)
+	var joy_btn := func(idx: int, pressed: bool) -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		return e
+	# Property read that fails clean (null) on the
+	# unmodified tree instead of aborting the section.
+	var prop := func(o: Object, name: String) -> Variant:
+		if o == null:
+			return null
+		for p in o.get_property_list():
+			if str(p.get("name", "")) == name:
+				return o.get(name)
+		return null
+	var find_button := func(top: Node, text: String) -> Button:
+		if top == null:
+			return null
+		var stack: Array = [top]
+		while not stack.is_empty():
+			var n = stack.pop_back()
+			if n is Button and (n as Button).text == text:
+				return n as Button
+			for c in n.get_children():
+				stack.append(c)
+		return null
+	# ---------- (a) Carried A: the top-down hint legend
+	# follows the input family. Characterization: the
+	# shipped template rendered {attack}/{alt_attack} —
+	# on pad those tokens render RT/LT, which in the
+	# top-down view are the ZOOM triggers; the verbs the
+	# camera actually reads there are ui_accept (A),
+	# interact (X) and the hold-A drag. Three DISPLAY
+	# tokens (the move/look/choose precedent — labels,
+	# not actions) carry the family split; the keyboard
+	# renderings are byte-identical to the shipped
+	# mouse legend.
+	_assert(str(PT.call("label", "command_select", 0)) == "Click"
+			and str(PT.call("label", "command_select", 1)) == "A",
+		"fcp5: {command_select} renders Click on keyboard, A on pad (display token, not an action)")
+	_assert(str(PT.call("label", "command_order", 0)) == "Right Click"
+			and str(PT.call("label", "command_order", 1)) == "X",
+		"fcp5: {command_order} renders Right Click on keyboard, X on pad")
+	_assert(str(PT.call("label", "command_drag", 0)) == "Drag"
+			and str(PT.call("label", "command_drag", 1)) == "Hold A",
+		"fcp5: {command_drag} renders Drag on keyboard, Hold A on pad")
+	var rhud_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/rts_hud.gd")
+	_assert(rhud_src.contains("{command_select} — Select / Train / Gather")
+			and rhud_src.contains("{command_order} — Order")
+			and rhud_src.contains("{command_drag} — Multi-select")
+			and not rhud_src.contains("{attack} — Select"),
+		"fcp5: the command-view hint composes from the family display tokens; the mouse-shaped {attack}/{alt_attack} legend is gone [source pin]")
+	# ---------- RTS fixture (the #180 SubViewport rig —
+	# shared by the legend, farm/queue and civ legs).
+	var displaced: Dictionary = {}
+	for g in ["dungeon", "rts_manager", "rts_camera", "rts_units",
+			"rts_buildings", "players", "rts_resources"]:
+		displaced[g] = []
+		for n in get_nodes_in_group(g):
+			displaced[g].append(n)
+			n.remove_from_group(g)
+	var prev_scene = current_scene
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var CamScript: GDScript = load("res://scripts/rts/rts_camera.gd")
+	var sub := SubViewport.new()
+	sub.size = Vector2i(400, 300)
+	sub.own_world_3d = true
+	sub.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(sub)
+	var holder := Node3D.new()
+	holder.name = "FCP5Holder"
+	sub.add_child(holder)
+	current_scene = holder
+	var mgr: Node = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 99999,
+		"food": 99999, "gold": 99999, "stone": 99999}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var dstub := _DungeonStub180.new()
+	holder.add_child(dstub)
+	dstub.add_to_group("dungeon")
+	var stub_rts := Node3D.new()
+	stub_rts.name = "RTS"
+	dstub.add_child(stub_rts)
+	var rhud = load("res://scripts/rts/rts_hud.gd").new()
+	rhud.name = "RTSHUD"
+	dstub.add_child(rhud)
+	rhud.set("_manager", mgr)
+	rhud.set("_faction_id", 0)
+	rhud.visible = true
+	var CivDataRes: GDScript = load("res://scripts/rts/civ_data.gd")
+	var barracks = load("res://scripts/rts/building.gd").new()
+	barracks.name = "RTSBuilding_FCP5Barracks"
+	holder.add_child(barracks)
+	barracks.setup(0, "barracks", CivDataRes.new())
+	barracks.global_position = Vector3(470, 0, 470)
+	barracks.set("rts_manager", mgr)
+	barracks.set_process(false)
+	var farm = load("res://scripts/rts/building.gd").new()
+	farm.name = "RTSBuilding_FCP5Farm"
+	holder.add_child(farm)
+	farm.setup(0, "legion_fields", CivDataRes.new())
+	farm.global_position = Vector3(450, 0, 450)
+	farm.set("rts_manager", mgr)
+	farm.set_process(false)
+	# (a, live) The legend under both families.
+	set_family.call(true)
+	rhud.call("set_command_view", true)
+	_assert(str((rhud.get("_hint_label") as Label).text)
+			== "D-Pad Right — Build | A — Select / Train / Gather | X — Order | Hold A — Multi-select | RS Click — Exit",
+		"fcp5: the pad-family command legend names the pad verbs (A select, X order, Hold A drag)")
+	set_family.call(false)
+	rhud.call("set_command_view", true)
+	_assert(str((rhud.get("_hint_label") as Label).text)
+			== "B — Build | Click — Select / Train / Gather | Right Click — Order | Drag — Multi-select | Tab — Exit",
+		"fcp5: the keyboard-family command legend is byte-identical to the shipped mouse legend")
+	rhud.call("set_command_view", false)
+	# ---------- (c) Carried B: farm panel + queue popup
+	# focus seeding (Phase 4 seeded build + train; these
+	# two were the named extras).
+	set_family.call(true)
+	rhud.call("show_train_menu", farm)
+	_assert(bool((rhud.get("_farm_panel") as Control).visible)
+			and sub.gui_get_focus_owner() != null
+			and sub.gui_get_focus_owner() == prop.call(rhud, "_farm_plus_btn"),
+		"fcp5: the farm panel seeds pad focus on its + button when it opens (the train panel's treatment)")
+	var farm_close: Button = find_button.call(rhud.get("_farm_panel"), "Close")
+	_assert(farm_close != null,
+		"fcp5: fixture premise — the farm panel carries its Close button")
+	if farm_close != null:
+		farm_close.pressed.emit()
+	_assert(not bool((rhud.get("_farm_panel") as Control).visible)
+			and sub.gui_get_focus_owner() == null,
+		"fcp5: the farm Close button hides the panel and releases its focus (no focus left resting on a hidden surface)")
+	# Mouse-family control: no seed.
+	set_family.call(false)
+	rhud.call("show_train_menu", farm)
+	_assert(bool((rhud.get("_farm_panel") as Control).visible)
+			and sub.gui_get_focus_owner() == null,
+		"fcp5: the farm panel does NOT seed focus for the mouse family (mouse flow untouched)")
+	rhud.call("hide_train_menu")
+	# The invalid-building refresh path releases too.
+	set_family.call(true)
+	rhud.call("show_train_menu", farm)
+	farm.free()
+	rhud.call("_refresh_farm_panel")
+	_assert(not bool((rhud.get("_farm_panel") as Control).visible)
+			and sub.gui_get_focus_owner() == null,
+		"fcp5: the farm panel's invalid-building hide releases its focus with it")
+	# Queue popup: seed on open, re-seed on refresh,
+	# B-close returns focus to the train panel's gear.
+	rhud.call("show_train_menu", barracks)
+	rhud.call("_toggle_queue_popup")
+	var qowner = sub.gui_get_focus_owner()
+	_assert(bool((rhud.get("_queue_popup") as Control).visible)
+			and qowner != null
+			and (rhud.get("_queue_popup") as Control).is_ancestor_of(qowner),
+		"fcp5: the queue popup seeds pad focus inside itself when it opens")
+	sub.gui_release_focus()
+	rhud.call("_refresh_queue_popup")
+	qowner = sub.gui_get_focus_owner()
+	_assert(qowner != null
+			and (rhud.get("_queue_popup") as Control).is_ancestor_of(qowner),
+		"fcp5: a queue refresh re-seeds a dead focus inside the popup (apply never steals a live one)")
+	rhud.call("_unhandled_input", joy_btn.call(JOY_BUTTON_B, true))
+	_assert(not bool((rhud.get("_queue_popup") as Control).visible)
+			and sub.gui_get_focus_owner() == rhud.get("_train_gear_btn"),
+		"fcp5: ui_cancel closes the queue popup and returns focus to the train panel's gear button")
+	rhud.call("hide_train_menu")
+	set_family.call(false)
+	rhud.call("show_train_menu", barracks)
+	rhud.call("_toggle_queue_popup")
+	_assert(bool((rhud.get("_queue_popup") as Control).visible)
+			and sub.gui_get_focus_owner() == null,
+		"fcp5: the queue popup does NOT seed focus for the mouse family (mouse flow untouched)")
+	rhud.call("_toggle_queue_popup")
+	rhud.call("hide_train_menu")
+	# ---------- (b) G9: Warlord pre-match focus
+	# seeding. Characterization at the tip: the spec
+	# census named warlord_setup.gd, but that file is a
+	# pure-function spawn-math RefCounted — it builds no
+	# Buttons. The real pre-match surface is CivSelect
+	# (civ cards + Confirm, built in code), hosted by
+	# warlord_match. It had zero focus handling AND no
+	# ui_menu_open membership (the adapter's menu
+	# context reads membership with no visibility
+	# check, so the lifetime sync is load-bearing).
+	# It also has NO back-out on any device — no Esc
+	# handler, no Back button — so no cancel flow is
+	# invented here: B stays a no-op on this surface,
+	# exactly as for mouse/keyboard (parity, pinned).
+	var civ_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/civ_select.gd")
+	_assert(civ_src.contains("FocusChain.apply")
+			and civ_src.contains("ui_menu_open")
+			and civ_src.contains("func hide_surface()")
+			and civ_src.contains("func show_surface()"),
+		"fcp5: CivSelect seeds through FocusChain, keeps the ui_menu_open lifetime, and shows/hides through the sync helpers [source pin]")
+	var wm_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/warlord_match.gd")
+	_assert(wm_src.split("hide_surface()").size() - 1 >= 2,
+		"fcp5: both warlord_match hide sites route through CivSelect.hide_surface() [source pin]")
+	_assert(not civ_src.contains("ui_cancel"),
+		"fcp5: no cancel flow was invented for civ select — it has no back-out on any device today (parity decision, named in the report)")
+	set_family.call(true)
+	var civ = load("res://scripts/rts/civ_select.gd").new()
+	sub.add_child(civ)
+	var primary = prop.call(civ, "_primary_card")
+	var civ_ids: Array = CivDataRes.get_script_constant_map().get(
+		"ALL_CIV_IDS", [])
+	var cards: Dictionary = prop.call(civ, "_cards")
+	_assert(not civ_ids.is_empty() and cards != null
+			and (cards as Dictionary).get(str(civ_ids[0])) == primary
+			and str(civ.get("_selected")) == str(civ_ids[0]),
+		"fcp5: the seeded primary is the default selection's card (the first civ)")
+	_assert(primary != null and sub.gui_get_focus_owner() == primary,
+		"fcp5: civ select seeds pad focus on the first civ card when it shows")
+	var civ_chain: Array = FC.call("collect", civ.get("_panel"))
+	_assert(civ_chain.size() == 5 and civ_chain[0] == primary,
+		"fcp5: the civ chain collects the 4 civ cards + Confirm, primary first")
+	_assert(primary != null
+			and (primary as Control).get_node(
+				(primary as Control).focus_next) == civ_chain[1],
+		"fcp5: traversal is chained — the primary's focus_next walks to the second card")
+	_assert(civ.is_in_group("ui_menu_open") and bool(civ.get("visible")),
+		"fcp5: CivSelect is a ui_menu_open member exactly while visible (the adapter's menu context reads membership with no visibility check)")
+	civ.call("_on_confirm")
+	_assert(not bool(civ.get("visible"))
+			and not civ.is_in_group("ui_menu_open"),
+		"fcp5: confirming hides the surface and leaves ui_menu_open in the same step")
+	if civ.has_method("show_surface"):
+		civ.call("show_surface")
+	_assert(primary != null and bool(civ.get("visible"))
+			and civ.is_in_group("ui_menu_open")
+			and sub.gui_get_focus_owner() == primary,
+		"fcp5: show_surface re-enters the group and re-seeds the primary")
+	if civ.has_method("hide_surface"):
+		civ.call("hide_surface")
+	# ---------- Restore the RTS fixture.
+	set_family.call(saved_source == 1)
+	current_scene = prev_scene
+	root.remove_child(sub)
+	sub.free()
+	for g in displaced:
+		for n in displaced[g]:
+			if is_instance_valid(n):
+				(n as Node).add_to_group(g)
+	# ---------- (d) Carried C + G10: the Deep Tree.
+	# Carried C — the experiment: in cursor mode, stage
+	# hover and focus on PROVABLY different nodes, press
+	# A, read which node the press acts on.
+	var dt = load("res://scripts/progression/deep_tree.gd")
+	var abils: Array = [
+		{"id": "fireball", "name": "Fireball",
+			"desc": "Fiery bolt, small blast"},
+		{"id": "meteor", "name": "Meteor",
+			"desc": "Delayed fiery impact"},
+		{"id": "frost", "name": "Frost Shard",
+			"desc": "Fast shard, slows enemies"},
+		{"id": "blizzard", "name": "Blizzard",
+			"desc": "Freezing storm, DoT + slow"},
+		{"id": "inferno", "name": "Inferno",
+			"desc": "Channeled firestorm"},
+		{"id": "glacial_prison", "name": "Glacial Prison",
+			"desc": "Freeze all enemies in place"},
+	]
+	var dthold := Node.new()
+	root.add_child(dthold)
+	var saved_scene_dt = current_scene
+	current_scene = dthold
+	var cv = load("res://scripts/ui/deep_tree_canvas.gd").new()
+	dthold.add_child(cv)
+	cv.size = Vector2(1152, 648)
+	var fix_c = _dt_ui_fixture([dt.pack_id(1, 1, 0)],
+		{"fireball": 500.0}, {"fire": {"signature": true}}, 30)
+	cv.open_for(fix_c, abils)
+	var cnodes: Array = (cv.get("_built") as Dictionary).get("nodes", [])
+	_assert(not cnodes.is_empty(),
+		"fcp5: carried-C fixture premise — the tree built its nodes")
+	var hover_target := int(cnodes[0]["id"])
+	cv.set("_cursor_mode", true)
+	cv.set("_focus_id", 0)
+	cv.set("_selected", 0)
+	var hsp: Vector2 = cv.call("_w2s", cv.call("_entry_pos", hover_target))
+	cv.set("_cursor_pos", hsp)
+	cv.set("_hover_id", cv.call("_hit_at", hsp))
+	_assert(int(cv.get("_hover_id")) == hover_target
+			and int(cv.get("_focus_id")) == 0,
+		"fcp5: carried-C premise — hover sits on a node while the D-Pad focus rests on the core (they provably differ)")
+	cv.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(int(cv.get("_selected")) == hover_target,
+		"fcp5: carried C VERDICT — cursor-mode A selects the HOVERED node under the cursor (the shipped code selected the D-Pad focus instead: defect, fixed in this phase)")
+	# Node-mode control: the D-Pad path is unchanged.
+	var focus_target := hover_target
+	for e in cnodes:
+		if int(e["id"]) != hover_target:
+			focus_target = int(e["id"])
+			break
+	cv.set("_cursor_mode", false)
+	cv.set("_focus_id", focus_target)
+	cv.set("_selected", 0)
+	cv.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(int(cv.get("_selected")) == focus_target,
+		"fcp5: node-mode A still selects the focused node (the D-Pad path is unchanged)")
+	# ---------- G10 / F9(b): the search OSK port.
+	# Shape: a compact local OSK inside the canvas,
+	# mirroring the main menu's seam (focus_entered ->
+	# deferred summon, pad-only, return-focus suppress)
+	# — duplication over extraction, because the main
+	# menu's OSK is bound to its host-password field
+	# and the #191-pinned surface stays untouched.
+	var field := cv.get("_search_edit") as LineEdit
+	set_family.call(true)
+	cv.set("_cursor_mode", true)
+	var frect := field.get_global_rect()
+	_assert(frect.size.x > 0.0,
+		"fcp5: fixture premise — the search field has a laid-out rect")
+	cv.set("_cursor_pos", frect.get_center())
+	cv.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(root.gui_get_focus_owner() == field,
+		"fcp5: cursor-mode A over the search field focuses it (the mouse click's pad twin)")
+	if cv.has_method("_open_search_osk"):
+		cv.call("_open_search_osk") # the deferred summon, flushed by hand (suite venue)
+	_assert(cv.has_method("search_osk_open")
+			and bool(cv.call("search_osk_open")),
+		"fcp5: on pad, focusing the search field opens the on-screen keyboard (F9(b))")
+	var osk_layer = prop.call(cv, "_osk_layer")
+	var press_key := func(ch: String) -> bool:
+		var b: Button = find_button.call(osk_layer, ch)
+		if b == null:
+			return false
+		b.pressed.emit()
+		return true
+	_assert(press_key.call("f") and press_key.call("i")
+			and press_key.call("r"),
+		"fcp5: the OSK carries its letter keys (f/i/r driven)")
+	_assert(str(field.text) == "fir",
+		"fcp5: OSK-typed text lands in the search field")
+	_assert((cv.get("_matches") as Array).size() == 3
+			and str((cv.get("_search_lbl") as Label).text) == "3",
+		"fcp5: OSK-typed text filters the tree exactly as keyboard typing does (3 matches for 'fir', count label follows)")
+	var sel_before := int(cv.get("_selected"))
+	cv.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cv.call("_input", joy_btn.call(JOY_BUTTON_DPAD_DOWN, true))
+	_assert(int(cv.get("_selected")) == sel_before,
+		"fcp5: while the OSK is open the canvas's own pad verbs stand down (the OSK owns the pad)")
+	var done_btn: Button = find_button.call(osk_layer, "Done")
+	_assert(done_btn != null,
+		"fcp5: fixture premise — the OSK carries its Done key")
+	if done_btn != null:
+		done_btn.pressed.emit()
+	_assert(cv.has_method("search_osk_open")
+			and not bool(cv.call("search_osk_open"))
+			and root.gui_get_focus_owner() == field,
+		"fcp5: Done closes the OSK and returns focus to the search field (the return-focus suppress prevents a re-summon loop)")
+	# Keyboard-family control: the field just takes
+	# focus — no OSK — and native typing filters.
+	set_family.call(false)
+	root.gui_release_focus()
+	field.grab_focus()
+	_assert(cv.has_method("search_osk_open")
+			and not bool(cv.call("search_osk_open")),
+		"fcp5: on the keyboard family the search field takes focus with NO OSK (native entry untouched)")
+	# A programmatic text set does not emit text_changed
+	# in this engine (user edits only) — drive the
+	# signal's own handler, the keyboard path's target.
+	field.text = "frost"
+	cv.call("_on_search_changed", "frost")
+	_assert((cv.get("_matches") as Array).size() == 1,
+		"fcp5: keyboard typing still filters (1 match for 'frost' — the control)")
+	cv.close_surface()
+	dthold.free()
+	current_scene = saved_scene_dt
+	# ---------- (f) G11: bag-row double-click parity —
+	# the decision. The mouse double-click equips in
+	# one gesture; the pad path is the shipped #152
+	# §2.1 doctrine (focus select -> the action row's
+	# Equip button performs), the same two-step the
+	# slot boxes use. A double-press-A gesture was
+	# considered and rejected: the first press must
+	# land as the selection (gui_input ordering makes
+	# a same-row double-press indistinguishable from
+	# two deliberate selects), and the commission's
+	# bar is playable — the function IS reachable.
+	# Decision: parity sufficient, pinned here end to
+	# end; the decision is recorded at the site.
+	var hud_src := FileAccess.get_file_as_string(
+		"res://scripts/ui/hud.gd")
+	_assert(hud_src.contains("FCP Phase 5 (G11)"),
+		"fcp5: the G11 parity decision is documented at the double-click site [source pin]")
+	var gp = load("res://scenes/player/player.tscn").instantiate()
+	gp.class_id = "warrior"
+	root.add_child(gp)
+	gp.receive_item("iron_sword")
+	var ghud = load("res://scenes/ui/hud.tscn").instantiate()
+	root.add_child(ghud)
+	ghud.setup(gp)
+	ghud.open_inventory()
+	var grows: Array = ghud.get("_bag_rows")
+	var sword_row := -1
+	for i in gp.inventory.size():
+		var it = gp.inventory[i].get("item")
+		if it != null and str(it.get("id")) == "iron_sword":
+			sword_row = i
+	_assert(sword_row >= 0,
+		"fcp5: G11 fixture premise — the bag carries the iron sword")
+	(grows[sword_row] as Button).grab_focus()
+	_assert(root.gui_get_focus_owner() == grows[sword_row],
+		"fcp5: G11 — the bag row takes pad focus (it sits in the panel's chain)")
+	(grows[sword_row] as Button).set_pressed(true)
+	_assert(int(ghud.call("_selected_bag_index")) == sword_row,
+		"fcp5: G11 — activating the focused row selects it (the #152 select step)")
+	ghud._on_equip_pressed()
+	var geq = gp.equipped_entry("WEAPON")
+	_assert(not geq.is_empty()
+			and str((geq["item"] as Object).get("id")) == "iron_sword",
+		"fcp5: G11 — the Equip action equips the selected row: full function parity with the mouse double-click")
+	gp.receive_item("leather_armor")
+	ghud.refresh_inventory(gp)
+	var armor_row := -1
+	for i in gp.inventory.size():
+		var it2 = gp.inventory[i].get("item")
+		if it2 != null and str(it2.get("id")) == "leather_armor":
+			armor_row = i
+	var dbl := InputEventMouseButton.new()
+	dbl.pressed = true
+	dbl.double_click = true
+	dbl.button_index = MOUSE_BUTTON_LEFT
+	ghud._on_bag_row_gui_input(dbl, armor_row)
+	_assert(armor_row >= 0
+			and str(gp.inventory[armor_row].get("equipped_slot", "")) != "",
+		"fcp5: G11 — the mouse double-click still equips in one gesture (mouse flow unchanged)")
+	ghud.close_inventory()
+	ghud.queue_free()
+	gp.queue_free()
+	# ---------- (e) Final Steam Input parity sweep
+	# (F10(a) closing census): every pad verb the
+	# commission added has its designed parity state —
+	# VDF gameplay entry + localization, adapter
+	# DIGITAL_ACTIONS + VOCABULARY membership, and an
+	# INJECT spec mirroring the InputMap joypad binding.
+	# The wheel's ride is covered too: `ability` (the
+	# hold-Y wheel rides the existing digital) and
+	# `look` (the wheel's aim rides the existing
+	# analog, in the manifest's StickPadGyro set).
+	var ad = root.get_node("SteamInputAdapter")
+	var aconsts: Dictionary = ad.get_script().get_script_constant_map()
+	var digi: Array = aconsts["DIGITAL_ACTIONS"]
+	var vocab: Array = aconsts["VOCABULARY"]
+	var inject: Dictionary = aconsts["INJECT"]
+	var ana: Array = aconsts["ANALOG_ACTIONS"]
+	var mtxt := FileAccess.get_file_as_string(
+		"res://steam_input/hintergald_actions.vdf")
+	var man := _parse_vdf_150(mtxt)
+	var game: Dictionary = man.get("In Game Actions", {})
+	var sets: Dictionary = game.get("actions", {})
+	var gset: Dictionary = sets.get("gameplay", {})
+	var gbtns: Dictionary = gset.get("Button", {})
+	var gstick: Dictionary = gset.get("StickPadGyro", {})
+	var loc: Dictionary = (game.get("localization", {}) as Dictionary).get("english", {})
+	for vn in ["command_view", "command_radial", "command_groups"]:
+		var want: Array = []
+		for e in InputMap.action_get_events(vn):
+			if e is InputEventJoypadButton:
+				want.append("btn:%d" % (e as InputEventJoypadButton).button_index)
+		want.sort()
+		var got: Array = []
+		var spec: Array = inject.get(vn, [])
+		if spec.size() == 2 and str(spec[0]) == "btn":
+			got.append("btn:%d" % int(spec[1]))
+		got.sort()
+		_assert(str(gbtns.get(vn, "")) == "#Action_" + vn
+				and loc.has("Action_" + vn)
+				and digi.has(vn) and vocab.has(vn)
+				and not want.is_empty() and got == want,
+			"fcp5: parity sweep — " + vn + " carries its full designed state (VDF + localization + adapter vocabulary + INJECT mirroring the InputMap binding)")
+	var aspec: Array = inject.get("ability", [])
+	_assert(digi.has("ability") and vocab.has("ability")
+			and str(gbtns.get("ability", "")) == "#Action_ability"
+			and aspec.size() == 2 and str(aspec[0]) == "btn"
+			and int(aspec[1]) == JOY_BUTTON_Y,
+		"fcp5: parity sweep — the ability wheel's ride (ability = pad Y) is a required digital with a mirrored INJECT spec (no new handle was needed, by design)")
+	_assert(ana.has("look") and gstick.has("look")
+			and str((gstick.get("look", {}) as Dictionary).get("title", "")) == "#Action_look"
+			and loc.has("Action_look"),
+		"fcp5: parity sweep — the wheel's aim ride (look) is in the analog vocabulary and the manifest's StickPadGyro set with its localization token")
+	_assert(gbtns.size() == digi.size(),
+		"fcp5: parity sweep — the manifest gameplay digital count still matches the adapter vocabulary exactly (no verb lacks its pair)")
+	set_family.call(saved_source == 1)
+	print("[Playtest] FCP Phase 5 (census closure) done.")
+
+
+func _test_fcp_pad_acceptance() -> void:
+	print("[Playtest] FCP Phase 5 (pad-only acceptance pass)...")
+	var FC = load("res://scripts/ui/focus_chain.gd")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	var set_family := func(pad: bool) -> void:
+		IS.call("set_source", 1 if pad else 0)
+	var joy_btn := func(idx: int, pressed: bool) -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		return e
+	var joy_trig := func(axis: int, value: float) -> InputEventJoypadMotion:
+		var e := InputEventJoypadMotion.new()
+		e.axis = axis
+		e.axis_value = value
+		return e
+	var find_button := func(top: Node, text: String) -> Button:
+		if top == null:
+			return null
+		var stack: Array = [top]
+		while not stack.is_empty():
+			var n = stack.pop_back()
+			if n is Button and (n as Button).text == text:
+				return n as Button
+			for c in n.get_children():
+				stack.append(c)
+		return null
+	set_family.call(true)
+	# ---------- Legs 1-2: spawn, FPS combat verbs,
+	# fishing — one player fixture, pad events only.
+	# Venue: handler-level _input drives on the real
+	# player scene (the CM/FCP1 venue; the suite tree's
+	# leaked fixtures eat live viewport dispatch).
+	var prev_scene = current_scene
+	var holder := Node3D.new()
+	holder.name = "FCP5AccHolder"
+	root.add_child(holder)
+	current_scene = holder
+	var player = load("res://scenes/player/player.tscn").instantiate()
+	player.class_id = "warrior"
+	holder.add_child(player)
+	player.global_position = Vector3(900, 0, 900)
+	_assert(bool(player.get("alive")) and player.is_inside_tree(),
+		"fcp5-acc: spawn — the player stands in the world, alive (leg 1)")
+	# Traversal input poll: the pad stick's own actions.
+	Input.action_press("move_forward")
+	var mv: Vector2 = player.call("_move_vector")
+	Input.action_release("move_forward")
+	_assert(mv.y < -0.9 and absf(mv.x) < 0.1,
+		"fcp5-acc: traversal — the movement poll reads the pad stick's forward as forward (leg 1)")
+	# Combat verb: RT (attack's pad shape) fires a swing.
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	_assert(float(player.get("_cooldown")) > 0.0,
+		"fcp5-acc: combat — pad RT (attack) fires the swing (cooldown running) (leg 1)")
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_RIGHT, 0.0))
+	player.set("_cooldown", 0.0)
+	# Fishing: rod-out on the toggle_rod pad binding
+	# (value read from the InputMap, #196 doctrine),
+	# cast on RT press/release, hook on the bite, reel
+	# on LT — all against a recording director stub.
+	# The full suite's earlier fishing sections can
+	# leave a real director in the group and
+	# _fishing_director() reads the FIRST member, so
+	# displace any incumbents (restored after the
+	# leg) — the FCP1 group-hygiene pattern.
+	var displaced_directors: Array = []
+	for n in get_nodes_in_group("fishing_director"):
+		displaced_directors.append(n)
+		n.remove_from_group("fishing_director")
+	var director := _FishingDirectorStubFCP5.new()
+	holder.add_child(director)
+	director.add_to_group("fishing_director")
+	player.set("equipped_ids", {"TOOL": "fishing_rod"})
+	var rod_btn := -1
+	for e in InputMap.action_get_events("toggle_rod"):
+		if e is InputEventJoypadButton:
+			rod_btn = int((e as InputEventJoypadButton).button_index)
+	_assert(rod_btn == JOY_BUTTON_DPAD_LEFT,
+		"fcp5-acc: fishing premise — toggle_rod binds D-Pad Left on pad (value read from InputMap)")
+	player.call("_input", joy_btn.call(rod_btn, true))
+	_assert(bool(player.get("rod_out")),
+		"fcp5-acc: fishing — D-Pad Left readies the rod (leg 2)")
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	_assert(float(player.get("_cast_charge")) >= 0.0,
+		"fcp5-acc: fishing — RT press begins the cast charge (leg 2)")
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_RIGHT, 0.0))
+	_assert(director.calls.size() == 1
+			and str(director.calls[0][0]) == "request_cast"
+			and director.calls[0][1] is Vector3,
+		"fcp5-acc: fishing — RT release casts (the director receives request_cast with a landing point) (leg 2)")
+	player.call("set_bobber_out", true)
+	player.call("set_bite_ready", true)
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_RIGHT, 0.0))
+	_assert(director.calls.size() == 2
+			and str(director.calls[1][0]) == "request_hook",
+		"fcp5-acc: fishing — RT during the bite window hooks (leg 2)")
+	player.call("set_bite_ready", false)
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_LEFT, 1.0))
+	player.call("_input", joy_trig.call(JOY_AXIS_TRIGGER_LEFT, 0.0))
+	_assert(director.calls.size() == 3
+			and str(director.calls[2][0]) == "request_reel_in",
+		"fcp5-acc: fishing — LT reels the bobber in (leg 2)")
+	for n in displaced_directors:
+		if is_instance_valid(n):
+			(n as Node).add_to_group("fishing_director")
+	player.set("equipped_ids", {})
+	holder.free()
+	current_scene = prev_scene
+	# ---------- Leg 3: vendor panel (handler-level on
+	# the real HUD scene; the panel's FocusChain seed
+	# is the shipped #152 story — this leg proves the
+	# pad path end to end: seed, activate, buy, close).
+	var station := _StationStubFCP5.new()
+	root.add_child(station)
+	station.add_to_group("station")
+	station.vendor_stock = [{"id": "health_potion", "price": 10}]
+	var vp = load("res://scenes/player/player.tscn").instantiate()
+	vp.class_id = "warrior"
+	root.add_child(vp)
+	vp.set("supermarket_cash", 500)
+	var hud = load("res://scenes/ui/hud.tscn").instantiate()
+	root.add_child(hud)
+	hud.setup(vp)
+	hud.show_vendor()
+	_assert(bool(hud.get("vendor_open")),
+		"fcp5-acc: vendor — the panel opens (leg 3)")
+	var buy_btn: Button = find_button.call(hud.get("_cipher_popup"), "BUY")
+	_assert(buy_btn != null
+			and root.gui_get_focus_owner() == buy_btn,
+		"fcp5-acc: vendor — pad focus seeds on the first BUY button (the #152 cipher-popup seed) (leg 3)")
+	if buy_btn != null:
+		buy_btn.pressed.emit()
+	_assert(station.bought == ["health_potion"],
+		"fcp5-acc: vendor — activating the focused BUY buys the stocked item (leg 3)")
+	hud.close_cipher_popup()
+	_assert(not bool(hud.get("vendor_open")),
+		"fcp5-acc: vendor — the panel closes clean (leg 3)")
+	hud.queue_free()
+	vp.queue_free()
+	station.free()
+	# ---------- Leg 4: Deep Tree — open, navigate,
+	# buy. Venue: handler-level canvas drives (the
+	# #215/CM venue); the panel-focus signal is wired
+	# to FocusChain exactly as hud wires it in
+	# production (_on_tree_panel_focus).
+	var dtp := _DTPlayerStubFCP5.new()
+	root.add_child(dtp)
+	var abils4: Array = [
+		{"id": "fireball", "name": "Fireball",
+			"desc": "Fiery bolt, small blast"},
+		{"id": "meteor", "name": "Meteor",
+			"desc": "Delayed fiery impact"},
+		{"id": "frost", "name": "Frost Shard",
+			"desc": "Fast shard, slows enemies"},
+		{"id": "blizzard", "name": "Blizzard",
+			"desc": "Freezing storm, DoT + slow"},
+		{"id": "inferno", "name": "Inferno",
+			"desc": "Channeled firestorm"},
+		{"id": "glacial_prison", "name": "Glacial Prison",
+			"desc": "Freeze all enemies in place"},
+	]
+	var cv4 = load("res://scripts/ui/deep_tree_canvas.gd").new()
+	root.add_child(cv4)
+	cv4.size = Vector2(1152, 648)
+	cv4.panel_focus_entered.connect(func() -> void:
+		FC.call("apply", cv4.call("panel_root"),
+			cv4.call("panel_primary")))
+	cv4.open_for(dtp, abils4)
+	_assert(bool(cv4.visible),
+		"fcp5-acc: deep tree — the surface opens (leg 4)")
+	var dt4 = load("res://scripts/progression/deep_tree.gd")
+	var child_id: int = dt4.pack_id(1, 2, 0)
+	# Cursor mode (R3), cursor over the child node, A
+	# selects it (the carried-C path).
+	cv4.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_STICK, true))
+	var sp4: Vector2 = cv4.call("_w2s", cv4.call("_entry_pos", child_id))
+	cv4.set("_cursor_pos", sp4)
+	cv4.set("_hover_id", cv4.call("_hit_at", sp4))
+	cv4.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(int(cv4.get("_selected")) == child_id,
+		"fcp5-acc: deep tree — cursor-mode A selects the node under the cursor (leg 4)")
+	# Panel mode (LB): focus lands on Buy; activating
+	# it purchases through the player's own seam.
+	cv4.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	var buy4 = cv4.get("_buy_btn")
+	_assert(buy4 != null and not (buy4 as Button).disabled
+			and root.gui_get_focus_owner() == buy4,
+		"fcp5-acc: deep tree — panel mode seeds focus on the Buy button (leg 4)")
+	if buy4 != null:
+		(buy4 as Button).pressed.emit()
+	_assert(dtp.purchases == [child_id]
+			and (dtp.tree_owned as Array).has(child_id),
+		"fcp5-acc: deep tree — the purchase lands (the node joins the player's tree) (leg 4)")
+	cv4.call("_input", joy_btn.call(JOY_BUTTON_B, true))
+	cv4.call("_input", joy_btn.call(JOY_BUTTON_B, true))
+	_assert(not bool(cv4.visible),
+		"fcp5-acc: deep tree — B backs out of panel mode, B again closes the surface (leg 4)")
+	cv4.queue_free()
+	dtp.free()
+	# ---------- Leg 5: train chart — plot a course.
+	# Venue: handler-level _gui_input drives on the
+	# real chart (the CM2/CA venue, trimmed to the
+	# acceptance path: open, walk, plot, close).
+	var TN: GDScript = load("res://scripts/world/train_network.gd")
+	var WG: GDScript = load("res://scripts/world/world_gen.gd")
+	var D = load("res://scripts/dungeon/dungeon.gd")
+	var ChartRes = load("res://scripts/ui/train_chart.gd")
+	var saved_anchor: Dictionary = (D.get("home_anchor")
+		as Dictionary).duplicate(true)
+	var saved_cities: Array = (D.get("act2_train_cities")
+		as Array).duplicate()
+	var saved_tstate: Dictionary = (D.get("train_state")
+		as Dictionary).duplicate(true)
+	var saved_draft: Array = (D.get("train_draft")
+		as Array).duplicate()
+	D.set("home_anchor", D.compute_home_anchor(96.0))
+	var hb: Dictionary = D.home_building()
+	var center := Vector2((hb["origin"] as Vector3).x,
+		(hb["origin"] as Vector3).z)
+	var hs := Vector2((hb["doorstep"] as Vector3).x,
+		(hb["doorstep"] as Vector3).z)
+	D.set("act2_train_cities", TN.initial_ring(WG.WORLD_SEED, center))
+	D.set("train_state", {"status": "idle", "at": "home"})
+	D.set("train_draft", [])
+	var prime_guard := 0
+	while TN.bundle_pending() and prime_guard < 3000:
+		TN.pump_bundle()
+		OS.delay_msec(10)
+		prime_guard += 1
+	TN.request_bundle(WG.WORLD_SEED,
+		D.get("act2_train_cities"), center, hs)
+	prime_guard = 0
+	while not TN.bundle_ready(WG.WORLD_SEED,
+			D.get("act2_train_cities"), center, hs) \
+			and prime_guard < 3000:
+		TN.pump_bundle()
+		OS.delay_msec(10)
+		prime_guard += 1
+	_assert(TN.bundle_ready(WG.WORLD_SEED,
+			D.get("act2_train_cities"), center, hs),
+		"fcp5-acc: train chart premise — the network bundle is published (leg 5)")
+	for n in get_nodes_in_group("train_chart"):
+		(n as Node).free()
+	var holder5 := Node3D.new()
+	holder5.name = "FCP5ChartHolder"
+	root.add_child(holder5)
+	var saved_scene5 = current_scene
+	current_scene = holder5
+	ChartRes.open_chart("car", "")
+	var chart_nodes := get_nodes_in_group("train_chart")
+	_assert(chart_nodes.size() == 1,
+		"fcp5-acc: train chart — the chart opens (leg 5)")
+	var chart: Control = chart_nodes[0]
+	var nodes5: Dictionary = (chart.call("_model")
+		as Dictionary)["nodes"]
+	chart.grab_focus()
+	var start_key := str(chart.get("_cursor_key"))
+	var walk_btn := -1
+	var expect_key := ""
+	if _chart_has_cursor_statics():
+		for pair in [[Vector2.RIGHT, JOY_BUTTON_DPAD_RIGHT],
+				[Vector2.DOWN, JOY_BUTTON_DPAD_DOWN],
+				[Vector2.LEFT, JOY_BUTTON_DPAD_LEFT],
+				[Vector2.UP, JOY_BUTTON_DPAD_UP]]:
+			var nk: String = ChartRes.cursor_neighbor(
+				nodes5, start_key, pair[0])
+			if nk != start_key:
+				walk_btn = int(pair[1])
+				expect_key = nk
+				break
+	_assert(walk_btn >= 0,
+		"fcp5-acc: train chart premise — a walkable direction exists from the resting cursor (leg 5)")
+	if walk_btn >= 0:
+		chart._gui_input(joy_btn.call(walk_btn, true))
+	_assert(str(chart.get("_cursor_key")) == expect_key
+			and expect_key != "",
+		"fcp5-acc: train chart — a D-Pad step walks the cursor to the neighbouring node (leg 5)")
+	chart._gui_input(joy_btn.call(JOY_BUTTON_A, true))
+	_assert((D.get("train_draft") as Array).has(expect_key)
+			and not (chart.get("_confirm_btn") as Button).disabled,
+		"fcp5-acc: train chart — A plots the highlighted node and Confirm enables (a course is plotted) (leg 5)")
+	var cancel_ev := InputEventJoypadButton.new()
+	cancel_ev.button_index = JOY_BUTTON_B
+	cancel_ev.pressed = true
+	chart._unhandled_input(cancel_ev)
+	_assert(not chart.is_in_group("ui_menu_open"),
+		"fcp5-acc: train chart — B closes the chart (leg 5)")
+	(chart.get_parent() as CanvasLayer).free()
+	root.gui_release_focus()
+	current_scene = saved_scene5
+	holder5.free()
+	D.set("home_anchor", saved_anchor)
+	D.set("act2_train_cities", saved_cities)
+	D.set("train_state", saved_tstate)
+	D.set("train_draft", saved_draft)
+	# ---------- Leg 6: Warlord match — enter through
+	# civ select, then the commanding verbs on the
+	# top-down rig (the FCP3/FCP4 SubViewport venue).
+	var displaced6: Dictionary = {}
+	for g in ["dungeon", "rts_manager", "rts_camera", "rts_units",
+			"rts_buildings", "players", "rts_resources"]:
+		displaced6[g] = []
+		for n in get_nodes_in_group(g):
+			displaced6[g].append(n)
+			n.remove_from_group(g)
+	var prev_scene6 = current_scene
+	var UnitScript6: GDScript = load("res://scripts/rts/unit.gd")
+	var sub6 := SubViewport.new()
+	sub6.size = Vector2i(400, 300)
+	sub6.own_world_3d = true
+	sub6.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(sub6)
+	var holder6 := Node3D.new()
+	holder6.name = "FCP5WarHolder"
+	sub6.add_child(holder6)
+	current_scene = holder6
+	var mgr6: Node = load("res://scripts/rts/rts_manager.gd").new()
+	holder6.add_child(mgr6)
+	mgr6.set("spatial_hash", null)
+	mgr6.set("factions", {0: {"resources": {"wood": 99999,
+		"food": 99999, "gold": 99999, "stone": 99999}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr6.set("faction_peers", {0: -1})
+	var dstub6 := _DungeonStub180.new()
+	holder6.add_child(dstub6)
+	dstub6.add_to_group("dungeon")
+	var stub_rts6 := Node3D.new()
+	stub_rts6.name = "RTS"
+	dstub6.add_child(stub_rts6)
+	var rhud6 = load("res://scripts/rts/rts_hud.gd").new()
+	rhud6.name = "RTSHUD"
+	dstub6.add_child(rhud6)
+	rhud6.set("_manager", mgr6)
+	rhud6.set("_faction_id", 0)
+	rhud6.visible = true
+	# Enter: civ select seeds, traversal reaches
+	# Confirm, activation picks the civ and hides.
+	var civ6 = load("res://scripts/rts/civ_select.gd").new()
+	sub6.add_child(civ6)
+	var owner6 = sub6.gui_get_focus_owner()
+	_assert(owner6 != null and owner6 == civ6.get("_cards")[
+			load("res://scripts/rts/civ_data.gd")
+			.get_script_constant_map()["ALL_CIV_IDS"][0]],
+		"fcp5-acc: warlord — civ select seeds pad focus on the first card (leg 6, enter)")
+	var confirm6: Button = civ6.get("_confirm_btn")
+	var walk_guard := 0
+	while owner6 != null and owner6 != confirm6 and walk_guard < 8:
+		var nxt6 = (owner6 as Control).get_node(
+			(owner6 as Control).focus_next)
+		if nxt6 == null:
+			break
+		(nxt6 as Control).grab_focus()
+		owner6 = sub6.gui_get_focus_owner()
+		walk_guard += 1
+	_assert(owner6 == confirm6,
+		"fcp5-acc: warlord — chained traversal walks focus from the first card to Confirm (leg 6, enter)")
+	confirm6.pressed.emit()
+	_assert(not bool(civ6.get("visible"))
+			and not civ6.is_in_group("ui_menu_open"),
+		"fcp5-acc: warlord — Confirm picks the civ and the surface closes into the match (leg 6, enter)")
+	# Commanding rig.
+	var mk_unit6 := func(id: int, utype: String, pos: Vector3) -> Node3D:
+		var u = UnitScript6.new()
+		u.name = "RTSUnit_%d" % id
+		holder6.add_child(u)
+		u.call("setup", 0, utype, null)
+		u.set("unit_id", id)
+		u.add_to_group("rts_units")
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var v1 = mk_unit6.call(981, "villager", Vector3(460, 0, 460))
+	var v2 = mk_unit6.call(982, "villager", Vector3(455, 0, 460))
+	var s1 = mk_unit6.call(983, "spearman", Vector3(445, 0, 460))
+	var cam6 = load("res://scripts/rts/rts_camera.gd").new()
+	holder6.add_child(cam6)
+	cam6.add_to_group("rts_camera")
+	cam6.call("setup", mgr6, 0)
+	cam6.position = Vector3(460, 40, 460)
+	cam6.rotation = Vector3(-PI / 2, 0, 0)
+	var radial6 = cam6.get("_radial")
+	if radial6 != null:
+		if radial6.get_parent() != null:
+			radial6.get_parent().remove_child(radial6)
+		holder6.add_child(radial6)
+	var set_cursor6 := func(p: Vector2) -> void:
+		cam6.set("_pad_cursor", p)
+	# Command view toggle on R3 (command_view's pad
+	# binding), both directions.
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_STICK, true))
+	_assert(bool(cam6.get("active")),
+		"fcp5-acc: warlord — R3 (command_view) enters the top-down command view (leg 6)")
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_STICK, true))
+	_assert(not bool(cam6.get("active")),
+		"fcp5-acc: warlord — R3 again returns to the FPS view (leg 6)")
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_STICK, true))
+	# Select: A tap on the villager under the cursor.
+	var p_v1: Vector2 = cam6.call("unproject_position", v1.global_position)
+	set_cursor6.call(p_v1)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam6.get("_selected") as Array).has(v1),
+		"fcp5-acc: warlord — A selects the unit under the pad cursor (leg 6)")
+	# Order: X issues a move to the cursor's ground.
+	var gp6 := Vector3(472, 0, 472)
+	var p_gp6: Vector2 = cam6.call("unproject_position", gp6)
+	var ground_gp6: Vector3 = cam6.call("_screen_to_ground", p_gp6)
+	set_cursor6.call(p_gp6)
+	v1.set("_move_target", Vector3.INF)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_X, true))
+	_assert((v1.get("_move_target") as Vector3) != Vector3.INF
+			and (v1.get("_move_target") as Vector3).distance_to(ground_gp6) < 1.5,
+		"fcp5-acc: warlord — X orders the selection to the cursor's ground point (leg 6)")
+	# Radial pick: RB tap opens the orders wheel, A
+	# picks the aimed Move slice.
+	cam6.set("_selected", [s1])
+	set_cursor6.call(p_gp6)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, true))
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_RIGHT_SHOULDER, false))
+	_assert(radial6 != null and bool(radial6.call("is_open"))
+			and str(cam6.get("_radial_mode")) == "orders",
+		"fcp5-acc: warlord — an RB tap opens the orders radial (leg 6)")
+	set_cursor6.call(radial6.get("_center") + Vector2(0, -80))
+	cam6.call("_process", 0.016)
+	s1.set("_move_target", Vector3.INF)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert((s1.get("_move_target") as Vector3) != Vector3.INF
+			and not bool(radial6.call("is_open")),
+		"fcp5-acc: warlord — A picks the aimed radial slice (Move issues, wheel closes) (leg 6)")
+	# Group recall: assign the pair to group 1 with a
+	# held A in the group wheel, then recall it.
+	cam6.set("_selected", [v1, v2])
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	set_cursor6.call(radial6.get("_center") + Vector2(0, -80))
+	cam6.call("_process", 0.016)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam6.set("_group_press_msec", Time.get_ticks_msec() - 300)
+	cam6.call("_process", 0.016)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	var groups6: Dictionary = cam6.get("_control_groups")
+	_assert((groups6.get(1, []) as Array).size() == 2
+			and (groups6.get(1, []) as Array).has(v1)
+			and (groups6.get(1, []) as Array).has(v2),
+		"fcp5-acc: warlord — a held A in the group wheel assigns the selection to group 1 (leg 6)")
+	cam6.set("_selected", [])
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, true))
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_LEFT_SHOULDER, false))
+	set_cursor6.call(radial6.get("_center") + Vector2(0, -80))
+	cam6.call("_process", 0.016)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam6.get("_selected") as Array).size() == 2
+			and (cam6.get("_selected") as Array).has(v1)
+			and (cam6.get("_selected") as Array).has(v2),
+		"fcp5-acc: warlord — an A tap on the group slice recalls group 1 (leg 6)")
+	# Build menu + placement: D-Pad Right opens, the
+	# seeded primary starts placement, A places, and
+	# a second placement cancels on B.
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_DPAD_RIGHT, true))
+	_assert(bool(rhud6.call("is_build_menu_open")),
+		"fcp5-acc: warlord — D-Pad Right (build_menu) opens the build menu (leg 6)")
+	var build_primary6 = null
+	if rhud6.has_method("_build_primary"):
+		build_primary6 = rhud6.call("_build_primary")
+	_assert(build_primary6 != null
+			and sub6.gui_get_focus_owner() == build_primary6,
+		"fcp5-acc: warlord — the build menu seeds pad focus on its primary (leg 6)")
+	if build_primary6 != null:
+		(build_primary6 as Button).pressed.emit()
+	_assert(str(cam6.get("_placing_type")) != "",
+		"fcp5-acc: warlord — activating the build button starts placement (leg 6)")
+	set_cursor6.call(cam6.call("unproject_position", Vector3(490, 0, 490)))
+	cam6.call("_process", 0.016)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(str(cam6.get("_placing_type")) == ""
+			and dstub6.construction_calls.size() == 1,
+		"fcp5-acc: warlord — A confirms the placement (construction starts through the dungeon's own seam) (leg 6)")
+	cam6.call("start_placement", "house")
+	cam6.call("_process", 0.016)
+	cam6.call("_input", joy_btn.call(JOY_BUTTON_B, true))
+	_assert(str(cam6.get("_placing_type")) == ""
+			and dstub6.construction_calls.size() == 1,
+		"fcp5-acc: warlord — B cancels a placement (no construction starts) (leg 6)")
+	# ---------- Restore.
+	set_family.call(saved_source == 1)
+	current_scene = prev_scene6
+	root.remove_child(sub6)
+	sub6.free()
+	for g in displaced6:
+		for n in displaced6[g]:
+			if is_instance_valid(n):
+				(n as Node).add_to_group(g)
+	print("[Playtest] FCP Phase 5 (pad-only acceptance pass) done.")
+
+
+## FCP Phase 5 acceptance stubs: a recording fishing
+## director (the player's _director_request target), a
+## recording vendor station, and a Deep Tree player
+## stub whose try_purchase applies the purchase the
+## way the real player's seam records it.
+class _FishingDirectorStubFCP5:
+	extends Node
+	var calls: Array = []
+
+	func request_cast(landing: Variant = null) -> void:
+		calls.append(["request_cast", landing])
+
+	func request_reel_in() -> void:
+		calls.append(["request_reel_in"])
+
+	func request_hook() -> void:
+		calls.append(["request_hook"])
+
+	func request_cancel() -> void:
+		calls.append(["request_cancel"])
+
+	func predict_cast(_peer: Variant = null,
+			_from: Variant = null,
+			_landing: Variant = null) -> void:
+		pass
+
+
+class _StationStubFCP5:
+	extends Node
+	var vendor_stock: Array = []
+	var bought: Array = []
+
+	func buy_vendor_item(item_id: String) -> void:
+		bought.append(item_id)
+
+
+class _DTPlayerStubFCP5:
+	extends Node
+	var class_id := "mage"
+	var tree_seed := 0
+	var tree_owned: Array = []
+	var tree_lifetime := {"fireball": 5000.0}
+	var family_collection := {"fire": {"signature": true}}
+	var level := 30
+	var purchases: Array = []
+
+	func _init() -> void:
+		var dt = load("res://scripts/progression/deep_tree.gd")
+		tree_seed = dt.TREE_SEED
+		tree_owned = [dt.pack_id(1, 1, 0)]
+
+	func try_purchase(id: int) -> void:
+		purchases.append(id)
+		tree_owned.append(id)

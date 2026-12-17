@@ -15,6 +15,7 @@ var _detail: Label = null
 var _confirm_btn: Button = null
 var _selected := ""
 var _panel: PanelContainer = null
+var _primary_card: Button = null
 
 const PANEL_SIZE := Vector2(1120, 620)
 
@@ -26,6 +27,47 @@ func panel_min_size() -> Vector2:
 func _ready() -> void:
 	layer = 40
 	_build()
+	_sync_menu_group()
+	_seed_focus()
+
+
+## FCP Phase 5 (G9): the shared "ui_menu_open" lifetime
+## (the warlord_pause pattern): this layer is a group
+## member exactly while it is visible, so shared
+## censuses — the player's re-capture guard and the
+## Steam adapter's menu-set context, which reads
+## membership with NO visibility check — see one
+## record. Every show/hide routes through here.
+func _sync_menu_group() -> void:
+	var want := visible
+	if want and not is_in_group("ui_menu_open"):
+		add_to_group("ui_menu_open")
+	elif not want and is_in_group("ui_menu_open"):
+		remove_from_group("ui_menu_open")
+
+
+## FCP Phase 5 (G9): pad focus seeding, the house
+## FocusChain pattern — chain the cards + Confirm and
+## seed the primary: the first civ card, which is the
+## default selection (select_civ(ALL_CIV_IDS[0]) at
+## build). There is deliberately NO back-out here:
+## this surface has no cancel on any device (no Esc
+## handler, no Back button), so B stays a no-op —
+## parity, not a gap.
+func _seed_focus() -> void:
+	if visible and _panel != null:
+		FocusChain.apply(_panel, _primary_card)
+
+
+func show_surface() -> void:
+	visible = true
+	_sync_menu_group()
+	_seed_focus()
+
+
+func hide_surface() -> void:
+	visible = false
+	_sync_menu_group()
 
 
 func _build() -> void:
@@ -69,6 +111,7 @@ func _build() -> void:
 		btn.pressed.connect(select_civ.bind(civ_id))
 		row.add_child(btn)
 		_cards[civ_id] = btn
+	_primary_card = _cards[CivData.ALL_CIV_IDS[0]]
 	_detail = Label.new()
 	_detail.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_detail.custom_minimum_size = Vector2(1080, 190)
@@ -101,7 +144,7 @@ func _on_confirm() -> void:
 	if _selected == "":
 		return
 	civ_picked.emit(_selected)
-	visible = false
+	hide_surface()
 
 
 ## The detailed breakdown for one civ (bonuses, unique unit,
