@@ -124,6 +124,14 @@ func _process(delta: float) -> void:
 	_refresh_pad_cursor()
 	if not active:
 		return
+	# Jesse 2026-12-17: while a menu surface owns the
+	# screen (the _menu_open census), every poll below is
+	# inert — no keyboard/stick/edge pan, no cursor
+	# integration. The reticle refresh above still runs:
+	# the cursor freezes where it was, rendered, rather
+	# than vanishing behind the menu.
+	if _menu_open():
+		return
 	# WASD pan. Fix-all-12 item #5: PHYSICAL key positions, the
 	# InputMap gameplay convention — is_key_pressed follows key
 	# LABELS, so on a non-QWERTY layout the pan keys sat on
@@ -219,6 +227,24 @@ func _process(delta: float) -> void:
 
 func _input(event: InputEvent) -> void:
 	if _manager == null:
+		return
+	# Jesse 2026-12-17: while a menu surface owns the
+	# screen (the _menu_open census), no camera leg fires
+	# — no view toggle, no build menu, no selection,
+	# order or zoom behind the Match Menu. In-flight pad
+	# gestures and drags are dropped (the toggle()
+	# doctrine: a state change voids a drag in flight, or
+	# its release would land on the other side of it).
+	# The menu's own verbs never route through here — its
+	# layer reads _unhandled_input and GUI focus — so its
+	# operation is untouched. The gate is NOT the tree
+	# pause: the menu itself must stay live.
+	if _menu_open():
+		_reset_pad_gestures()
+		_pad_drag_start = Vector2.INF
+		_drag_start = Vector2.INF
+		if _drag_box != null:
+			_drag_box.visible = false
 		return
 	# FCP Phase 1 (F7): the view toggle reads the command_view
 	# ACTION (Tab on keyboard, R3 on pad) instead of the raw
@@ -553,6 +579,22 @@ func _apply_zoom_step(step: float) -> void:
 ## over again where the cursor left off.
 func _pad_family() -> bool:
 	return InputSource.is_pad()
+
+
+## Jesse 2026-12-17: a menu surface owns the screen
+## while it is up — the Match Menu above all (his
+## report: the map panned behind the open menu). The
+## census is the shared "ui_menu_open" group, the
+## fishing controller's _polls_gated precedent: the
+## Warlord pause layer is a member for exactly its
+## open lifetime, vote banner included (as are the civ
+## select, the train chart and the door/transfer
+## panels). A live read on every poll and event, never
+## a latched flag — Resume/close vacates the group and
+## the camera is live again at once.
+func _menu_open() -> bool:
+	return not get_tree().get_nodes_in_group(
+		"ui_menu_open").is_empty()
 
 
 ## The pad cursor's screen position, seeding at the

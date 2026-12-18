@@ -376,6 +376,7 @@ func _run() -> void:
 	_test_fcp_topdown_completion()
 	_test_fcp_census_closure()
 	_test_fcp_pad_acceptance()
+	_test_warlord_menu_pan_gate()
 	_print_results()
 	quit()
 
@@ -53092,6 +53093,369 @@ func _test_fcp_pad_acceptance() -> void:
 			if is_instance_valid(n):
 				(n as Node).add_to_group(g)
 	print("[Playtest] FCP Phase 5 (pad-only acceptance pass) done.")
+
+
+## Jesse 2026-12-17 (his PC, tip 16ac14fe): the Warlord
+## Match Menu did not stop the top-down map panning — the
+## camera's _process polls (WASD / stick / edge scroll /
+## pad cursor) and its _input legs (zoom flicks + wheel,
+## selection, orders, view toggle) ran with no menu-open
+## gate at all, so the map moved behind the open menu.
+## The fix gates both sites on the shared "ui_menu_open"
+## census (the fishing controller's _polls_gated
+## precedent): the Warlord pause layer is a member for
+## exactly its open lifetime. Venue: the FCP3 SubViewport
+## rig for the camera (handler/poll-level drives — the
+## site's own _process and _input), the CM1 root-viewport
+## fixture for the real pause layer (its own
+## _unhandled_input drives the open; push_input drives
+## the Resume activation). The WASD poll reads REAL
+## physical key state, so its drives go through
+## Input.parse_input_event (the #144 precedent) — state
+## only; the poll itself is called directly.
+func _test_warlord_menu_pan_gate() -> void:
+	print("[Playtest] Warlord Match Menu camera gate (Jesse 2026-12-17)...")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	var set_family := func(pad: bool) -> void:
+		IS.call("set_source", 1 if pad else 0)
+	# ---------- Source pin: the gate reads the census.
+	var cam_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/rts_camera.gd")
+	_assert(cam_src.contains("func _menu_open()")
+			and cam_src.contains("get_nodes_in_group(")
+			and cam_src.contains("\"ui_menu_open\""),
+		"menupan: the camera's gate reads the shared ui_menu_open census [source pin]")
+	# ---------- Fixture: the FCP3 SubViewport rig + the
+	# real pause layer over the CM1 stub controller.
+	var displaced: Dictionary = {}
+	for g in ["dungeon", "rts_manager", "rts_camera", "rts_units",
+			"rts_buildings", "players", "rts_resources", "ui_menu_open"]:
+		displaced[g] = []
+		for n in get_nodes_in_group(g):
+			displaced[g].append(n)
+			n.remove_from_group(g)
+	_assert(get_nodes_in_group("ui_menu_open").is_empty(),
+		"menupan: the menu census starts empty (rig premise)")
+	var prev_scene = current_scene
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var CamScript: GDScript = load("res://scripts/rts/rts_camera.gd")
+	var sub := SubViewport.new()
+	sub.size = Vector2i(400, 300)
+	sub.own_world_3d = true
+	sub.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(sub)
+	var holder := Node3D.new()
+	holder.name = "MenuPanHolder"
+	sub.add_child(holder)
+	current_scene = holder
+	var mgr: Node = MgrScript.new()
+	holder.add_child(mgr)
+	var dstub := _DungeonStub180.new()
+	holder.add_child(dstub)
+	dstub.add_to_group("dungeon")
+	var stub_rts := Node3D.new()
+	stub_rts.name = "RTS"
+	dstub.add_child(stub_rts)
+	var stub_hud := Node.new()
+	stub_hud.name = "RTSHUD"
+	dstub.add_child(stub_hud)
+	var mk_unit := func(id: int, utype: String, pos: Vector3) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % id
+		holder.add_child(u)
+		u.call("setup", 0, utype, null)
+		u.set("unit_id", id)
+		u.add_to_group("rts_units")
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var v1 = mk_unit.call(971, "villager", Vector3(460, 0, 460))
+	var cam = CamScript.new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.position = Vector3(460, 40, 460)
+	cam.rotation = Vector3(-PI / 2, 0, 0)
+	cam.set("active", true)
+	# The pause layer lives in the root viewport (the CM1
+	# fixture): group census is tree-global, so the camera
+	# in its SubViewport reads the same record.
+	var pholder := Node.new()
+	root.add_child(pholder)
+	var pstub := _FakeWarlordControllerCM1.new()
+	pholder.add_child(pstub)
+	var layer = load("res://scripts/rts/warlord_pause.gd").new()
+	pholder.add_child(layer)
+	layer.setup(pstub)
+	var resume_btn: Button = layer.get("_resume_btn")
+	# ---------- Event + state helpers.
+	var joy_btn := func(idx: int, pressed: bool) -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		return e
+	var trig := func(axis: int, val: float) -> InputEventJoypadMotion:
+		var e := InputEventJoypadMotion.new()
+		e.axis = axis
+		e.axis_value = val
+		return e
+	var mbtn := func(idx: int, pressed: bool, pos: Vector2) -> InputEventMouseButton:
+		var e := InputEventMouseButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		e.position = pos
+		e.global_position = pos
+		return e
+	var mmot := func(pos: Vector2) -> InputEventMouseMotion:
+		var e := InputEventMouseMotion.new()
+		e.position = pos
+		e.global_position = pos
+		return e
+	var key_ev := func(pk: int, pressed: bool) -> InputEventKey:
+		var e := InputEventKey.new()
+		e.physical_keycode = pk
+		e.pressed = pressed
+		return e
+	var set_key := func(pk: int, pressed: bool) -> void:
+		Input.parse_input_event(key_ev.call(pk, pressed))
+		Input.flush_buffered_events()
+	var action_ev := func(a: String) -> InputEventAction:
+		var e := InputEventAction.new()
+		e.action = a
+		e.pressed = true
+		return e
+	var release_axes := func() -> void:
+		for a in ["look_left", "look_right", "look_up", "look_down",
+				"move_left", "move_right", "move_forward", "move_back"]:
+			Input.action_release(a)
+	var reset_cooldown := func() -> void:
+		cam.set("_pad_zoom_ready_msec", 0)
+	# Screen points are derived FRESH at each use: the
+	# control legs pan the camera, and a point captured
+	# earlier would aim at wherever the ground has moved
+	# to (the probe that found this read a 2.0 m miss —
+	# exactly _select_single's strict pick radius).
+	var at_v1 := func() -> Vector2:
+		return cam.call("unproject_position", v1.global_position)
+	var at_far := func() -> Vector2:
+		return cam.call("unproject_position", Vector3(450, 0, 450))
+	# Park the sub-viewport mouse mid-screen: edge scroll
+	# reads it, and a corner rest position would leak into
+	# the WASD legs' measures.
+	sub.push_input(mmot.call(Vector2(200, 150)))
+	# ---------- Controls (menu closed): every leg moves.
+	set_family.call(false)
+	var snap: Vector3 = cam.position
+	set_key.call(KEY_W, true)
+	cam.call("_process", 0.1)
+	set_key.call(KEY_W, false)
+	_assert(absf(cam.position.z - (snap.z - 2.0)) < 0.05
+			and absf(cam.position.x - snap.x) < 0.05,
+		"menupan: control — the WASD poll pans with the menu closed")
+	set_family.call(true)
+	snap = cam.position
+	Input.action_press("move_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(absf(cam.position.x - (snap.x + 2.0)) < 0.05,
+		"menupan: control — the left-stick poll pans with the menu closed")
+	set_family.call(false)
+	snap = cam.position
+	sub.push_input(mmot.call(Vector2(2, 150)))
+	cam.call("_process", 0.1)
+	_assert(absf(cam.position.x - (snap.x - 2.0)) < 0.05,
+		"menupan: control — edge scroll pans with the menu closed")
+	sub.push_input(mmot.call(Vector2(200, 150)))
+	set_family.call(true)
+	if cam.has_method("_pad_cursor_pos"):
+		cam.call("_pad_cursor_pos")
+	var cur0: Vector2 = cam.get("_pad_cursor")
+	Input.action_press("look_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(absf((cam.get("_pad_cursor") as Vector2).x - (cur0.x + 62.0)) < 2.0,
+		"menupan: control — the right stick moves the pad cursor with the menu closed")
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_WHEEL_UP, true, Vector2(200, 150)))
+	_assert(absf(float(cam.get("_zoom")) - 35.0) < 0.01
+			and absf(cam.position.y - 35.0) < 0.05,
+		"menupan: control — the mouse wheel zooms with the menu closed")
+	reset_cooldown.call()
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_LEFT, 1.0))
+	_assert(absf(float(cam.get("_zoom")) - 40.0) < 0.01,
+		"menupan: control — the LT flick zooms back out with the menu closed")
+	cam.set("_pad_cursor", at_v1.call())
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array) == [v1],
+		"menupan: control — an A tap selects with the menu closed")
+	cam.call("_input", key_ev.call(KEY_F, true))
+	_assert(cam.get("_radial") != null
+			and bool((cam.get("_radial") as Control).call("is_open")),
+		"menupan: control — F opens the orders radial with the menu closed")
+	cam.call("_input", key_ev.call(KEY_ESCAPE, true))
+	_assert(not bool((cam.get("_radial") as Control).call("is_open")),
+		"menupan: control — Esc dismisses the radial with the menu closed")
+	cam.call("_clear_selection")
+	cam.call("_input", action_ev.call("command_view"))
+	_assert(not bool(cam.get("active")),
+		"menupan: control — command_view toggles the view with the menu closed")
+	cam.call("_input", action_ev.call("command_view"))
+	_assert(bool(cam.get("active")),
+		"menupan: control — command_view toggles back with the menu closed")
+	# ---------- Open the real menu through its own verb.
+	layer._unhandled_input(action_ev.call("pause"))
+	_assert(bool(layer.get("_menu_open")),
+		"menupan: the pause action opens the Match Menu")
+	_assert(not get_nodes_in_group("ui_menu_open").is_empty(),
+		"menupan: the open menu is in the ui_menu_open census")
+	_assert(root.gui_get_focus_owner() == resume_btn,
+		"menupan: opening seeds focus to Resume (the gate's premise state)")
+	# ---------- Inert legs (menu open): nothing moves.
+	snap = cam.position
+	set_family.call(false)
+	set_key.call(KEY_W, true)
+	cam.call("_process", 0.1)
+	set_key.call(KEY_W, false)
+	_assert(cam.position == snap,
+		"menupan: the WASD poll is inert behind the open Match Menu (Jesse's report)")
+	set_family.call(true)
+	Input.action_press("move_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(cam.position == snap,
+		"menupan: the left-stick poll is inert behind the open Match Menu")
+	set_family.call(false)
+	sub.push_input(mmot.call(Vector2(2, 150)))
+	cam.call("_process", 0.1)
+	_assert(cam.position == snap,
+		"menupan: edge scroll is inert behind the open Match Menu")
+	sub.push_input(mmot.call(Vector2(200, 150)))
+	set_family.call(true)
+	var panel = cam.get("_pad_cursor_panel")
+	var panel_pos: Vector2 = (panel as Control).position
+	cur0 = cam.get("_pad_cursor")
+	Input.action_press("look_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(cam.get("_pad_cursor") == cur0,
+		"menupan: the pad cursor is frozen behind the open Match Menu")
+	_assert(bool((panel as Control).visible)
+			and (panel as Control).position == panel_pos,
+		"menupan: the cursor reticle stays rendered at its frozen position behind the menu")
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_WHEEL_UP, true, Vector2(200, 150)))
+	_assert(absf(float(cam.get("_zoom")) - 40.0) < 0.01
+			and absf(cam.position.y - 40.0) < 0.05,
+		"menupan: the mouse wheel is inert behind the open Match Menu")
+	reset_cooldown.call()
+	cam.call("_input", trig.call(JOY_AXIS_TRIGGER_RIGHT, 1.0))
+	_assert(absf(float(cam.get("_zoom")) - 40.0) < 0.01,
+		"menupan: the RT zoom flick is inert behind the open Match Menu")
+	cam.set("_pad_cursor", at_v1.call())
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array).is_empty(),
+		"menupan: an A tap selects nothing behind the open Match Menu")
+	_assert(cam.get("_pad_drag_start") == Vector2.INF,
+		"menupan: an A press arms no drag behind the open Match Menu")
+	cam.call("_clear_selection")
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_LEFT, true, at_v1.call()))
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_LEFT, false, at_v1.call()))
+	_assert((cam.get("_selected") as Array).is_empty(),
+		"menupan: a left click selects nothing behind the open Match Menu")
+	cam.call("_select_single", at_v1.call(), false)
+	v1.set("_move_target", Vector3.INF)
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_RIGHT, true, at_far.call()))
+	_assert(v1.get("_move_target") == Vector3.INF,
+		"menupan: a right click issues no order behind the open Match Menu")
+	v1.set("_move_target", Vector3.INF)
+	cam.call("_input", key_ev.call(KEY_F, true))
+	_assert(not bool((cam.get("_radial") as Control).call("is_open")),
+		"menupan: F opens no radial behind the open Match Menu")
+	cam.call("_input", key_ev.call(KEY_ESCAPE, true))
+	cam.call("_clear_selection")
+	cam.call("_input", action_ev.call("command_view"))
+	_assert(bool(cam.get("active")),
+		"menupan: command_view does not toggle the view behind the open Match Menu")
+	if not bool(cam.get("active")):
+		cam.call("_input", action_ev.call("command_view"))
+	# ---------- Menu navigation with the gate in place.
+	var FC: GDScript = load("res://scripts/ui/focus_chain.gd")
+	var chain: Array = FC.collect(layer.get("_menu"))
+	_assert(chain.size() >= 4,
+		"menupan: the menu focus chain is intact with the gate in place")
+	var nxt_path: NodePath = resume_btn.focus_neighbor_bottom
+	var nxt: Control = resume_btn.get_node(nxt_path) as Control
+	nxt.grab_focus()
+	_assert(nxt != resume_btn
+			and root.gui_get_focus_owner() == nxt,
+		"menupan: focus traversal moves off Resume with the gate in place")
+	resume_btn.grab_focus()
+	for pr in [true, false]:
+		var ev := InputEventAction.new()
+		ev.action = "ui_accept"
+		ev.pressed = pr
+		ev.strength = 1.0 if pr else 0.0
+		root.push_input(ev)
+	if bool(layer.get("_menu_open")):
+		# Full-suite tree only: a leaked fixture can eat
+		# the first viewport accept pair (the CM1 finding).
+		# One bounded re-drive; a dead button fails both.
+		for pr in [true, false]:
+			var ev := InputEventAction.new()
+			ev.action = "ui_accept"
+			ev.pressed = pr
+			ev.strength = 1.0 if pr else 0.0
+			root.push_input(ev)
+	_assert(not bool(layer.get("_menu_open")),
+		"menupan: activating Resume closes the menu with the gate in place")
+	_assert(get_nodes_in_group("ui_menu_open").is_empty(),
+		"menupan: closing vacates the census (the gate is a live read, not a latch)")
+	# ---------- Restore (menu closed): every leg live.
+	set_family.call(false)
+	snap = cam.position
+	set_key.call(KEY_W, true)
+	cam.call("_process", 0.1)
+	set_key.call(KEY_W, false)
+	_assert(absf(cam.position.z - (snap.z - 2.0)) < 0.05,
+		"menupan: restore — the WASD poll pans again after Resume")
+	set_family.call(true)
+	snap = cam.position
+	Input.action_press("move_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(absf(cam.position.x - (snap.x + 2.0)) < 0.05,
+		"menupan: restore — the left-stick poll pans again after Resume")
+	cam.call("_input", mbtn.call(MOUSE_BUTTON_WHEEL_UP, true, Vector2(200, 150)))
+	_assert(absf(float(cam.get("_zoom")) - 35.0) < 0.01,
+		"menupan: restore — the mouse wheel zooms again after Resume")
+	cur0 = cam.get("_pad_cursor")
+	Input.action_press("look_right", 1.0)
+	cam.call("_process", 0.1)
+	release_axes.call()
+	_assert(absf((cam.get("_pad_cursor") as Vector2).x - (cur0.x + 62.0)) < 2.0,
+		"menupan: restore — the pad cursor moves again after Resume")
+	cam.set("_pad_cursor", at_v1.call())
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert((cam.get("_selected") as Array) == [v1],
+		"menupan: restore — an A tap selects again after Resume")
+	# ---------- Teardown.
+	release_axes.call()
+	set_family.call(saved_source == 1)
+	root.gui_release_focus()
+	if bool(layer.get("_menu_open")):
+		layer.hide_menu()
+	root.remove_child(pholder)
+	pholder.free()
+	current_scene = prev_scene
+	root.remove_child(sub)
+	sub.free()
+	for g in displaced:
+		for n in displaced[g]:
+			if is_instance_valid(n):
+				(n as Node).add_to_group(g)
+	print("[Playtest] Warlord Match Menu camera gate (Jesse 2026-12-17) done.")
 
 
 ## FCP Phase 5 acceptance stubs: a recording fishing
