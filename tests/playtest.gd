@@ -375,6 +375,7 @@ func _run() -> void:
 	_test_fcp_topdown_pad()
 	_test_fcp_topdown_completion()
 	_test_fcp_census_closure()
+	_test_paddrag_fixes()
 	_test_fcp_pad_acceptance()
 	_test_warlord_menu_pan_gate()
 	_print_results()
@@ -51074,6 +51075,278 @@ func _test_fcp_ability_wheel() -> void:
 ## is read via get()/has_method() so the section fails as
 ## designed asserts (never aborts) against the unmodified
 ## tree.
+## Jesse 2026-12-18, real-pad feel test at fc161644 — two
+## defects on the FCP Phase 3 pad surface:
+## (1) Drag-select "does not work" on a controller: the
+## shipped focus gate was BLANKET — while any UI control
+## held focus, every pad commanding verb yielded. The
+## train panel opens on any building selection and keeps
+## its seeded focus, so after one building tap the pad
+## player's hold+move+release on the field never armed a
+## drag (the mouse, whose #180 guard is spatial, dragged
+## freely beside the same panel). The gate is now the
+## spatial #180 form (_pad_ui_owned): a focus owner owns
+## pad presses only while the pad cursor is over its
+## panel. The drag legs below drive the pad-shaped
+## sequence itself — A press, right-stick cursor travel
+## through the real _process integration, A release —
+## with the panel open and focus seeded.
+## (2) The pointer pick was too loose: _select_single
+## tried buildings FIRST with a 3.5 m radius, so a tap on
+## a villager standing 3.0 m from the town hall (the
+## spawn-cluster distance) selected the town hall, and
+## the 2.0 m unit radius grabbed units well off the
+## cursor. The pick is now the nearest candidate across
+## both classes, each in a tightened tolerance (units
+## 2.0 -> 1.0 m, buildings 3.5 -> 2.5 m), shared by the
+## mouse and pad release paths (both call _select_single).
+func _test_paddrag_fixes() -> void:
+	print("[Playtest] Pad drag + pick precision (Jesse feel-test fix)...")
+	var IS = root.get_node("InputSource")
+	var saved_source: int = 1 if bool(IS.call("is_pad")) else 0
+	var set_family := func(pad: bool) -> void:
+		IS.call("set_source", 1 if pad else 0)
+	# ---------- Source pin (new surface; guarded census
+	# on the unmodified tree reads it as a designed fail).
+	var cam_src := FileAccess.get_file_as_string(
+		"res://scripts/rts/rts_camera.gd")
+	_assert(cam_src.contains("func _pad_ui_owned"),
+		"paddrag: the camera gates pad verbs through the spatial _pad_ui_owned census [source pin]")
+	# ---------- Fixture (the FCP4 rig shape: real RTSHUD,
+	# real manager, real buildings/units, SubViewport).
+	var displaced: Dictionary = {}
+	for g in ["dungeon", "rts_manager", "rts_camera", "rts_units",
+			"rts_buildings", "players", "rts_resources"]:
+		displaced[g] = []
+		for n in get_nodes_in_group(g):
+			displaced[g].append(n)
+			n.remove_from_group(g)
+	var prev_scene = current_scene
+	var UnitScript: GDScript = load("res://scripts/rts/unit.gd")
+	var MgrScript: GDScript = load("res://scripts/rts/rts_manager.gd")
+	var CamScript: GDScript = load("res://scripts/rts/rts_camera.gd")
+	var sub := SubViewport.new()
+	sub.size = Vector2i(400, 300)
+	sub.own_world_3d = true
+	sub.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(sub)
+	var holder := Node3D.new()
+	holder.name = "PadDragHolder"
+	sub.add_child(holder)
+	current_scene = holder
+	var mgr: Node = MgrScript.new()
+	holder.add_child(mgr)
+	mgr.set("spatial_hash", null)
+	mgr.set("factions", {0: {"resources": {"wood": 99999,
+		"food": 99999, "gold": 99999, "stone": 99999}, "age": 2,
+		"civ": null, "alive": true}})
+	mgr.set("faction_peers", {0: -1})
+	var dstub := _DungeonStub180.new()
+	holder.add_child(dstub)
+	dstub.add_to_group("dungeon")
+	var stub_rts := Node3D.new()
+	stub_rts.name = "RTS"
+	dstub.add_child(stub_rts)
+	var rhud = load("res://scripts/rts/rts_hud.gd").new()
+	rhud.name = "RTSHUD"
+	dstub.add_child(rhud)
+	rhud.set("_manager", mgr)
+	rhud.set("_faction_id", 0)
+	rhud.visible = true
+	var mk_unit := func(id: int, utype: String, pos: Vector3) -> Node3D:
+		var u = UnitScript.new()
+		u.name = "RTSUnit_%d" % id
+		holder.add_child(u)
+		u.call("setup", 0, utype, null)
+		u.set("unit_id", id)
+		u.add_to_group("rts_units")
+		u.global_position = pos
+		u.set_physics_process(false)
+		return u
+	var mk_bld := func(bname: String, btype: String, pos: Vector3) -> Node3D:
+		var b = load("res://scripts/rts/building.gd").new()
+		b.name = bname
+		holder.add_child(b)
+		b.setup(0, btype, load("res://scripts/rts/civ_data.gd").new())
+		b.global_position = pos
+		b.set("rts_manager", mgr)
+		b.set_process(false)
+		return b
+	# Pick geometry: the town hall, a villager at the
+	# spawn-cluster distance (3.0 m — inside the shipped
+	# 3.5 m building radius), and a close unit pair.
+	var th = mk_bld.call("RTSBuilding_PD_TH", "town_hall", Vector3(460, 0, 460))
+	var va = mk_unit.call(981, "villager", Vector3(463, 0, 460))
+	var vb = mk_unit.call(982, "villager", Vector3(470, 0, 460))
+	var vc = mk_unit.call(983, "villager", Vector3(470.8, 0, 460))
+	var cam = CamScript.new()
+	holder.add_child(cam)
+	cam.call("setup", mgr, 0)
+	cam.position = Vector3(460, 40, 460)
+	cam.rotation = Vector3(-PI / 2, 0, 0)
+	cam.set("active", true)
+	var premise: Vector3 = cam.call("_screen_to_ground",
+		cam.call("unproject_position", va.global_position))
+	_assert(premise.distance_to(va.global_position) < 0.5,
+		"paddrag: rig premise — the camera's projection round-trips in the fixture viewport")
+	var joy_btn := func(idx: int, pressed: bool) -> InputEventJoypadButton:
+		var e := InputEventJoypadButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		return e
+	var mbtn := func(idx: int, pressed: bool, pos: Vector2) -> InputEventMouseButton:
+		var e := InputEventMouseButton.new()
+		e.button_index = idx
+		e.pressed = pressed
+		e.position = pos
+		e.global_position = pos
+		return e
+	var sp := func(wp: Vector3) -> Vector2:
+		return cam.call("unproject_position", wp)
+	var release_axes := func() -> void:
+		for a in ["look_left", "look_right", "look_up", "look_down"]:
+			Input.action_release(a)
+	# The pad-shaped tap: cursor placed, A press + release
+	# through the camera's own _input. Every tap starts
+	# from a clean panel/focus state (the pick is the
+	# subject here; the panel interaction is below).
+	var pad_tap := func(wp: Vector3) -> void:
+		rhud.call("hide_train_menu")
+		cam.call("_clear_selection")
+		cam.set("_pad_cursor", sp.call(wp))
+		cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+		cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	var mouse_tap := func(wp: Vector3) -> void:
+		rhud.call("hide_train_menu")
+		cam.call("_clear_selection")
+		var p: Vector2 = sp.call(wp)
+		cam.call("_input", mbtn.call(MOUSE_BUTTON_LEFT, true, p))
+		cam.call("_input", mbtn.call(MOUSE_BUTTON_LEFT, false, p))
+	var sel := func() -> Array:
+		return cam.get("_selected")
+	set_family.call(true)
+	# ---------- (a) The pick: nearest across classes,
+	# tightened tolerances (defect 2).
+	pad_tap.call(Vector3(463, 0, 460))
+	_assert(sel.call() == [va],
+		"paddrag: a tap ON the villager 3.0 m from the town hall picks the villager, not the hall (nearest wins over building priority)")
+	pad_tap.call(Vector3(460, 0, 460))
+	_assert(sel.call() == [th],
+		"paddrag: a tap on the town hall's own point still picks the hall (control)")
+	pad_tap.call(Vector3(457.6, 0, 460))
+	_assert(sel.call() == [th],
+		"paddrag: a tap 2.4 m from the hall's centre picks it (inside the tightened 2.5 m building tolerance)")
+	pad_tap.call(Vector3(457.1, 0, 460))
+	_assert(sel.call().is_empty(),
+		"paddrag: a tap 2.9 m from the hall's centre picks nothing (outside 2.5 m; the shipped 3.5 m grabbed it)")
+	pad_tap.call(Vector3(468.5, 0, 460))
+	_assert(sel.call().is_empty(),
+		"paddrag: a tap 1.5 m from a villager picks nothing (outside the tightened 1.0 m unit tolerance; the shipped 2.0 m grabbed it)")
+	pad_tap.call(Vector3(469.4, 0, 460))
+	_assert(sel.call() == [vb],
+		"paddrag: a tap 0.6 m from a villager picks it (inside 1.0 m, control)")
+	pad_tap.call(Vector3(470.3, 0, 460))
+	_assert(sel.call() == [vb],
+		"paddrag: between two close villagers the nearer one is picked (0.3 m beats 0.5 m)")
+	mouse_tap.call(Vector3(463, 0, 460))
+	_assert(sel.call() == [va],
+		"paddrag: mouse parity — the same point by mouse picks the villager too (shared _select_single)")
+	mouse_tap.call(Vector3(457.1, 0, 460))
+	_assert(sel.call().is_empty(),
+		"paddrag: mouse parity — the 2.9 m hall tap by mouse also picks nothing")
+	# ---------- (b) The drag with the train panel open
+	# (defect 1): focus seeded, cursor driven by the
+	# right stick through the real _process integration
+	# BETWEEN the press and the release.
+	cam.call("_clear_selection")
+	rhud.call("show_train_menu", th)
+	var tpanel := rhud.get("_train_panel") as Control
+	_assert(tpanel.visible and sub.gui_get_focus_owner() != null
+			and tpanel.is_ancestor_of(sub.gui_get_focus_owner()),
+		"paddrag: premise — the train panel is open with pad focus seeded inside it")
+	# Stage the panel's frame on the viewport's bottom
+	# strip (its pinned production geometry; the pin
+	# pass is deferred and never fires mid-section).
+	tpanel.position = Vector2(0, 220)
+	tpanel.size = Vector2(400, 80)
+	var panel_rect := tpanel.get_global_rect()
+	var stick_drive := func(target: Vector2) -> void:
+		var steps := 0
+		while steps < 500:
+			var cur: Vector2 = cam.call("_pad_cursor_pos")
+			var d: Vector2 = target - cur
+			if absf(d.x) < 3.0 and absf(d.y) < 3.0:
+				break
+			if absf(d.x) >= 3.0:
+				Input.action_press(
+					"look_right" if d.x > 0 else "look_left", 1.0)
+			if absf(d.y) >= 3.0:
+				Input.action_press(
+					"look_down" if d.y > 0 else "look_up", 1.0)
+			cam.call("_process", 0.005)
+			release_axes.call()
+			steps += 1
+	var box_from: Vector2 = sp.call(Vector3(467.5, 0, 457.5))
+	var box_to: Vector2 = sp.call(Vector3(473, 0, 462.5))
+	_assert(not panel_rect.has_point(box_from)
+			and not panel_rect.has_point(box_to),
+		"paddrag: premise — the drag rect sits on the field, clear of the panel's frame")
+	stick_drive.call(box_from)
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	_assert(cam.get("_pad_drag_start") != Vector2.INF,
+		"paddrag: with the train panel open, an A press on the FIELD still arms the drag (the shipped blanket focus gate stranded it)")
+	stick_drive.call(box_to)
+	_assert(bool((cam.get("_drag_box") as Control).visible),
+		"paddrag: holding A and travelling the stick draws the selection box (panel still open)")
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert(sel.call().size() == 2 and sel.call().has(vb)
+			and sel.call().has(vc) and not sel.call().has(va)
+			and not sel.call().has(th),
+		"paddrag: releasing A applies the box — the boxed villagers are selected, exactly the mouse drag's set over the same ground")
+	# The panel keeps its own rect: a tap over the panel
+	# still belongs to the panel (the spatial #180 form).
+	cam.call("_clear_selection")
+	rhud.call("show_train_menu", th)
+	cam.set("_pad_cursor", panel_rect.get_center())
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert(sel.call().is_empty()
+			and cam.get("_pad_drag_start") == Vector2.INF,
+		"paddrag: a tap with the cursor OVER the panel still belongs to the panel (no camera select, no drag armed)")
+	# A field tap with the panel open selects (the drag's
+	# zero-travel case), and the unit selection closes
+	# the panel + releases its focus as shipped.
+	cam.set("_pad_cursor", sp.call(Vector3(463, 0, 460)))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
+	_assert(sel.call() == [va] and sub.gui_get_focus_owner() == null,
+		"paddrag: a field tap with the panel open picks the villager; the panel closes and focus releases (shipped selection flow)")
+	# Orders too: X on the field issues with the panel
+	# open (the mouse right-click was never focus-gated).
+	rhud.call("show_train_menu", th)
+	cam.set("_selected", [vb])
+	vb.set("_move_target", Vector3.INF)
+	var gp := Vector3(476, 0, 466)
+	cam.set("_pad_cursor", sp.call(gp))
+	cam.call("_input", joy_btn.call(JOY_BUTTON_X, true))
+	_assert((vb.get("_move_target") as Vector3) != Vector3.INF
+			and (vb.get("_move_target") as Vector3).distance_to(
+				cam.call("_screen_to_ground", sp.call(gp))) < 1.5,
+		"paddrag: X on the field orders the move with the panel open (focus no longer strands the order verb)")
+	rhud.call("hide_train_menu")
+	# ---------- Restore.
+	release_axes.call()
+	set_family.call(saved_source == 1)
+	current_scene = prev_scene
+	root.remove_child(sub)
+	sub.free()
+	for g in displaced:
+		for n in displaced[g]:
+			if is_instance_valid(n):
+				(n as Node).add_to_group(g)
+	print("[Playtest] Pad drag + pick precision (Jesse feel-test fix) done.")
+
+
 func _test_fcp_topdown_pad() -> void:
 	print("[Playtest] FCP Phase 3 (top-down pad commanding)...")
 	var IS = root.get_node("InputSource")
@@ -52060,11 +52333,21 @@ func _test_fcp_topdown_completion() -> void:
 			and train_btns.values().has(sub.gui_get_focus_owner()),
 		"fcp4: the train panel seeds focus on a train button when it opens on pad")
 	cam.set("_selected", [s1])
-	set_cursor.call(p_v1)
+	# Jesse 2026-12-18 (paddrag fix): the focus gate is
+	# spatial now (_pad_ui_owned) — the panel owns the
+	# pad only while the cursor is over the panel. Stage
+	# the panel's frame explicitly (its pin pass is
+	# deferred and never fires mid-section) and tap with
+	# the cursor over it. The field case is pinned by
+	# _test_paddrag_fixes.
+	var tpanel4 := rhud.get("_train_panel") as Control
+	tpanel4.position = Vector2(0, 220)
+	tpanel4.size = Vector2(400, 80)
+	set_cursor.call(tpanel4.get_global_rect().get_center())
 	cam.call("_input", joy_btn.call(JOY_BUTTON_A, true))
 	cam.call("_input", joy_btn.call(JOY_BUTTON_A, false))
 	_assert((cam.get("_selected") as Array) == [s1],
-		"fcp4: while the train panel owns focus, the camera's A does not select (the panel owns the pad)")
+		"fcp4: with the cursor over the train panel, the camera's A does not select (the panel owns the pad there)")
 	rhud.call("_toggle_queue_popup")
 	_assert(bool((rhud.get("_queue_popup") as Control).visible),
 		"fcp4: the queue popup opens over the train panel (setup for the close-priority leg)")

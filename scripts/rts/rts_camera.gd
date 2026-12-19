@@ -336,11 +336,13 @@ func _input(event: InputEvent) -> void:
 	# ui_cancel, interact -> X, the attack trigger axes for
 	# zoom), and keyboard events can never enter this block:
 	# keyboard behaviour is untouched. Two standing guards:
-	# while a UI control holds focus, pad buttons belong to
-	# the UI (the focus form of the #180 doctrine above);
-	# while the radial is open, its pad verbs belong to
-	# Phase 4, so the core verbs stay out of its way.
-	var focus_owned := get_viewport().gui_get_focus_owner() != null
+	# while the pad cursor is over the focus owner's
+	# panel, pad buttons belong to the UI (the spatial
+	# focus form of the #180 doctrine above —
+	# _pad_ui_owned); while the radial is open, its pad
+	# verbs belong to Phase 4, so the core verbs stay out
+	# of its way.
+	var focus_owned := _pad_ui_owned()
 	var radial_open := _radial != null and _radial.is_open()
 	if event is InputEventJoypadMotion:
 		# F5: LT/RT flicks step the zoom ladder — the Deep
@@ -387,8 +389,16 @@ func _input(event: InputEvent) -> void:
 				# Select: the press arms a possible drag
 				# at the cursor; the release decides
 				# click vs box by travel, exactly like
-				# the mouse below.
+				# the mouse below. The handled mark
+				# claims the press (Jesse 2026-12-18):
+				# with the spatial gate, a panel can hold
+				# focus while the cursor is on the field,
+				# and an unclaimed press would ALSO
+				# activate the focused button in the GUI
+				# stage — a field drag must not train a
+				# unit on the side.
 				_pad_drag_start = _pad_cursor_pos()
+				get_viewport().set_input_as_handled()
 			elif event.is_action_pressed("interact"):
 				# Order: the right-click handler, at the
 				# cursor.
@@ -402,6 +412,12 @@ func _input(event: InputEvent) -> void:
 			_drag_box.visible = false
 			if not focus_owned and not radial_open \
 					and _placing_type == "":
+				# The release is the camera's too (the
+				# press was claimed at arming): a focused
+				# button fires on release by default, so
+				# an unclaimed release would still
+				# activate it after a field tap.
+				get_viewport().set_input_as_handled()
 				# FCP Phase 4 pays Phase 3's named debt:
 				# the pad modifier is a held shoulder —
 				# either one down at the release makes
@@ -597,6 +613,46 @@ func _menu_open() -> bool:
 		"ui_menu_open").is_empty()
 
 
+## Jesse 2026-12-18 (real-pad feel test): the pad form
+## of the #180 doctrine. The mouse guard in _input is
+## spatial — an event over a control belongs to the UI,
+## an event anywhere else belongs to the camera. The pad
+## focus gate used to be blanket: while ANY control held
+## focus, every pad commanding verb yielded. The train
+## panel seeds pad focus when it opens and stays open
+## for as long as a building is selected, so after one
+## building tap the pad player's field drags, taps and
+## orders were silently focus-gated while the mouse
+## dragged freely beside the same panel. Now focus owns
+## pad presses only while the pad cursor lies within
+## the focus owner's panel: climb the owner's Control
+## ancestors (bounded by the RTS HUD) and ask whether
+## any of their rects holds the cursor. The panel keeps
+## its own rect; the field belongs to the camera —
+## exactly the mouse rule, with the pad cursor standing
+## in for the pointer. A hidden owner owns nothing; with
+## no HUD to bound the climb, keep the blanket
+## behaviour rather than strand a real panel.
+func _pad_ui_owned() -> bool:
+	var owner := get_viewport().gui_get_focus_owner()
+	if owner == null:
+		return false
+	if not owner.is_visible_in_tree():
+		return false
+	var hud := _find_rts_hud()
+	if hud == null:
+		return true
+	var cursor := _pad_cursor_pos()
+	var node: Node = owner
+	while node != null and node != hud:
+		if node is Control \
+				and (node as Control).get_global_rect() \
+					.has_point(cursor):
+			return true
+		node = node.get_parent()
+	return false
+
+
 ## The pad cursor's screen position, seeding at the
 ## viewport centre on first use.
 func _pad_cursor_pos() -> Vector2:
@@ -734,9 +790,22 @@ func _select_single(screen_pos: Vector2,
 	if not additive:
 		_clear_selection()
 	var ground := _screen_to_ground(screen_pos)
-	# Try friendly buildings first (for the training panel).
+	# Jesse 2026-12-18 (real-pad feel test): the pick is
+	# the NEAREST candidate across both classes, each in
+	# its own tightened tolerance. Buildings used to win
+	# outright within 3.5 m — a tap on a villager standing
+	# at the 3.0 m spawn distance from the town hall
+	# selected the hall — and the 2.0 m unit radius
+	# grabbed units well off the cursor. Buildings:
+	# 3.5 -> 2.5 m (centres sit >= 5 m apart by the build
+	# spacing rule, so 2.5 m can never straddle two, and
+	# it still covers the widest shipped footprint's
+	# half-extent). Units: 2.0 -> 1.0 m, about one
+	# body-width of slack around the sprite. A tie goes
+	# to the building, so a tap dead on a hall still
+	# opens the train panel as before.
 	var bbest: Node3D = null
-	var bbest_d := 3.5
+	var bbest_d := 2.5
 	for b in get_tree().get_nodes_in_group("rts_buildings"):
 		if int(b.get("faction")) != faction_id:
 			continue
@@ -746,13 +815,8 @@ func _select_single(screen_pos: Vector2,
 		if d < bbest_d:
 			bbest_d = d
 			bbest = b
-	if bbest != null:
-		_add_to_selection(bbest)
-		_refresh_selection_ui()
-		return
-	# Otherwise try friendly units.
 	var best: Node3D = null
-	var best_d := 2.0
+	var best_d := 1.0
 	for n in get_tree().get_nodes_in_group("rts_units"):
 		if int(n.get("faction")) != faction_id:
 			continue
@@ -760,7 +824,9 @@ func _select_single(screen_pos: Vector2,
 		if d < best_d:
 			best_d = d
 			best = n
-	if best:
+	if bbest != null and (best == null or bbest_d <= best_d):
+		_add_to_selection(bbest)
+	elif best != null:
 		_add_to_selection(best)
 	_refresh_selection_ui()
 
@@ -1411,12 +1477,19 @@ func _pad_wheel_input(jbp: InputEventJoypadButton,
 		_rb_held = jbp.pressed
 	elif jbp.button_index == JOY_BUTTON_A:
 		_pad_a_held = jbp.pressed
-	if focus_owned or _placing_type != "":
-		# Panels own the shoulders (focus navigation) and
-		# placement owns A/B — no pend is set or resolved.
+	if _placing_type != "":
+		# Placement owns A/B — no pend is set or resolved.
 		return false
 	if _radial_mode != "":
+		# An open wheel owns its verbs outright — even
+		# with panel focus live (the spatial gate now lets
+		# a wheel open beside an open panel; the shipped
+		# order starved its verbs behind the focus return).
 		return _pad_wheel_open_input(jbp)
+	if focus_owned:
+		# Panels own the shoulders (focus navigation) —
+		# no pend is set or resolved.
+		return false
 	if jbp.pressed:
 		if jbp.is_action_pressed("command_radial"):
 			if not _selected.is_empty():
