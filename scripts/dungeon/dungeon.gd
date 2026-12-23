@@ -1187,6 +1187,11 @@ var _team_bounty_progress: Dictionary = {}
 var wave_info := {"wave": 0, "total": TOTAL_WAVES, "level": 1, "theme_name": "", "state": 0, "time_left": 8.0, "mobs_left": 0, "keys_found": 0, "keys_needed": 0}
 
 var _layout: LevelLayout
+## Issue #313 P1: the designed level consumed by this floor
+## instance ({} = generated floor, exactly as before). Set in
+## _ready from DesignedLevel's pending seam when the design
+## validates and its role matches this floor's position.
+var _designed_data: Dictionary = {}
 ## Issue #138 Phase 1: the static arena output of the build (terrain /
 ## floor, walls, obstacles, props, torches, door apron) lives under this
 ## ONE container so the bake tool can capture exactly the static set as
@@ -1361,6 +1366,27 @@ func _ready() -> void:
 			Act2FloorGen.is_home_key(floor_key, home_anchor))
 		next_seed = Act2FloorGen.seed_for(floor_key, floor_index)
 		next_level_number = 1
+		# Issue #313 P1: a pending designed level is consumed
+		# here — validated again at the seam, and only when its
+		# role matches this floor's position in the building.
+		# The scatter excludes the home building (§3.1), whose
+		# floors are the Act 1 themes, so consumption requires
+		# the synthesized floor theme. A refused design falls
+		# back to the generated floor, loudly.
+		if DesignedLevel.has_pending() \
+				and theme.theme_id == "floor":
+			var pdata := DesignedLevel.pending_data()
+			var perr := DesignedLevel.validate(pdata)
+			if perr == "" and DesignedLevel.role_matches(
+					str(pdata.get("floor_role", "")),
+					floor_index, building_floors):
+				_designed_data = pdata
+			else:
+				push_warning("[Dungeon] Designed level refused " \
+					+ "for %s floor %d: %s" % [floor_key,
+						floor_index,
+						perr if perr != "" else "role mismatch"])
+			DesignedLevel.clear_pending()
 	else:
 		theme = load("res://data/levels/theme_%s.tres" % next_theme_id) as LevelTheme
 		if theme == null:
@@ -1399,6 +1425,10 @@ func _ready() -> void:
 	# never baked.
 	if theme.theme_id == "mason_vault":
 		_layout = VaultLayoutScript.make_layout(theme)
+	# Issue #313 P1: a designed floor builds its layout from the
+	# authored design (§9.5 ruling) instead of ProcGen.
+	elif not _designed_data.is_empty():
+		_layout = DesignedLevel.build_layout(_designed_data)
 	# Issue #138 Phase 2: baked path for pinned cycle-1 levels;
 	# every other level generates exactly as before.
 	elif not _try_baked():
@@ -1423,6 +1453,11 @@ func _ready() -> void:
 	_build_arena_from_layout()
 	if floor_active():
 		_spawn_floor_transfers()
+		# Issue #313 P1 (§9.5): the authored placements spawn
+		# as placed — mobs, boss, loot, and the 2 authored keys.
+		if not _designed_data.is_empty() \
+				and multiplayer.is_server():
+			_spawn_designed_placements()
 		# Issue #205 S3: post-reveal, the home building's
 		# top floor keeps its rooftop door — the reveal
 		# created it in the original instance; later
@@ -1469,6 +1504,11 @@ func _ready() -> void:
 	# chain is the level; mechanisms are player-paced.
 	is_vault = theme.theme_id == "mason_vault"
 	if is_vault:
+		wave_state = WaveState.CLEARED  # skip wave logic
+	# Issue #313 P1 (§9.5 ruling): on a designed floor the
+	# wave/Director system is replaced by the authored set +
+	# the 2-key/exit clear contract — no waves run.
+	if not _designed_data.is_empty():
 		wave_state = WaveState.CLEARED  # skip wave logic
 	# Apex arena (issue #5): normal waves, boss wave spawns the rotating apex
 	# boss; killing it clears the level (no keys).
@@ -4459,12 +4499,64 @@ func _spawn_floor_transfers() -> void:
 		spots["stair_down"] = Vector3(6.2, 0, -2.5)
 	if floor_index == 0:
 		spots["exit"] = Vector3(0, 0, -4.5)
+		# Issue #313 P1: a designed ground floor's exit stands
+		# on its authored cell (the cab/stairs keep their fixed
+		# offsets — the §4.1 stairs contract).
+		if not _designed_data.is_empty():
+			var ec := DesignedLevel.exit_cell(_designed_data)
+			if ec.x >= 0:
+				spots["exit"] = _layout.cell_to_world(ec.x, ec.y) \
+					- base
 	for mode in spots:
 		var prop := Node3D.new()
 		prop.set_script(script)
 		prop.set("mode", mode)
 		prop.position = base + spots[mode]
 		add_child(prop)
+
+
+## Issue #313 P1 (§9.5 ruling): the designed floor's authored
+## placements, spawned as placed by the server — mobs (tiers map
+## to the Director's elite/champion steps), the boss in its
+## room, loot pickups, and the 2 authored keys feeding the
+## ordinary key contract (collect_key -> complete_level_objective).
+func _spawn_designed_placements() -> void:
+	for mp in DesignedLevel.mob_placements(_designed_data):
+		var mc: Vector2i = mp["cell"]
+		var data := _mob_data(str(mp["id"]))
+		if data == null:
+			continue
+		_mob_id += 1
+		var tier := int(mp["tier"])
+		var elite := tier >= 1 and not data.is_boss
+		var champion := tier >= 2 and not data.is_boss
+		rpc("spawn_mob", _mob_id, str(mp["id"]),
+			_layout.cell_to_world(mc.x, mc.y), _hp_scale(),
+			_danger_mult() * NetworkManager.host_difficulty,
+			elite, _danger_mult(), champion, {})
+	if _designed_data.has("boss"):
+		var bp := DesignedLevel.boss_placement(_designed_data)
+		var bc: Vector2i = bp["cell"]
+		_mob_id += 1
+		var bpos := _layout.cell_to_world(bc.x, bc.y)
+		bpos.y = ground_height_at(bpos) + 0.5
+		var scales: Array = boss_spawn_scales(false,
+			_danger_mult(), NetworkManager.host_difficulty)
+		rpc("spawn_mob", _mob_id, str(bp["id"]), bpos,
+			scales[0], scales[1], false, _danger_mult())
+	for lp in DesignedLevel.loot_placements(_designed_data):
+		var lc: Vector2i = lp["cell"]
+		var wp := _layout.cell_to_world(lc.x, lc.y)
+		spawn_pickup_allocated(str(lp["id"]),
+			Vector3(wp.x, ground_height_at(wp) + 0.8, wp.z))
+	var keys := DesignedLevel.key_cells(_designed_data)
+	_keys_needed = keys.size()
+	_keys_found = 0
+	for kc in keys:
+		var kwp := _layout.cell_to_world(kc.x, kc.y)
+		spawn_key_allocated(Vector3(kwp.x,
+			ground_height_at(kwp) + 1.0, kwp.z))
+	rpc("update_key_count", 0, _keys_needed)
 
 
 ## Whether the CURRENT floor is a replay: its ledger bit
@@ -5803,9 +5895,26 @@ func _build_obstacles() -> void:
 	var body := StaticBody3D.new()
 	body.name = "Obstacles"
 	var shape_count := 0
+	# Issue #313 P1 (§1.2 trap 1): interior WALL cells build as
+	# solid boxes too — before this extension they were grid
+	# logic only (invisible, walk-through), which made authored
+	# solid cells (§2's "#") unbuildable. Two carve-outs keep the
+	# shipped behavior intact: border cells stay with the
+	# perimeter bodies (_build_walls), and WALL cells inside the
+	# annex doorway band (rows 0-1 within the plan's own 3.5 m
+	# measure of attach_x) stay unbuilt — the doorway mouth the
+	# annex plan cleared must not be re-blocked.
+	var annex_x := float(_annex_plan.get("attach_x", 0.0))
 	for cz in n:
 		for cx in n:
-			if _layout.grid[_layout.idx(cx, cz)] != LevelLayout.OBSTACLE:
+			var cell := _layout.grid[_layout.idx(cx, cz)]
+			if cell == LevelLayout.WALL:
+				if cx == 0 or cz == 0 or cx == n - 1 or cz == n - 1:
+					continue
+				var cwp := _layout.cell_to_world(cx, cz)
+				if cz <= 1 and absf(cwp.x - annex_x) <= 3.5:
+					continue
+			elif cell != LevelLayout.OBSTACLE:
 				continue
 			var col := CollisionShape3D.new()
 			var box := BoxShape3D.new()

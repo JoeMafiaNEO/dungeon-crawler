@@ -378,6 +378,7 @@ func _run() -> void:
 	_test_paddrag_fixes()
 	_test_fcp_pad_acceptance()
 	_test_warlord_menu_pan_gate()
+	_test_designed_level_313p1()
 	_print_results()
 	quit()
 
@@ -53795,3 +53796,662 @@ class _DTPlayerStubFCP5:
 	func try_purchase(id: int) -> void:
 		purchases.append(id)
 		tree_owned.append(id)
+
+
+
+# Issue #313 P1: the DesignedLevel format + shared validator +
+# designed-floor loader. The fixture below is HAND-AUTHORED
+# through the format (§2): a 24x24 top floor — border ring, the
+# annex row, a walled boss room (door at (12,7)) holding
+# boss_boar, a 4x3 spawn zone (12 capacity points), the cab +
+# stair_down transfer cells the runtime derives from the
+# anchor, 2 keys, 3 mobs, 2 loot, 3 props. Every §4 rule gets a
+# fixture violating exactly that rule and expecting that rule's
+# named refusal (the fabricated-fixture doctrine: the valid
+# fixture is checked against §2 first and must pass).
+func _test_designed_level_313p1() -> void:
+	print("[Playtest] Designed levels (issue #313 P1)...")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	if DL == null:
+		_assert(false, "313P1: designed_level.gd loads (absent on the unmodified tree)")
+		_assert(false, "313P1: validator truth table (surface missing)")
+		_assert(false, "313P1: loader determinism (surface missing)")
+		_assert(false, "313P1: dungeon consumption (surface missing)")
+		return
+	var mk_rows := func(mods: Dictionary) -> Array:
+		var cells: Array = []
+		for cz in 24:
+			var r: Array = []
+			for cx in 24:
+				r.append("#" if (cx == 0 or cz == 0 or cx == 23
+					or cz == 23) else ".")
+			cells.append(r)
+		for x in range(9, 15):
+			cells[3][x] = "#"
+			cells[7][x] = "#"
+		for z in range(3, 8):
+			cells[z][9] = "#"
+			cells[z][14] = "#"
+		cells[7][12] = "."
+		for x in range(4, 9):
+			cells[11][x] = "#"
+		for z in range(10, 13):
+			cells[z][19] = "#"
+		cells[5][5] = "P"
+		cells[6][18] = "R"
+		cells[14][6] = "C"
+		cells[15][17] = "P"
+		for k in mods:
+			var c: Vector2i = k
+			cells[c.y][c.x] = str(mods[k])
+		var rows: Array = []
+		for cz in 24:
+			rows.append("".join(cells[cz]))
+		return rows
+	var mk_fx := func(role: String, mods: Dictionary) -> Dictionary:
+		var d := {
+			"format_version": 1,
+			"title": "Fixture Spire",
+			"author_name": "Studio QA",
+			"theme_family": "city",
+			"floor_role": role,
+			"grid_size": 24,
+			"cell_size": 2.0,
+			"grid": mk_rows.call(mods),
+			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
+			"keys": [[3, 4], [20, 4]],
+			"placements": {
+				"mobs": [
+					{"id": "goblin", "cell": [5, 10], "tier": 0},
+					{"id": "slime", "cell": [18, 11], "tier": 0},
+					{"id": "skeleton", "cell": [7, 13], "tier": 1},
+				],
+				"loot": [
+					{"id": "health_potion", "cell": [4, 16]},
+					{"id": "prime_shard", "cell": [19, 16]},
+				],
+				"props": [
+					{"type": "rock", "cell": [3, 20], "rot": 0.0},
+					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
+					{"type": "bones", "cell": [16, 4], "rot": 0.0},
+				],
+			},
+		}
+		if role == "top":
+			d["boss"] = {"id": "boss_boar", "cell": [11, 5]}
+		if role == "ground":
+			d["exit"] = [16, 13]
+		return d
+	var set_cell := func(d: Dictionary, x: int, z: int,
+			ch: String) -> void:
+		var rows: Array = (d["grid"] as Array).duplicate()
+		var row := str(rows[z])
+		rows[z] = row.substr(0, x) + ch + row.substr(x + 1)
+		d["grid"] = rows
+	var fx: Dictionary = mk_fx.call("top", {})
+
+	# --- Format + canonical hash ---
+	_assert(DL.validate(fx) == "",
+		"313P1: the hand-authored top fixture validates (got: %s)"
+			% DL.validate(fx))
+	_assert(DL.validate(DL.canonical_json(fx)) == "",
+		"313P1: the fixture validates from its canonical bytes")
+	var h1: String = DL.content_hash(fx)
+	var reparsed: Dictionary = DL.parse_level(
+		DL.canonical_json(fx))["data"]
+	_assert(DL.content_hash(reparsed) == h1,
+		"313P1: canonical hash is stable across serialize/parse")
+	var fx_cell: Dictionary = fx.duplicate(true)
+	set_cell.call(fx_cell, 2, 2, "C")
+	_assert(DL.content_hash(fx_cell) != h1,
+		"313P1: a one-cell change changes the content hash")
+	_assert(DL.canonical_json({"b": 1, "a": {"d": 2, "c": 3}})
+			== "{\"a\":{\"c\":3,\"d\":2},\"b\":1}",
+		"313P1: canonical JSON sorts keys recursively")
+	_assert(DL.validate("{not json")
+			== "level is not valid JSON object",
+		"313P1: unparseable bytes refuse as not-a-level")
+	_assert(DL.validate({}) == "level is empty",
+		"313P1: an empty level refuses")
+	var fx_junk: Dictionary = fx.duplicate(true)
+	fx_junk["junk"] = "x".repeat(70000)
+	_assert(DL.validate(fx_junk) == "level exceeds the 64 KB byte cap",
+		"313P1: the 64 KB byte cap refuses")
+	_assert(str(DL.validate(fx, "0000000000000000000000000000000000000000000000000000000000000000")).begins_with("content hash mismatch"),
+		"313P1: a pinned-hash mismatch refuses")
+	_assert(DL.validate(fx, h1) == "",
+		"313P1: the correct pinned hash validates")
+
+	# --- Validator truth table: one violation per rule ---
+	var m: Dictionary
+	m = fx.duplicate(true)
+	m["format_version"] = 2
+	_assert(DL.validate(m) == "unsupported format_version 2",
+		"313P1: format_version gate")
+	m = fx.duplicate(true)
+	m["tuning"] = {"waves": 9}
+	_assert(DL.validate(m)
+			== "level carries tuning — refused in format v1",
+		"313P1: tuning is a refused key (§4.2)")
+	m = fx.duplicate(true)
+	m["danger"] = 3
+	_assert(DL.validate(m)
+			== "level carries danger — refused in format v1",
+		"313P1: danger is a refused key (§4.2)")
+	m = fx.duplicate(true)
+	m["seed"] = 42
+	_assert(DL.validate(m)
+			== "level carries seed — refused in format v1",
+		"313P1: seed is a refused key (§4.2)")
+	m = fx.duplicate(true)
+	m["title"] = ""
+	_assert(DL.validate(m) == "title must be 1-48 characters",
+		"313P1: empty title refuses")
+	m = fx.duplicate(true)
+	m["title"] = "x".repeat(49)
+	_assert(DL.validate(m) == "title must be 1-48 characters",
+		"313P1: over-long title refuses")
+	m = fx.duplicate(true)
+	m["title"] = "Bad\u0001Title"
+	_assert(DL.validate(m) == "title contains control characters",
+		"313P1: control characters in the title refuse")
+	m = fx.duplicate(true)
+	m["author_name"] = "x".repeat(25)
+	_assert(DL.validate(m)
+			== "author_name must be at most 24 characters",
+		"313P1: over-long author_name refuses")
+	m = fx.duplicate(true)
+	m["theme_family"] = "lava"
+	_assert(DL.validate(m) == "theme_family must be one of "
+			+ "city, village, wilderness, fire, frost, storm",
+		"313P1: theme_family is a closed palette")
+	m = fx.duplicate(true)
+	m["floor_role"] = "basement"
+	_assert(DL.validate(m)
+			== "floor_role must be ground, middle, or top",
+		"313P1: floor_role is closed")
+	m = fx.duplicate(true)
+	m["cell_size"] = 1.0
+	_assert(DL.validate(m) == "cell_size must be 2.0",
+		"313P1: cell_size is fixed at 2.0")
+	m = fx.duplicate(true)
+	m["grid_size"] = 65
+	_assert(DL.validate(m) == "grid_size must be 24-64",
+		"313P1: grid_size range refuses")
+	m = fx.duplicate(true)
+	m["grid"] = (m["grid"] as Array).slice(0, 23)
+	_assert(DL.validate(m) == "grid must be 24 rows",
+		"313P1: a short grid refuses")
+	m = fx.duplicate(true)
+	var rows5: Array = (m["grid"] as Array).duplicate()
+	rows5[5] = str(rows5[5]).substr(0, 23)
+	m["grid"] = rows5
+	_assert(DL.validate(m) == "grid row 5 must be 24 cells",
+		"313P1: a short row refuses")
+	m = fx.duplicate(true)
+	set_cell.call(m, 7, 9, "X")
+	_assert(DL.validate(m) == "unknown cell 'X' at 7,9",
+		"313P1: the alphabet is closed")
+	m = fx.duplicate(true)
+	set_cell.call(m, 5, 0, ".")
+	_assert(DL.validate(m)
+			== "border must be solid (first breach at 5,0)",
+		"313P1: the border ring is solid")
+	m = fx.duplicate(true)
+	set_cell.call(m, 6, 1, "#")
+	_assert(DL.validate(m) == "row 1 is reserved for the annex "
+			+ "doorway (must be floor; breach at 6,1)",
+		"313P1: row 1 is the annex reservation")
+	m = fx.duplicate(true)
+	m.erase("spawn_zone")
+	_assert(DL.validate(m)
+			== "level has no spawn_zone or spawn_points",
+		"313P1: a spawn spec is required")
+	m = fx.duplicate(true)
+	m["spawn_zone"] = {"x": 10, "z": 18, "w": 2, "h": 3}
+	_assert(DL.validate(m)
+			== "spawn zone too small for 12 capacity points",
+		"313P1: the zone must fit 12 spaced capacity points")
+	m = fx.duplicate(true)
+	m["spawn_zone"] = {"x": 22, "z": 18, "w": 4, "h": 3}
+	_assert(DL.validate(m) == "spawn_zone must lie inside the grid",
+		"313P1: the zone must lie inside the grid")
+	var pts12: Array = []
+	for pz in range(18, 21):
+		for px in range(10, 14):
+			pts12.append([px, pz])
+	m = fx.duplicate(true)
+	m.erase("spawn_zone")
+	m["spawn_points"] = pts12.slice(0, 11)
+	_assert(DL.validate(m) == "spawn_points must number exactly "
+			+ "12 (12-player capacity)",
+		"313P1: capacity is exactly 12 points (§5.2)")
+	m = fx.duplicate(true)
+	var pts_out: Array = pts12.duplicate()
+	pts_out[0] = [2, 2]
+	m["spawn_points"] = pts_out
+	_assert(DL.validate(m)
+			== "spawn point 0 lies outside the spawn zone",
+		"313P1: explicit points must lie inside the zone")
+	m = fx.duplicate(true)
+	m.erase("spawn_zone")
+	var pts_obs: Array = pts12.duplicate()
+	pts_obs[3] = [5, 5]
+	m["spawn_points"] = pts_obs
+	_assert(DL.validate(m)
+			== "spawn capacity point 3 is not on floor",
+		"313P1: capacity points stand on floor")
+	m = fx.duplicate(true)
+	set_cell.call(m, 8, 17, "#")
+	_assert(DL.validate(m) == "the cab transfer spot is not on "
+			+ "floor (reserved footprint)",
+		"313P1: the cab transfer footprint is reserved floor")
+	var fx_ground: Dictionary = mk_fx.call("ground", {})
+	_assert(DL.validate(fx_ground) == "",
+		"313P1: the ground fixture (exit, no boss) validates")
+	var fx_middle: Dictionary = mk_fx.call("middle", {})
+	_assert(DL.validate(fx_middle) == "",
+		"313P1: the middle fixture (no exit, no boss) validates")
+	m = fx_ground.duplicate(true)
+	m.erase("exit")
+	_assert(DL.validate(m) == "ground designs need exactly one exit",
+		"313P1: ground requires its exit")
+	m = fx_ground.duplicate(true)
+	m["boss"] = {"id": "boss_boar", "cell": [11, 5]}
+	_assert(DL.validate(m) == "boss is top-floor only",
+		"313P1: the boss slot is top-only")
+	m = fx.duplicate(true)
+	m.erase("boss")
+	_assert(DL.validate(m) == "top designs need exactly one boss",
+		"313P1: top requires its boss")
+	m = fx.duplicate(true)
+	m["exit"] = [16, 13]
+	_assert(DL.validate(m) == "exit is ground-floor only",
+		"313P1: the exit is ground-only")
+	m = fx_middle.duplicate(true)
+	m["exit"] = [16, 13]
+	_assert(DL.validate(m) == "exit is ground-floor only",
+		"313P1: middle floors carry no exit")
+	m = fx_ground.duplicate(true)
+	m["exit"] = [0, 0]
+	_assert(DL.validate(m) == "exit is not on floor",
+		"313P1: the exit stands on floor")
+	m = fx.duplicate(true)
+	m["boss"] = {"id": "goblin", "cell": [11, 5]}
+	_assert(DL.validate(m) == "boss id goblin is not a boss",
+		"313P1: the boss slot takes boss ids only")
+	m = fx.duplicate(true)
+	m["boss"] = {"id": "boss_zzz", "cell": [11, 5]}
+	_assert(DL.validate(m) == "unknown mob id boss_zzz",
+		"313P1: the boss id must exist")
+	m = fx.duplicate(true)
+	m["boss"] = {"id": "boss_boar", "cell": [9, 3]}
+	_assert(DL.validate(m) == "boss is not on floor",
+		"313P1: the boss stands on floor")
+	m = fx.duplicate(true)
+	m["keys"] = [[3, 4]]
+	_assert(DL.validate(m) == "keys must number exactly 2",
+		"313P1: keys number exactly 2 (§4.3)")
+	m = fx.duplicate(true)
+	m["keys"] = [[0, 0], [20, 4]]
+	_assert(DL.validate(m) == "key 0 is not on floor",
+		"313P1: keys stand on floor")
+	m = fx.duplicate(true)
+	m["keys"] = [[3, 4], [3, 4]]
+	_assert(DL.validate(m) == "keys must be on distinct cells",
+		"313P1: keys are distinct")
+
+	var pl_of := func(d: Dictionary) -> Dictionary:
+		return d["placements"] as Dictionary
+	m = fx.duplicate(true)
+	(pl_of.call(m)["mobs"] as Array)[0] = \
+		{"id": "mob_zzz", "cell": [5, 10], "tier": 0}
+	_assert(DL.validate(m) == "unknown mob id mob_zzz",
+		"313P1: mob ids must exist")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["mobs"] as Array)[0] = \
+		{"id": "boss_boar", "cell": [5, 10], "tier": 0}
+	_assert(DL.validate(m) == "mob id boss_boar is a boss — "
+			+ "bosses belong in the boss slot",
+		"313P1: bosses are refused in mob placements")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["mobs"] as Array)[0] = \
+		{"id": "goblin", "cell": [5, 10], "tier": 3}
+	_assert(DL.validate(m) == "mob tier must be 0, 1, or 2",
+		"313P1: tiers are the Director's steps only")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["mobs"] as Array)[0] = \
+		{"id": "goblin", "cell": [9, 3], "tier": 0}
+	_assert(DL.validate(m) == "mob placement is not on floor",
+		"313P1: mobs stand on floor")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["loot"] as Array)[0] = \
+		{"id": "item_zzz", "cell": [4, 16]}
+	_assert(DL.validate(m) == "unknown item id item_zzz",
+		"313P1: loot ids must exist")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["loot"] as Array)[0] = \
+		{"id": "cereal_box", "cell": [4, 16]}
+	_assert(DL.validate(m) == "item cereal_box may not be placed "
+			+ "as loot (starting gear / supermarket-only)",
+		"313P1: supermarket loot is refused as loot")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["loot"] as Array)[0] = \
+		{"id": "field_wrench", "cell": [4, 16]}
+	_assert(DL.validate(m) == "item field_wrench may not be placed "
+			+ "as loot (starting gear / supermarket-only)",
+		"313P1: starting gear is refused as loot")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["props"] as Array)[0] = \
+		{"type": "prop_zzz", "cell": [3, 20], "rot": 0.0}
+	_assert(DL.validate(m) == "unknown prop type prop_zzz",
+		"313P1: prop types are the builder's whitelist")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["mobs"] as Array).append(
+		{"id": "goblin", "cell": [3, 4], "tier": 0})
+	_assert(DL.validate(m)
+			== "a key and a mob placement overlap at 3,4",
+		"313P1: claimed cells are claimed once")
+	m = fx.duplicate(true)
+	(pl_of.call(m)["mobs"] as Array)[0] = \
+		{"id": "goblin", "cell": [10, 16], "tier": 0}
+	_assert(DL.validate(m)
+			== "mob placement is inside the spawn safety radius",
+		"313P1: mobs keep the spawn safety radius (§5.2)")
+	m = fx.duplicate(true)
+	m["boss"] = {"id": "boss_boar", "cell": [11, 15]}
+	_assert(DL.validate(m)
+			== "boss is inside the spawn safety radius",
+		"313P1: the boss keeps the spawn safety radius")
+	var fx_sealed_key: Dictionary = mk_fx.call("top",
+		{Vector2i(19, 4): "#", Vector2i(21, 4): "#",
+			Vector2i(20, 3): "#", Vector2i(20, 5): "#"})
+	_assert(DL.validate(fx_sealed_key)
+			== "key 1 is unreachable from spawn",
+		"313P1: every key is reachable (§4.4)")
+	var fx_sealed_floor: Dictionary = mk_fx.call("top",
+		{Vector2i(15, 20): "#", Vector2i(17, 20): "#",
+			Vector2i(16, 19): "#", Vector2i(16, 21): "#"})
+	_assert(DL.validate(fx_sealed_floor)
+			== "floor cell 16,20 is unreachable from spawn",
+		"313P1: no unreachable floor (§4.4)")
+	var fx_sealed_exit: Dictionary = mk_fx.call("ground", {})
+	set_cell.call(fx_sealed_exit, 15, 13, "#")
+	set_cell.call(fx_sealed_exit, 17, 13, "#")
+	set_cell.call(fx_sealed_exit, 16, 12, "#")
+	set_cell.call(fx_sealed_exit, 16, 14, "#")
+	_assert(DL.validate(fx_sealed_exit)
+			== "exit is unreachable from spawn",
+		"313P1: the exit is reachable (§4.4)")
+	# Caps, over programmatically collected free safe cells.
+	var free_cells := func(d: Dictionary) -> Array:
+		var out: Array = []
+		var cap: Array = DL.capacity_points(d)
+		var claimed := {}
+		for c in DL.capacity_cells(d):
+			claimed[c] = true
+		for s in DL.transfer_spots(d):
+			claimed[s["cell"]] = true
+		for kc in DL.key_cells(d):
+			claimed[kc] = true
+		if d.has("boss"):
+			claimed[DL.boss_placement(d)["cell"]] = true
+		for mp in DL.mob_placements(d):
+			claimed[mp["cell"]] = true
+		for lp in DL.loot_placements(d):
+			claimed[lp["cell"]] = true
+		for pp in DL.prop_placements(d):
+			claimed[pp["cell"]] = true
+		for cz in 24:
+			for cx in 24:
+				var c := Vector2i(cx, cz)
+				if DL.cell_char(d, cx, cz) != "." \
+						or claimed.has(c):
+					continue
+				var w := Vector3((cx + 0.5) * 2.0 - 24.0, 0,
+					(cz + 0.5) * 2.0 - 24.0)
+				var ok := true
+				for cp in cap:
+					if w.distance_to(cp) < 8.0:
+						ok = false
+						break
+				if ok:
+					out.append(c)
+		return out
+	var fcells: Array = free_cells.call(fx)
+	_assert(fcells.size() >= 201,
+		"313P1: the fixture offers 201+ free safe cells for the cap pins (got %d)"
+			% fcells.size())
+	var fill := func(kind: String, count: int, id: String,
+			tier: int) -> Array:
+		var arr: Array = []
+		for i in count:
+			var c: Vector2i = fcells[i]
+			if kind == "mobs":
+				arr.append({"id": id, "cell": [c.x, c.y],
+					"tier": tier})
+			elif kind == "loot":
+				arr.append({"id": id, "cell": [c.x, c.y]})
+			else:
+				arr.append({"type": id, "cell": [c.x, c.y],
+					"rot": 0.0})
+		return arr
+	m = fx.duplicate(true)
+	pl_of.call(m)["mobs"] = fill.call("mobs", 41, "goblin", 0)
+	_assert(DL.validate(m) == "mob placements exceed the cap of 40",
+		"313P1: the mob count cap refuses")
+	m = fx.duplicate(true)
+	pl_of.call(m)["mobs"] = fill.call("mobs", 11, "gravewarden", 2)
+	_assert(DL.validate(m)
+			== "mob credit cost 1210 exceeds the cap of 625",
+		"313P1: the mob credit cap refuses (Director budget)")
+	m = fx.duplicate(true)
+	pl_of.call(m)["mobs"] = fill.call("mobs", 9, "slime", 1)
+	_assert(DL.validate(m) == "elite placements exceed the cap of 8",
+		"313P1: the elite cap refuses")
+	m = fx.duplicate(true)
+	pl_of.call(m)["mobs"] = fill.call("mobs", 3, "slime", 2)
+	_assert(DL.validate(m)
+			== "champion placements exceed the cap of 2",
+		"313P1: the champion cap refuses")
+	m = fx.duplicate(true)
+	pl_of.call(m)["loot"] = fill.call("loot", 21, "health_potion", 0)
+	_assert(DL.validate(m) == "loot placements exceed the cap of 20",
+		"313P1: the loot count cap refuses")
+	m = fx.duplicate(true)
+	pl_of.call(m)["loot"] = fill.call("loot", 9, "vault_gold_cache", 0)
+	_assert(DL.validate(m)
+			== "loot value 2250 exceeds the cap of 2000",
+		"313P1: the loot value cap refuses")
+	m = fx.duplicate(true)
+	pl_of.call(m)["props"] = fill.call("props", 201, "rock", 0)
+	_assert(DL.validate(m) == "prop placements exceed the cap of 200",
+		"313P1: the prop count cap refuses")
+	# Spawn-spec variants that must pass.
+	var fx_points: Dictionary = fx.duplicate(true)
+	fx_points.erase("spawn_zone")
+	fx_points["spawn_points"] = pts12
+	_assert(DL.validate(fx_points) == "",
+		"313P1: an explicit 12-point spawn spec validates")
+	var fx_both: Dictionary = fx.duplicate(true)
+	fx_both["spawn_points"] = pts12
+	_assert(DL.validate(fx_both) == "",
+		"313P1: zone + points (points inside) validates")
+	_assert(DL.role_matches("ground", 0, 3)
+			and DL.role_matches("middle", 1, 3)
+			and DL.role_matches("top", 2, 3)
+			and not DL.role_matches("top", 0, 3)
+			and not DL.role_matches("ground", 2, 3)
+			and not DL.role_matches("middle", 0, 1),
+		"313P1: role matching binds ground/top/middle to position")
+
+	# --- Loader determinism + shape ---
+	var lay1 = DL.build_layout(fx)
+	var lay2 = DL.build_layout(reparsed)
+	_assert(lay1.fingerprint() == lay2.fingerprint(),
+		"313P1: the same level bytes build the identical floor twice")
+	_assert(lay1.grid_size == 24 and is_equal_approx(lay1.cell_size, 2.0),
+		"313P1: the layout carries the design's grid")
+	_assert(lay1.player_spawns.size() == 12
+			and lay1.player_spawns[0] == Vector3(-3, 0, 13),
+		"313P1: 12 capacity points, anchored at the zone's first point")
+	_assert(lay1.grid[lay1.idx(11, 3)] == 1
+			and lay1.grid[lay1.idx(5, 5)] == 2
+			and lay1.grid[lay1.idx(11, 5)] == 0,
+		"313P1: solid/obstacle/floor cells map to WALL/OBSTACLE/FLOOR")
+	var prop_types := {}
+	for p in lay1.props:
+		prop_types[str(p["type"])] = true
+	_assert(prop_types.has("mazewall") and prop_types.has("pillar")
+			and prop_types.has("rubble") and prop_types.has("crate")
+			and prop_types.has("rock"),
+		"313P1: solid cells carry mazewall visuals; obstacles their own")
+	_assert(lay1.mob_spawns.size() == 4,
+		"313P1: mob spawns = 3 placements + the boss")
+	var AnnexRes = load("res://scripts/station/station_annex.gd")
+	_assert(not bool(AnnexRes.plan(1, lay1).get("cleared", true))
+			and not bool(AnnexRes.plan(12345, lay1).get("cleared", true))
+			and not bool(AnnexRes.plan(987654, lay1).get("cleared", true)),
+		"313P1: the annex plan never carves a designed layout (row 1 reservation)")
+
+	# --- Dungeon consumption (full stack, §9.5) ---
+	var DungeonScript := load("res://scripts/dungeon/dungeon.gd")
+	var FloorGenRes := load("res://scripts/world/floor_gen.gd")
+	var WorldGenRes := load("res://scripts/world/world_gen.gd")
+	var wseed: int = WorldGenRes.WORLD_SEED
+	var bkey := ""
+	var brec: Dictionary = {}
+	var city: Dictionary = {}
+	for gx in range(-6, 7):
+		for gz in range(-6, 7):
+			var st: Dictionary = WorldGenRes.settlement_in_cell(
+				wseed, gx, gz)
+			if not st.is_empty() and str(st["kind"]) == "city":
+				city = st
+				break
+		if not city.is_empty():
+			break
+	var ccen: Vector2 = city.get("center", Vector2.ZERO)
+	var ccx := int(floor(ccen.x / float(WorldGenRes.CHUNK_SIZE)))
+	var ccz := int(floor(ccen.y / float(WorldGenRes.CHUNK_SIZE)))
+	for cx in range(ccx - 1, ccx + 2):
+		for cz in range(ccz - 1, ccz + 2):
+			var chunk = WorldGenRes.generate_chunk(cx, cz, wseed)
+			for b in chunk.buildings:
+				var k := "%d,%d" % [cx * 16 + int(b[0]),
+					cz * 16 + int(b[1])]
+				var r: Dictionary = FloorGenRes.record_for(k)
+				if not r.is_empty() and bool(r["playable"]) \
+						and int(r["floors"]) >= 2:
+					bkey = k
+					brec = r
+					break
+			if bkey != "":
+				break
+		if bkey != "":
+			break
+	_assert(bkey != "",
+		"313P1: fixture playable building (2+ floors) found")
+	if bkey != "":
+		var floors := int(brec["floors"])
+		var saved_fk: String = DungeonScript.get("floor_key")
+		var saved_fi: int = DungeonScript.get("floor_index")
+		var saved_rev: bool = DungeonScript.get("revealed")
+		var saved_step: int = DungeonScript.get("act1_step")
+		var saved_ctx: String = DungeonScript.get("act2_context")
+		var saved_ha: Dictionary = (DungeonScript.get(
+			"home_anchor") as Dictionary).duplicate()
+		var saved_next := [DungeonScript.get("next_theme_id"),
+			DungeonScript.get("next_seed"),
+			DungeonScript.get("next_level_number")]
+		var saved_scene = current_scene
+		DungeonScript.set("revealed", true)
+		DungeonScript.set("act1_step", 5)
+		DungeonScript.set("floor_key", bkey)
+		DungeonScript.set("floor_index", floors - 1)
+		DungeonScript.set("act2_context", "building")
+		DungeonScript.set("home_anchor", {})
+		DL.set_pending(fx)
+		var dun = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+		root.add_child(dun)
+		# Positional sfx in -s mode needs a current_scene
+		# (the TOOLS.md venue note).
+		current_scene = dun
+		var ddata: Dictionary = dun.get("_designed_data")
+		_assert(not ddata.is_empty(),
+			"313P1: the dungeon consumed the pending designed level")
+		_assert(not DL.has_pending(),
+			"313P1: consumption clears the pending seam")
+		var dlay = dun.get("_layout")
+		_assert(dlay != null and dlay.fingerprint()
+				== lay1.fingerprint(),
+			"313P1: the built floor IS the designed layout (fingerprint)")
+		_assert(int(dun.get("wave_state")) == 2,
+			"313P1: waves are replaced on a designed floor (§9.5)")
+		var modes := {}
+		var ft_script := load("res://scripts/world/floor_transfer.gd")
+		for child in dun.get_children():
+			if child.get_script() == ft_script:
+				modes[str(child.get("mode"))] = true
+		_assert(modes.has("cab") and modes.has("stair_down")
+				and not modes.has("stair_up")
+				and not modes.has("exit"),
+			"313P1: the top floor's transfers are cab + stair_down")
+		_assert(int(dun.get("_keys_needed")) == 2,
+			"313P1: the authored 2-key contract is armed")
+		var key_nodes := 0
+		for pk in dun.get_node("Pickups").get_children():
+			if str(pk.name).begins_with("Key_"):
+				key_nodes += 1
+		_assert(key_nodes == 2,
+			"313P1: both authored keys spawned as pickups")
+		_assert(dun.get_node("Pickups").get_child_count() == 4,
+			"313P1: pickups = 2 keys + 2 authored loot")
+		_assert(dun.get_node("Mobs").get_child_count() == 4,
+			"313P1: the authored mob set + boss spawned as placed")
+		var obs = dun.get_node_or_null("Arena/Obstacles")
+		_assert(obs != null,
+			"313P1: the Obstacles body exists on a designed floor")
+		if obs != null:
+			var shape_xz := {}
+			for col in obs.get_children():
+				var cp := (col as CollisionShape3D).position
+				shape_xz[Vector2(snappedf(cp.x, 0.1),
+					snappedf(cp.z, 0.1))] = true
+			_assert(shape_xz.has(Vector2(-1.0, -17.0)),
+				"313P1: an interior solid cell (boss-room wall) builds a collision box (trap 1)")
+			_assert(shape_xz.has(Vector2(-13.0, -13.0)),
+				"313P1: an obstacle cell (pillar) builds a collision box")
+			_assert(not shape_xz.has(Vector2(-23.0, -13.0)),
+				"313P1: border cells stay with the perimeter bodies")
+		root.remove_child(dun)
+		dun.queue_free()
+		# Generated floors are untouched: same building, no
+		# pending design -> ProcGen's layout, byte for byte.
+		var dun2 = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+		root.add_child(dun2)
+		current_scene = dun2
+		var gdata: Dictionary = dun2.get("_designed_data")
+		_assert(gdata.is_empty(),
+			"313P1: no pending design -> no designed consumption")
+		var gen = load("res://scripts/procgen/procgen.gd").generate(
+			dun2.get("theme"),
+			FloorGenRes.seed_for(bkey, floors - 1))
+		var glay = dun2.get("_layout")
+		_assert(glay != null and glay.fingerprint()
+				== gen.fingerprint(),
+			"313P1: generated floors build exactly as before")
+		root.remove_child(dun2)
+		dun2.queue_free()
+		DungeonScript.set("floor_key", saved_fk)
+		DungeonScript.set("floor_index", saved_fi)
+		DungeonScript.set("revealed", saved_rev)
+		DungeonScript.set("act1_step", saved_step)
+		DungeonScript.set("act2_context", saved_ctx)
+		DungeonScript.set("home_anchor", saved_ha)
+		DungeonScript.set("next_theme_id", saved_next[0])
+		DungeonScript.set("next_seed", saved_next[1])
+		DungeonScript.set("next_level_number", saved_next[2])
+		DL.clear_pending()
+		current_scene = saved_scene
+	print("[Playtest] Designed levels (313 P1) done.")
