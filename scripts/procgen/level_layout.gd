@@ -14,6 +14,11 @@ var props: Array[Dictionary] = [] ## { "type": String, "pos": Vector3, "rot": fl
 var torches: Array[Vector3] = []
 var player_spawns: Array[Vector3] = []
 var mob_spawns: Array[Vector3] = []
+## Boss spawn area (issue #313 P2 amendment): designed floors
+## fill this from the authored boss area; ProcGen never does,
+## so generated floors read it empty and the boss wave keeps
+## its mob_spawns behaviour.
+var boss_spawns: Array[Vector3] = []
 ## Dead-end corridor positions (maze themes) -- ideal key hiding spots.
 var maze_dead_ends: Array[Vector3] = []
 ## Fishing ponds: { "center": Vector3, "radius": float, "cell": Vector2i }.
@@ -82,6 +87,8 @@ func fingerprint() -> String:
 		parts.append("pspawn|%.2f,%.2f" % [s.x, s.z])
 	for s in mob_spawns:
 		parts.append("mspawn|%.2f,%.2f" % [s.x, s.z])
+	for s in boss_spawns:
+		parts.append("bspawn|%.2f,%.2f" % [s.x, s.z])
 	for d in maze_dead_ends:
 		parts.append("deadend|%.2f,%.2f" % [d.x, d.z])
 	for pd in ponds:

@@ -1436,6 +1436,15 @@ func _ready() -> void:
 	_mob_mix_sorted = ProcGen.sorted_mob_mix(theme)
 	# AI Director only spawns mobs this theme allows.
 	_director.set_allowed_mobs(theme.mob_mix.keys())
+	# Issue #313 P2 amendment: on a designed floor the Director
+	# composes under the PROPOSED per-floor budget envelope
+	# (the §4.3 caps, converted to Director parameters).
+	if not _designed_data.is_empty():
+		_director.set_designed_budget(
+			DesignedLevel.DIRECTOR_CREDIT_CAP,
+			DesignedLevel.DIRECTOR_MOB_CAP,
+			DesignedLevel.DIRECTOR_ELITE_CAP,
+			DesignedLevel.DIRECTOR_CHAMPION_CAP)
 	# Issue #205: a building floor gets its transfer surfaces
 	# (elevator cab + stair doors + street exit) at the arena
 	# entrance — built after the layout exists (below, once
@@ -1453,11 +1462,11 @@ func _ready() -> void:
 	_build_arena_from_layout()
 	if floor_active():
 		_spawn_floor_transfers()
-		# Issue #313 P1 (§9.5): the authored placements spawn
-		# as placed — mobs, boss, loot, and the 2 authored keys.
-		if not _designed_data.is_empty() \
-				and multiplayer.is_server():
-			_spawn_designed_placements()
+		# Issue #313 P2 amendment: nothing authored spawns at
+		# floor start any more — the Director's waves place mobs
+		# inside the authored spawn areas (the layout carries
+		# them), and the authored keys spawn on the final wave's
+		# clear, at their authored cells (_wave_cleared).
 		# Issue #205 S3: post-reveal, the home building's
 		# top floor keeps its rooftop door — the reveal
 		# created it in the original instance; later
@@ -1505,11 +1514,12 @@ func _ready() -> void:
 	is_vault = theme.theme_id == "mason_vault"
 	if is_vault:
 		wave_state = WaveState.CLEARED  # skip wave logic
-	# Issue #313 P1 (§9.5 ruling): on a designed floor the
-	# wave/Director system is replaced by the authored set +
-	# the 2-key/exit clear contract — no waves run.
-	if not _designed_data.is_empty():
-		wave_state = WaveState.CLEARED  # skip wave logic
+	# Issue #313 P2 amendment: designed floors run the ordinary
+	# wave/Director system — no override. The Director composes
+	# (theme mix, designed budget envelope) and places inside
+	# the authored spawn areas via the layout's mob_spawns /
+	# boss_spawns; the authored keys complete the clear contract
+	# when the final wave falls.
 	# Apex arena (issue #5): normal waves, boss wave spawns the rotating apex
 	# boss; killing it clears the level (no keys).
 	is_apex = theme.theme_id == "apex"
@@ -3548,9 +3558,15 @@ func request_next_wave() -> void:
 func _spawn_boss() -> void:
 	_mob_id += 1
 	# Farthest spawn from the center so the boss makes an entrance.
+	# Issue #313 P2 amendment: on a designed floor the boss is
+	# the theme's (Director-chosen, as on generated floors) but
+	# its entrance is constrained to the authored boss area.
 	var pos := _random_mob_pos()
+	var pool: Array[Vector3] = _layout.mob_spawns
+	if not _layout.boss_spawns.is_empty():
+		pool = _layout.boss_spawns
 	var best_d := 0.0
-	for s in _layout.mob_spawns:
+	for s in pool:
 		var d: float = (Vector3(s.x, 0, s.z) - Vector3.ZERO).length()
 		if d > best_d:
 			best_d = d
@@ -3666,10 +3682,17 @@ func _wave_cleared() -> void:
 			rpc("announce_text", "%s CLEARED!" % [theme.display_name.to_upper()], "clear")
 			return
 		# Keys spawn: the party must find every key to clear the level.
-		_keys_needed = theme.puzzle_key_count
-		_keys_found = 0
-		for spot in _key_spots():
-			spawn_key_allocated(spot)
+		# Issue #313 P2 amendment: a designed floor's keys are
+		# authored — they spawn here, on the final wave's clear,
+		# at their authored cells (never scattered), so the
+		# waves-then-keys contract matches generated floors.
+		if not _designed_data.is_empty():
+			_spawn_designed_keys()
+		else:
+			_keys_needed = theme.puzzle_key_count
+			_keys_found = 0
+			for spot in _key_spots():
+				spawn_key_allocated(spot)
 		rpc("announce_text", "%s CLEARED! Find %d keys to clear the level!" % [theme.display_name.to_upper(), _keys_needed], "clear")
 		rpc("update_key_count", 0, _keys_needed)
 	else:
@@ -4515,40 +4538,13 @@ func _spawn_floor_transfers() -> void:
 		add_child(prop)
 
 
-## Issue #313 P1 (§9.5 ruling): the designed floor's authored
-## placements, spawned as placed by the server — mobs (tiers map
-## to the Director's elite/champion steps), the boss in its
-## room, loot pickups, and the 2 authored keys feeding the
-## ordinary key contract (collect_key -> complete_level_objective).
-func _spawn_designed_placements() -> void:
-	for mp in DesignedLevel.mob_placements(_designed_data):
-		var mc: Vector2i = mp["cell"]
-		var data := _mob_data(str(mp["id"]))
-		if data == null:
-			continue
-		_mob_id += 1
-		var tier := int(mp["tier"])
-		var elite := tier >= 1 and not data.is_boss
-		var champion := tier >= 2 and not data.is_boss
-		rpc("spawn_mob", _mob_id, str(mp["id"]),
-			_layout.cell_to_world(mc.x, mc.y), _hp_scale(),
-			_danger_mult() * NetworkManager.host_difficulty,
-			elite, _danger_mult(), champion, {})
-	if _designed_data.has("boss"):
-		var bp := DesignedLevel.boss_placement(_designed_data)
-		var bc: Vector2i = bp["cell"]
-		_mob_id += 1
-		var bpos := _layout.cell_to_world(bc.x, bc.y)
-		bpos.y = ground_height_at(bpos) + 0.5
-		var scales: Array = boss_spawn_scales(false,
-			_danger_mult(), NetworkManager.host_difficulty)
-		rpc("spawn_mob", _mob_id, str(bp["id"]), bpos,
-			scales[0], scales[1], false, _danger_mult())
-	for lp in DesignedLevel.loot_placements(_designed_data):
-		var lc: Vector2i = lp["cell"]
-		var wp := _layout.cell_to_world(lc.x, lc.y)
-		spawn_pickup_allocated(str(lp["id"]),
-			Vector3(wp.x, ground_height_at(wp) + 0.8, wp.z))
+## Issue #313 P2 amendment: the designed floor's authored
+## keys, spawned by the server on the final wave's clear (from
+## _wave_cleared) at their authored cells — feeding the
+## ordinary key contract (collect_key ->
+## complete_level_objective). Mobs, the boss, and loot are the
+## Director's now: waves place them, never the design.
+func _spawn_designed_keys() -> void:
 	var keys := DesignedLevel.key_cells(_designed_data)
 	_keys_needed = keys.size()
 	_keys_found = 0

@@ -379,6 +379,7 @@ func _run() -> void:
 	_test_fcp_pad_acceptance()
 	_test_warlord_menu_pan_gate()
 	_test_designed_level_313p1()
+	_test_level_editor_313p2()
 	_print_results()
 	quit()
 
@@ -53841,6 +53842,16 @@ func _test_designed_level_313p1() -> void:
 		cells[6][18] = "R"
 		cells[14][6] = "C"
 		cells[15][17] = "P"
+		# Amendment (format v2): the author paints spawn AREAS —
+		# a mob spawn block in the north-west (the pillar cell
+		# (5,5) excluded) and the boss area inside the boss room.
+		for zx in range(4, 7):
+			cells[3][zx] = "m"
+			cells[4][zx] = "m"
+		cells[5][4] = "m"
+		cells[5][6] = "m"
+		cells[5][11] = "b"
+		cells[5][12] = "b"
 		for k in mods:
 			var c: Vector2i = k
 			cells[c.y][c.x] = str(mods[k])
@@ -53849,27 +53860,23 @@ func _test_designed_level_313p1() -> void:
 			rows.append("".join(cells[cz]))
 		return rows
 	var mk_fx := func(role: String, mods: Dictionary) -> Dictionary:
+		var eff_mods := mods.duplicate()
+		if role != "top":
+			# The boss area is top-only: other roles clear it.
+			eff_mods[Vector2i(11, 5)] = "."
+			eff_mods[Vector2i(12, 5)] = "."
 		var d := {
-			"format_version": 1,
+			"format_version": 2,
 			"title": "Fixture Spire",
 			"author_name": "Studio QA",
 			"theme_family": "city",
 			"floor_role": role,
 			"grid_size": 24,
 			"cell_size": 2.0,
-			"grid": mk_rows.call(mods),
+			"grid": mk_rows.call(eff_mods),
 			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
 			"keys": [[3, 4], [20, 4]],
 			"placements": {
-				"mobs": [
-					{"id": "goblin", "cell": [5, 10], "tier": 0},
-					{"id": "slime", "cell": [18, 11], "tier": 0},
-					{"id": "skeleton", "cell": [7, 13], "tier": 1},
-				],
-				"loot": [
-					{"id": "health_potion", "cell": [4, 16]},
-					{"id": "prime_shard", "cell": [19, 16]},
-				],
 				"props": [
 					{"type": "rock", "cell": [3, 20], "rot": 0.0},
 					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
@@ -53877,8 +53884,6 @@ func _test_designed_level_313p1() -> void:
 				],
 			},
 		}
-		if role == "top":
-			d["boss"] = {"id": "boss_boar", "cell": [11, 5]}
 		if role == "ground":
 			d["exit"] = [16, 13]
 		return d
@@ -53925,23 +53930,27 @@ func _test_designed_level_313p1() -> void:
 	# --- Validator truth table: one violation per rule ---
 	var m: Dictionary
 	m = fx.duplicate(true)
-	m["format_version"] = 2
-	_assert(DL.validate(m) == "unsupported format_version 2",
+	m["format_version"] = 3
+	_assert(DL.validate(m) == "unsupported format_version 3",
 		"313P1: format_version gate")
+	m = fx.duplicate(true)
+	m["format_version"] = 1
+	_assert(DL.validate(m) == "unsupported format_version 1",
+		"313P1: v1 refuses — the amendment is a clean revision (nothing shipped publicly)")
 	m = fx.duplicate(true)
 	m["tuning"] = {"waves": 9}
 	_assert(DL.validate(m)
-			== "level carries tuning — refused in format v1",
+			== "level carries tuning — refused in format v2",
 		"313P1: tuning is a refused key (§4.2)")
 	m = fx.duplicate(true)
 	m["danger"] = 3
 	_assert(DL.validate(m)
-			== "level carries danger — refused in format v1",
+			== "level carries danger — refused in format v2",
 		"313P1: danger is a refused key (§4.2)")
 	m = fx.duplicate(true)
 	m["seed"] = 42
 	_assert(DL.validate(m)
-			== "level carries seed — refused in format v1",
+			== "level carries seed — refused in format v2",
 		"313P1: seed is a refused key (§4.2)")
 	m = fx.duplicate(true)
 	m["title"] = ""
@@ -54048,22 +54057,30 @@ func _test_designed_level_313p1() -> void:
 		"313P1: the cab transfer footprint is reserved floor")
 	var fx_ground: Dictionary = mk_fx.call("ground", {})
 	_assert(DL.validate(fx_ground) == "",
-		"313P1: the ground fixture (exit, no boss) validates")
+		"313P1: the ground fixture (exit, no boss area) validates")
 	var fx_middle: Dictionary = mk_fx.call("middle", {})
 	_assert(DL.validate(fx_middle) == "",
-		"313P1: the middle fixture (no exit, no boss) validates")
+		"313P1: the middle fixture (no exit, no boss area) validates")
 	m = fx_ground.duplicate(true)
 	m.erase("exit")
 	_assert(DL.validate(m) == "ground designs need exactly one exit",
 		"313P1: ground requires its exit")
-	m = fx_ground.duplicate(true)
-	m["boss"] = {"id": "boss_boar", "cell": [11, 5]}
-	_assert(DL.validate(m) == "boss is top-floor only",
-		"313P1: the boss slot is top-only")
 	m = fx.duplicate(true)
-	m.erase("boss")
-	_assert(DL.validate(m) == "top designs need exactly one boss",
-		"313P1: top requires its boss")
+	m["boss"] = {"id": "boss_boar", "cell": [11, 5]}
+	_assert(DL.validate(m) == "boss is refused in format v2 — "
+			+ "the Director chooses the boss; paint a boss "
+			+ "spawn area (b cells) instead",
+		"313P1: the authored boss slot is refused in v2 (the Director chooses the boss)")
+	m = fx.duplicate(true)
+	set_cell.call(m, 11, 5, ".")
+	set_cell.call(m, 12, 5, ".")
+	_assert(DL.validate(m)
+			== "top designs need a boss spawn area (b cells)",
+		"313P1: top requires its boss spawn area")
+	m = fx_ground.duplicate(true)
+	set_cell.call(m, 11, 5, "b")
+	_assert(DL.validate(m) == "boss spawn area is top-floor only",
+		"313P1: the boss spawn area is top-only")
 	m = fx.duplicate(true)
 	m["exit"] = [16, 13]
 	_assert(DL.validate(m) == "exit is ground-floor only",
@@ -54076,18 +54093,6 @@ func _test_designed_level_313p1() -> void:
 	m["exit"] = [0, 0]
 	_assert(DL.validate(m) == "exit is not on floor",
 		"313P1: the exit stands on floor")
-	m = fx.duplicate(true)
-	m["boss"] = {"id": "goblin", "cell": [11, 5]}
-	_assert(DL.validate(m) == "boss id goblin is not a boss",
-		"313P1: the boss slot takes boss ids only")
-	m = fx.duplicate(true)
-	m["boss"] = {"id": "boss_zzz", "cell": [11, 5]}
-	_assert(DL.validate(m) == "unknown mob id boss_zzz",
-		"313P1: the boss id must exist")
-	m = fx.duplicate(true)
-	m["boss"] = {"id": "boss_boar", "cell": [9, 3]}
-	_assert(DL.validate(m) == "boss is not on floor",
-		"313P1: the boss stands on floor")
 	m = fx.duplicate(true)
 	m["keys"] = [[3, 4]]
 	_assert(DL.validate(m) == "keys must number exactly 2",
@@ -54104,65 +54109,38 @@ func _test_designed_level_313p1() -> void:
 	var pl_of := func(d: Dictionary) -> Dictionary:
 		return d["placements"] as Dictionary
 	m = fx.duplicate(true)
-	(pl_of.call(m)["mobs"] as Array)[0] = \
-		{"id": "mob_zzz", "cell": [5, 10], "tier": 0}
-	_assert(DL.validate(m) == "unknown mob id mob_zzz",
-		"313P1: mob ids must exist")
+	pl_of.call(m)["mobs"] = [
+		{"id": "goblin", "cell": [5, 10], "tier": 0}]
+	_assert(DL.validate(m) == "authored mob placements are "
+			+ "refused in format v2 — the Director composes "
+			+ "mobs; paint mob spawn areas (m cells) instead",
+		"313P1: authored mob placements are refused in v2 (type/tier are the Director's)")
 	m = fx.duplicate(true)
-	(pl_of.call(m)["mobs"] as Array)[0] = \
-		{"id": "boss_boar", "cell": [5, 10], "tier": 0}
-	_assert(DL.validate(m) == "mob id boss_boar is a boss — "
-			+ "bosses belong in the boss slot",
-		"313P1: bosses are refused in mob placements")
-	m = fx.duplicate(true)
-	(pl_of.call(m)["mobs"] as Array)[0] = \
-		{"id": "goblin", "cell": [5, 10], "tier": 3}
-	_assert(DL.validate(m) == "mob tier must be 0, 1, or 2",
-		"313P1: tiers are the Director's steps only")
-	m = fx.duplicate(true)
-	(pl_of.call(m)["mobs"] as Array)[0] = \
-		{"id": "goblin", "cell": [9, 3], "tier": 0}
-	_assert(DL.validate(m) == "mob placement is not on floor",
-		"313P1: mobs stand on floor")
-	m = fx.duplicate(true)
-	(pl_of.call(m)["loot"] as Array)[0] = \
-		{"id": "item_zzz", "cell": [4, 16]}
-	_assert(DL.validate(m) == "unknown item id item_zzz",
-		"313P1: loot ids must exist")
-	m = fx.duplicate(true)
-	(pl_of.call(m)["loot"] as Array)[0] = \
-		{"id": "cereal_box", "cell": [4, 16]}
-	_assert(DL.validate(m) == "item cereal_box may not be placed "
-			+ "as loot (starting gear / supermarket-only)",
-		"313P1: supermarket loot is refused as loot")
-	m = fx.duplicate(true)
-	(pl_of.call(m)["loot"] as Array)[0] = \
-		{"id": "field_wrench", "cell": [4, 16]}
-	_assert(DL.validate(m) == "item field_wrench may not be placed "
-			+ "as loot (starting gear / supermarket-only)",
-		"313P1: starting gear is refused as loot")
+	pl_of.call(m)["loot"] = [{"id": "health_potion", "cell": [4, 16]}]
+	_assert(DL.validate(m) == "authored loot placements are "
+			+ "refused in format v2 — loot is Director-distributed",
+		"313P1: authored loot placements are refused in v2 (loot distribution is the Director's)")
 	m = fx.duplicate(true)
 	(pl_of.call(m)["props"] as Array)[0] = \
 		{"type": "prop_zzz", "cell": [3, 20], "rot": 0.0}
 	_assert(DL.validate(m) == "unknown prop type prop_zzz",
 		"313P1: prop types are the builder's whitelist")
 	m = fx.duplicate(true)
-	(pl_of.call(m)["mobs"] as Array).append(
-		{"id": "goblin", "cell": [3, 4], "tier": 0})
+	(pl_of.call(m)["props"] as Array).append(
+		{"type": "rock", "cell": [3, 4], "rot": 0.0})
 	_assert(DL.validate(m)
-			== "a key and a mob placement overlap at 3,4",
+			== "a key and a prop placement overlap at 3,4",
 		"313P1: claimed cells are claimed once")
 	m = fx.duplicate(true)
-	(pl_of.call(m)["mobs"] as Array)[0] = \
-		{"id": "goblin", "cell": [10, 16], "tier": 0}
+	set_cell.call(m, 10, 16, "m")
 	_assert(DL.validate(m)
-			== "mob placement is inside the spawn safety radius",
-		"313P1: mobs keep the spawn safety radius (§5.2)")
+			== "mob spawn cell 10,16 is inside the spawn safety radius",
+		"313P1: mob spawn areas keep the spawn safety radius (§5.2)")
 	m = fx.duplicate(true)
-	m["boss"] = {"id": "boss_boar", "cell": [11, 15]}
+	set_cell.call(m, 11, 15, "b")
 	_assert(DL.validate(m)
-			== "boss is inside the spawn safety radius",
-		"313P1: the boss keeps the spawn safety radius")
+			== "boss spawn cell 11,15 is inside the spawn safety radius",
+		"313P1: the boss spawn area keeps the spawn safety radius")
 	var fx_sealed_key: Dictionary = mk_fx.call("top",
 		{Vector2i(19, 4): "#", Vector2i(21, 4): "#",
 			Vector2i(20, 3): "#", Vector2i(20, 5): "#"})
@@ -54183,6 +54161,33 @@ func _test_designed_level_313p1() -> void:
 	_assert(DL.validate(fx_sealed_exit)
 			== "exit is unreachable from spawn",
 		"313P1: the exit is reachable (§4.4)")
+	# Spawn areas (the amendment's zones): existence + reachability.
+	m = fx.duplicate(true)
+	for zc in DL.mob_zone_cells(m):
+		set_cell.call(m, zc.x, zc.y, ".")
+	_assert(DL.validate(m)
+			== "level has no mob spawn area (m cells)",
+		"313P1: a design needs a mob spawn area (the Director needs somewhere to place)")
+	var fx_sealed_zone: Dictionary = mk_fx.call("top",
+		{Vector2i(3, 3): "#", Vector2i(5, 3): "#",
+			Vector2i(4, 2): "#", Vector2i(4, 4): "#"})
+	_assert(DL.validate(fx_sealed_zone)
+			== "mob spawn cell 4,3 is unreachable from spawn",
+		"313P1: every mob spawn cell is reachable (§4.4)")
+	_assert(DL.unreachable_floor_cells(fx_sealed_floor)
+			== [Vector2i(16, 20)],
+		"313P1: the editor's unreachable set IS the validator's flood result")
+	_assert(int(DL.budget_usage(fx)["prop_count"]) == 3,
+		"313P1: budget usage reads the authored props")
+	m = fx.duplicate(true)
+	m["boss"] = {"id": "boss_boar", "cell": [11, 5]}
+	(pl_of.call(m)["props"] as Array)[0] = \
+		{"type": "prop_zzz", "cell": [3, 20], "rot": 0.0}
+	var all_errs: Array = DL.validate_all(m)
+	_assert(all_errs.size() >= 2
+			and str(all_errs[0]).begins_with("boss is refused")
+			and all_errs.has("unknown prop type prop_zzz"),
+		"313P1: validate_all names ALL failures, not first-only (the editor readout)")
 	# Caps, over programmatically collected free safe cells.
 	var free_cells := func(d: Dictionary) -> Array:
 		var out: Array = []
@@ -54194,12 +54199,6 @@ func _test_designed_level_313p1() -> void:
 			claimed[s["cell"]] = true
 		for kc in DL.key_cells(d):
 			claimed[kc] = true
-		if d.has("boss"):
-			claimed[DL.boss_placement(d)["cell"]] = true
-		for mp in DL.mob_placements(d):
-			claimed[mp["cell"]] = true
-		for lp in DL.loot_placements(d):
-			claimed[lp["cell"]] = true
 		for pp in DL.prop_placements(d):
 			claimed[pp["cell"]] = true
 		for cz in 24:
@@ -54227,46 +54226,53 @@ func _test_designed_level_313p1() -> void:
 		var arr: Array = []
 		for i in count:
 			var c: Vector2i = fcells[i]
-			if kind == "mobs":
-				arr.append({"id": id, "cell": [c.x, c.y],
-					"tier": tier})
-			elif kind == "loot":
-				arr.append({"id": id, "cell": [c.x, c.y]})
-			else:
-				arr.append({"type": id, "cell": [c.x, c.y],
-					"rot": 0.0})
+			arr.append({"type": id, "cell": [c.x, c.y],
+				"rot": 0.0})
 		return arr
-	m = fx.duplicate(true)
-	pl_of.call(m)["mobs"] = fill.call("mobs", 41, "goblin", 0)
-	_assert(DL.validate(m) == "mob placements exceed the cap of 40",
-		"313P1: the mob count cap refuses")
-	m = fx.duplicate(true)
-	pl_of.call(m)["mobs"] = fill.call("mobs", 11, "gravewarden", 2)
-	_assert(DL.validate(m)
-			== "mob credit cost 1210 exceeds the cap of 625",
-		"313P1: the mob credit cap refuses (Director budget)")
-	m = fx.duplicate(true)
-	pl_of.call(m)["mobs"] = fill.call("mobs", 9, "slime", 1)
-	_assert(DL.validate(m) == "elite placements exceed the cap of 8",
-		"313P1: the elite cap refuses")
-	m = fx.duplicate(true)
-	pl_of.call(m)["mobs"] = fill.call("mobs", 3, "slime", 2)
-	_assert(DL.validate(m)
-			== "champion placements exceed the cap of 2",
-		"313P1: the champion cap refuses")
-	m = fx.duplicate(true)
-	pl_of.call(m)["loot"] = fill.call("loot", 21, "health_potion", 0)
-	_assert(DL.validate(m) == "loot placements exceed the cap of 20",
-		"313P1: the loot count cap refuses")
-	m = fx.duplicate(true)
-	pl_of.call(m)["loot"] = fill.call("loot", 9, "vault_gold_cache", 0)
-	_assert(DL.validate(m)
-			== "loot value 2250 exceeds the cap of 2000",
-		"313P1: the loot value cap refuses")
 	m = fx.duplicate(true)
 	pl_of.call(m)["props"] = fill.call("props", 201, "rock", 0)
 	_assert(DL.validate(m) == "prop placements exceed the cap of 200",
-		"313P1: the prop count cap refuses")
+		"313P1: the prop count cap refuses (the one cap that still gates authored content)")
+	# The §4.3 mob caps converted to Director-side budget
+	# parameters (the amendment): the Director composes a
+	# designed floor's waves under the cumulative envelope.
+	var AD = load("res://scripts/systems/ai_director.gd")
+	var dir1 = AD.new()
+	dir1.set_designed_budget(60, 3, 0, 0)
+	dir1.player_count = 1
+	dir1.start_wave(1)
+	_assert(dir1.credits <= 60.0,
+		"313P1: the designed credit envelope clamps the wave budget (formula would grant 75)")
+	var dcosts: Dictionary = AD.get_script_constant_map()["ENEMY_COSTS"]
+	var dstep := int(AD.get_script_constant_map()["UPGRADE_STEP_COST"])
+	var comp_cost := func(comp: Array) -> int:
+		var total := 0
+		for e in comp:
+			total += int(dcosts[e["type"]]) \
+				+ int(e["tier"]) * dstep
+		return total
+	var comp1: Array = dir1.get_wave_composition()
+	_assert(comp1.size() <= 3,
+		"313P1: the designed mob cap binds the Director's draft")
+	var tiers1 := true
+	for e in comp1:
+		if int(e["tier"]) != 0:
+			tiers1 = false
+	_assert(tiers1,
+		"313P1: the designed elite cap (0) binds the Director's upgrades")
+	_assert(comp_cost.call(comp1) <= 60,
+		"313P1: wave 1 composition spends within the envelope")
+	dir1.start_wave(2)
+	var comp2: Array = dir1.get_wave_composition()
+	_assert(comp_cost.call(comp1) + comp_cost.call(comp2) <= 60,
+		"313P1: the credit envelope is cumulative across the floor's waves")
+	_assert(comp1.size() + comp2.size() <= 3,
+		"313P1: the mob cap is cumulative across the floor's waves")
+	var dir2 = AD.new()
+	dir2.player_count = 1
+	dir2.start_wave(1)
+	_assert(dir2.credits == 75.0,
+		"313P1: without the designed envelope the Director budgets exactly as before")
 	# Spawn-spec variants that must pass.
 	var fx_points: Dictionary = fx.duplicate(true)
 	fx_points.erase("spawn_zone")
@@ -54306,8 +54312,12 @@ func _test_designed_level_313p1() -> void:
 			and prop_types.has("rubble") and prop_types.has("crate")
 			and prop_types.has("rock"),
 		"313P1: solid cells carry mazewall visuals; obstacles their own")
-	_assert(lay1.mob_spawns.size() == 4,
-		"313P1: mob spawns = 3 placements + the boss")
+	_assert(lay1.mob_spawns.size() == 8
+			and lay1.mob_spawns[0] == Vector3(-15, 0, -17),
+		"313P1: mob spawns = the painted mob area cells, row-major (the Director's placement pool)")
+	_assert(lay1.boss_spawns == [Vector3(-1, 0, -13),
+			Vector3(1, 0, -13)],
+		"313P1: boss spawns = the painted boss area cells")
 	var AnnexRes = load("res://scripts/station/station_annex.gd")
 	_assert(not bool(AnnexRes.plan(1, lay1).get("cleared", true))
 			and not bool(AnnexRes.plan(12345, lay1).get("cleared", true))
@@ -54386,8 +54396,13 @@ func _test_designed_level_313p1() -> void:
 		_assert(dlay != null and dlay.fingerprint()
 				== lay1.fingerprint(),
 			"313P1: the built floor IS the designed layout (fingerprint)")
-		_assert(int(dun.get("wave_state")) == 2,
-			"313P1: waves are replaced on a designed floor (§9.5)")
+		_assert(int(dun.get("wave_state")) == 0,
+			"313P1: waves RUN on a designed floor — the Director's system owns the floor (amendment)")
+		var ddir = dun.get("_director")
+		_assert(ddir != null and bool(ddir.get("designed_budget"))
+				and int(ddir.get("designed_credit_cap"))
+					== DL.DIRECTOR_CREDIT_CAP,
+			"313P1: the Director composes the designed floor under the PROPOSED budget envelope")
 		var modes := {}
 		var ft_script := load("res://scripts/world/floor_transfer.gd")
 		for child in dun.get_children():
@@ -54397,18 +54412,31 @@ func _test_designed_level_313p1() -> void:
 				and not modes.has("stair_up")
 				and not modes.has("exit"),
 			"313P1: the top floor's transfers are cab + stair_down")
+		_assert(int(dun.get("_keys_needed")) == 0
+				and dun.get_node("Pickups").get_child_count() == 0
+				and dun.get_node("Mobs").get_child_count() == 0,
+			"313P1: nothing authored spawns at floor start — mobs, boss and loot are the Director's; keys wait for the clear")
+		# Drive the final wave's clear: the authored keys land
+		# on their authored cells (never scattered).
+		var total_waves := int(DungeonScript
+			.get_script_constant_map()["TOTAL_WAVES"])
+		dun.set("wave", total_waves)
+		dun.call("_wave_cleared")
 		_assert(int(dun.get("_keys_needed")) == 2,
-			"313P1: the authored 2-key contract is armed")
+			"313P1: the authored 2-key contract arms on the final clear")
 		var key_nodes := 0
+		var key_xz := {}
 		for pk in dun.get_node("Pickups").get_children():
 			if str(pk.name).begins_with("Key_"):
 				key_nodes += 1
+				var pp := (pk as Node3D).position
+				key_xz[Vector2(snappedf(pp.x, 0.1),
+					snappedf(pp.z, 0.1))] = true
 		_assert(key_nodes == 2,
-			"313P1: both authored keys spawned as pickups")
-		_assert(dun.get_node("Pickups").get_child_count() == 4,
-			"313P1: pickups = 2 keys + 2 authored loot")
-		_assert(dun.get_node("Mobs").get_child_count() == 4,
-			"313P1: the authored mob set + boss spawned as placed")
+			"313P1: both authored keys spawned as pickups on the clear")
+		_assert(key_xz.has(Vector2(-17.0, -15.0))
+				and key_xz.has(Vector2(17.0, -15.0)),
+			"313P1: the keys stand on their authored cells (3,4) and (20,4)")
 		var obs = dun.get_node_or_null("Arena/Obstacles")
 		_assert(obs != null,
 			"313P1: the Obstacles body exists on a designed floor")
@@ -54455,3 +54483,264 @@ func _test_designed_level_313p1() -> void:
 		DL.clear_pending()
 		current_scene = saved_scene
 	print("[Playtest] Designed levels (313 P1) done.")
+
+
+func _test_level_editor_313p2() -> void:
+	print("[Playtest] Level editor (issue #313 P2)...")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	var ed_scene = load("res://scenes/ui/level_editor.tscn")
+	if ed_scene == null:
+		_assert(false, "313P2: the level editor scene loads (absent on the unmodified tree)")
+		_assert(false, "313P2: editor construction rules (surface missing)")
+		_assert(false, "313P2: editor save/load (surface missing)")
+		_assert(false, "313P2: editor test-play gate (surface missing)")
+		return
+	var ed = ed_scene.instantiate()
+	root.add_child(ed)
+	# The valid top fixture, built entirely through the
+	# editor's own tools (the fabricated-fixture doctrine:
+	# the format's own construction path).
+	var zone_cells: Array = [Vector2i(4, 3), Vector2i(5, 3),
+		Vector2i(6, 3), Vector2i(4, 4), Vector2i(5, 4),
+		Vector2i(6, 4), Vector2i(4, 5), Vector2i(6, 5)]
+	var build_fixture := func() -> void:
+		ed.new_level(24, "top", "city")
+		ed.set_level_title("Editor Fixture")
+		ed.commit_spawn_zone(Vector2i(10, 18), Vector2i(13, 20))
+		ed.set_tool("mob_zone")
+		for c in zone_cells:
+			ed.paint_cell(c)
+		ed.set_tool("boss_area")
+		ed.paint_cell(Vector2i(11, 5))
+		ed.paint_cell(Vector2i(12, 5))
+		ed.set_tool("key")
+		ed.paint_cell(Vector2i(3, 4))
+		ed.paint_cell(Vector2i(20, 4))
+		ed.set_prop_type("rock")
+		ed.paint_cell(Vector2i(3, 20))
+
+	# --- Spawn points: the 13th is refused ---
+	ed.new_level(24, "middle", "city")
+	ed.set_tool("spawn_point")
+	var pts12: Array = []
+	for pz in [3, 4]:
+		for px in range(2, 8):
+			pts12.append(Vector2i(px, pz))
+	for c in pts12:
+		ed.paint_cell(c)
+	_assert((ed.level_dict()["spawn_points"] as Array).size() == 12,
+		"313P2: 12 spawn points placed through the point tool")
+	ed.paint_cell(Vector2i(8, 3))
+	_assert((ed.level_dict()["spawn_points"] as Array).size() == 12,
+		"313P2: the 13th spawn point is refused")
+
+	# --- A tool-built level validates ---
+	build_fixture.call()
+	_assert(ed.validation_error() == "",
+		"313P2: a level built entirely through the editor's tools validates (got: %s)"
+			% ed.validation_error())
+
+	# --- Reserved cells are unpaintable ---
+	var h_res: String = ed.level_hash()
+	ed.set_tool("floor")
+	ed.paint_cell(Vector2i(0, 5))
+	ed.set_tool("solid")
+	ed.paint_cell(Vector2i(6, 1))
+	ed.paint_cell(Vector2i(8, 17))
+	ed.paint_cell(Vector2i(10, 18))
+	_assert(ed.level_hash() == h_res,
+		"313P2: paint attempts on border / annex row / transfer footprint / capacity cell change nothing (reserved)")
+
+	# --- Live validation: break, read, fix, clear ---
+	ed.set_tool("solid")
+	ed.paint_cell(Vector2i(3, 4))
+	_assert(ed.validation_error() == "key 0 is not on floor",
+		"313P2: an edit that breaks a rule surfaces its named refusal")
+	_assert(ed.validation_errors().has("key 0 is not on floor"),
+		"313P2: the readout carries the broken rule")
+	ed.set_tool("floor")
+	ed.paint_cell(Vector2i(3, 4))
+	_assert(ed.validation_error() == "",
+		"313P2: fixing the edit clears the readout")
+
+	# --- Unreachable highlight = the validator's flood set ---
+	ed.set_tool("solid")
+	for c in [Vector2i(15, 20), Vector2i(17, 20),
+			Vector2i(16, 19), Vector2i(16, 21)]:
+		ed.paint_cell(c)
+	_assert(ed.unreachable_cells() == [Vector2i(16, 20)],
+		"313P2: the unreachable highlight is exactly the sealed pocket cell")
+	ed.set_tool("erase")
+	for c in [Vector2i(15, 20), Vector2i(17, 20),
+			Vector2i(16, 19), Vector2i(16, 21)]:
+		ed.paint_cell(c)
+	_assert(ed.unreachable_cells().is_empty()
+			and ed.validation_error() == "",
+		"313P2: unsealing the pocket clears the highlight")
+
+	# --- Keys: the third is refused ---
+	ed.set_tool("key")
+	ed.paint_cell(Vector2i(5, 10))
+	_assert(DL.key_cells(ed.level_dict()).size() == 2,
+		"313P2: a third key is refused (exactly 2 by construction)")
+
+	# --- Boss area: erasing the last cell surfaces the rule ---
+	ed.set_tool("erase")
+	ed.paint_cell(Vector2i(11, 5))
+	ed.paint_cell(Vector2i(12, 5))
+	_assert(ed.validation_error()
+			== "top designs need a boss spawn area (b cells)",
+		"313P2: a top design without a boss area names the rule live")
+	ed.set_tool("boss_area")
+	ed.paint_cell(Vector2i(11, 5))
+	ed.paint_cell(Vector2i(12, 5))
+	_assert(ed.validation_error() == "",
+		"313P2: repainting the boss area restores validity")
+
+	# --- Exit: exactly one, by tool semantics ---
+	ed.new_level(24, "ground", "city")
+	ed.set_tool("exit")
+	ed.paint_cell(Vector2i(16, 13))
+	_assert(DL.exit_cell(ed.level_dict()) == Vector2i(16, 13),
+		"313P2: the exit tool places the exit")
+	ed.paint_cell(Vector2i(18, 13))
+	_assert(DL.exit_cell(ed.level_dict()) == Vector2i(18, 13),
+		"313P2: placing a second exit moves the first (exactly one)")
+	ed.set_tool("boss_area")
+	ed.paint_cell(Vector2i(11, 5))
+	_assert(DL.cell_char(ed.level_dict(), 11, 5) == ".",
+		"313P2: the boss area tool refuses on a ground design (top-floor only)")
+
+	# --- Prop cap refuses at placement ---
+	build_fixture.call()
+	var cand: Array = []
+	var snap: Dictionary = ed.level_dict()
+	for cz in range(2, 22):
+		for cx in range(2, 22):
+			if DL.cell_char(snap, cx, cz) == ".":
+				cand.append(Vector2i(cx, cz))
+	ed.set_prop_type("rock")
+	var ci := 0
+	while DL.prop_placements(ed.level_dict()).size() < 200 \
+			and ci < cand.size():
+		ed.paint_cell(cand[ci])
+		ci += 1
+	_assert(DL.prop_placements(ed.level_dict()).size() == 200,
+		"313P2: props fill to the cap through the palette")
+	var extra: Vector2i = cand[ci] if ci < cand.size() \
+		else Vector2i(-1, -1)
+	if extra.x >= 0:
+		ed.paint_cell(extra)
+	_assert(DL.prop_placements(ed.level_dict()).size() == 200,
+		"313P2: the placement that would exceed the prop cap does not land")
+
+	# --- Save / load / delete ---
+	build_fixture.call()
+	ed.new_level(24, "top", "city")
+	_assert(ed.save_level("Nope", false) == ed.validation_error()
+			and ed.validation_error() != "",
+		"313P2: save refuses an invalid level with the named rule")
+	build_fixture.call()
+	var h_save: String = ed.level_hash()
+	_assert(ed.save_level("Editor Fixture", false) == "",
+		"313P2: a valid level saves")
+	var path: String = DL.USER_DIR + "/Editor_Fixture.json"
+	var loaded: Dictionary = DL.load_local(path)
+	_assert(bool(loaded.get("ok", false))
+			and str(loaded.get("sha", "")) == h_save,
+		"313P2: the save round-trips through load_local to the identical hash")
+	_assert(FileAccess.get_file_as_string(path)
+			== DL.canonical_json(ed.level_dict()),
+		"313P2: the saved bytes are the format's canonical serialization")
+	_assert(ed.save_level("Editor Fixture", false) == "exists",
+		"313P2: a second save without overwrite refuses with the exists sentinel")
+	_assert(ed.save_level("Editor Fixture", true) == "",
+		"313P2: overwrite saves")
+	ed.new_level(24, "top", "city")
+	_assert(ed.load_level(path) == "" and ed.level_hash() == h_save,
+		"313P2: load restores the saved level byte for byte")
+	# Fix-up load: parseable-but-invalid loads; unparseable refuses.
+	var bad: Dictionary = ed.level_dict()
+	bad["keys"] = [[3, 4]]
+	var bad_path: String = DL.USER_DIR + "/Fixup_Test.json"
+	var bf := FileAccess.open(bad_path, FileAccess.WRITE)
+	bf.store_string(DL.canonical_json(bad))
+	bf.close()
+	_assert(ed.load_level(bad_path) == ""
+			and ed.validation_error() == "keys must number exactly 2",
+		"313P2: an invalid-but-parseable level loads for fix-up, its rule named")
+	var junk_path: String = DL.USER_DIR + "/Junk_Test.json"
+	var jf := FileAccess.open(junk_path, FileAccess.WRITE)
+	jf.store_string("{not a level")
+	jf.close()
+	_assert(ed.load_level(junk_path)
+			== "level is not valid JSON object",
+		"313P2: an unparseable file is refused at load")
+	DirAccess.remove_absolute(bad_path)
+	DirAccess.remove_absolute(junk_path)
+	_assert(ed.delete_level(path) == ""
+			and not FileAccess.file_exists(path),
+		"313P2: delete removes the local file")
+
+	# --- Test-play: gate, drive, return ---
+	build_fixture.call()
+	ed.new_level(24, "top", "city")
+	DL.clear_pending()
+	_assert(ed.prepare_test_play() == ed.validation_error()
+			and ed.validation_error() != ""
+			and not DL.has_pending(),
+		"313P2: an invalid level cannot test-play (the gate fires with the named rule, nothing stashed)")
+	build_fixture.call()
+	var h_play: String = ed.level_hash()
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var saved_fk: String = DungeonScript.get("floor_key")
+	var saved_fi: int = DungeonScript.get("floor_index")
+	var saved_rev: bool = DungeonScript.get("revealed")
+	var saved_step: int = DungeonScript.get("act1_step")
+	var saved_ctx: String = DungeonScript.get("act2_context")
+	var saved_ha: Dictionary = (DungeonScript.get(
+		"home_anchor") as Dictionary).duplicate()
+	var saved_next := [DungeonScript.get("next_theme_id"),
+		DungeonScript.get("next_seed"),
+		DungeonScript.get("next_level_number")]
+	var saved_scene = current_scene
+	_assert(ed.prepare_test_play() == "",
+		"313P2: a valid level passes the test-play gate")
+	_assert(DL.has_pending(),
+		"313P2: test-play sets the pending seam")
+	var dun = load("res://scenes/dungeon/dungeon.tscn").instantiate()
+	root.add_child(dun)
+	current_scene = dun
+	var pdata: Dictionary = dun.get("_designed_data")
+	_assert(not pdata.is_empty(),
+		"313P2: the dungeon consumed the test-play design")
+	var play_lay = dun.get("_layout")
+	_assert(play_lay != null and play_lay.fingerprint()
+			== DL.build_layout(ed.level_dict()).fingerprint(),
+		"313P2: the test-play floor IS the editor's design (fingerprint)")
+	_assert(int(dun.get("wave_state")) == 0,
+		"313P2: the test-play floor runs the Director's waves")
+	root.remove_child(dun)
+	dun.queue_free()
+	DungeonScript.set("floor_key", saved_fk)
+	DungeonScript.set("floor_index", saved_fi)
+	DungeonScript.set("revealed", saved_rev)
+	DungeonScript.set("act1_step", saved_step)
+	DungeonScript.set("act2_context", saved_ctx)
+	DungeonScript.set("home_anchor", saved_ha)
+	DungeonScript.set("next_theme_id", saved_next[0])
+	DungeonScript.set("next_seed", saved_next[1])
+	DungeonScript.set("next_level_number", saved_next[2])
+	DL.clear_pending()
+	current_scene = saved_scene
+	# Return: a fresh editor instance restores the stash —
+	# the level comes back byte for byte.
+	var ed2 = ed_scene.instantiate()
+	root.add_child(ed2)
+	_assert(ed2.level_hash() == h_play,
+		"313P2: returning from test-play restores the level with bytes unchanged (hash equality)")
+	root.remove_child(ed2)
+	ed2.queue_free()
+	root.remove_child(ed)
+	ed.queue_free()
+	print("[Playtest] Level editor (313 P2) done.")

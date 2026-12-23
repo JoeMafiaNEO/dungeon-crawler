@@ -1,14 +1,26 @@
 class_name DesignedLevel
 extends RefCounted
-## Issue #313 P1 — the DesignedLevel format, the shared validator,
-## and the designed-floor loader (local files only; Workshop/UGC
-## wiring is P3).
+## Issue #313 P1 + the P2 amendment (Jesse's ruling, 2026-12-23)
+## — the DesignedLevel format, the shared validator, and the
+## designed-floor loader (local files only; Workshop/UGC wiring
+## is P3).
+##
+## The ruling's model: the author paints WHERE things can
+## happen; the Director owns everything else. Mob cap, mob
+## type, mob tier, and loot distribution are never author
+## inputs — composition is the Director's, exactly as on
+## generated floors (the themed buildings rely on it). What the
+## author controls: the layout, the theme, the player spawn,
+## the exit, the keys, the props — and the spawn AREAS: grid
+## cells painted "m" (mob spawn area) and "b" (boss spawn
+## area) say where the Director's mobs and the floor's boss
+## may appear.
 ##
 ## The format (spec §2): versioned canonical JSON mirroring
 ## WarlordMap — recursively key-sorted, SHA-256 over the canonical
 ## bytes is the content identity (the version pin, §3.2).
 ##
-##   format_version (1), title, author_name (self-declared display
+##   format_version (2), title, author_name (self-declared display
 ##   fallback only — the entry credit comes from the manifest, §2),
 ##   theme_family (closed palette: the BuildingTheme families),
 ##   floor_role ("ground" | "middle" | "top"),
@@ -17,13 +29,20 @@ extends RefCounted
 ##     "." floor, "#" solid (wall semantics — built by the arena
 ##     builder extension, §1.2 trap 1), "P" pillar obstacle,
 ##     "R" rubble obstacle, "C" crate obstacle,
+##     "m" mob spawn area (floor the Director may spawn at),
+##     "b" boss spawn area (floor the boss may appear on,
+##     top designs only),
 ##   spawn_zone {x, z, w, h} (cells) and/or spawn_points [[x, z] x12],
 ##   exit [x, z] (ground designs, exactly one),
-##   boss {"id", "cell": [x, z]} (top designs, exactly one),
-##   keys [[x, z], [x, z]] (exactly 2, §4.3),
-##   placements: {"mobs": [{"id", "cell", "tier"}],
-##                "loot": [{"id", "cell"}],
-##                "props": [{"type", "cell", "rot"}]}
+##   keys [[x, z], [x, z]] (exactly 2, §4.3 — structural
+##     objective items, authored as placed; not loot),
+##   placements: {"props": [{"type", "cell", "rot"}]}
+##
+## Format v1's authored content — placements.mobs (id/tier/
+## cell), placements.loot, and the boss slot — is REFUSED in
+## v2, by name (see _validate_placements and the boss refusal
+## in validate): nothing has shipped publicly, so v2 is a
+## clean revision and v1 files refuse as unsupported.
 ##
 ## Refused keys (§4.2, Warlord precedent — budget/exploit caps by
 ## refusal): tuning, difficulty, loot_multiplier, seed, danger,
@@ -47,18 +66,26 @@ extends RefCounted
 ## smaller parties take a deterministic prefix (sorted-peer
 ## assignment is the scatter runtime's concern, P5).
 ##
-## Caps marked PROPOSED are new balance numbers (§4.3: Jesse's,
-## proposed in the build, not invented silently): mob count 40,
-## mob credit-equivalent 625 (the AI Director's full 5-wave solo
-## budget: sum of (50 + 25*wave) for wave 1..5), elites 8,
-## champions 2, loot count 20, loot sell-value 2000, props 200.
+## The §4.3 numbers marked PROPOSED are Jesse's balance calls,
+## proposed in the build, not invented silently. Under the P2
+## amendment they convert from validator caps on authored
+## content to Director-side budget parameters (the DIRECTOR_*
+## block below): on a designed floor the Director composes
+## under a per-floor envelope — mob count 40, credit total 625
+## (the Director's full 5-wave solo budget: sum of
+## (50 + 25*wave) for wave 1..5), elites 8, champions 2. The
+## prop cap (200) remains a validator cap because props remain
+## authored. The v1 loot caps (count 20, value 2000) retire:
+## loot on a designed floor is the game's own drops + clear
+## shower, identical to a generated floor, so no author-side
+## object remains for them to cap.
 ##
 ## Validation cannot prove (§4.5): fun/fairness, mob nav behavior,
 ## crowd behavior, performance, Workshop availability. Stated,
 ## not hidden.
 
-const FORMAT_VERSION := 1
-const SUPPORTED_VERSIONS: Array[int] = [1]
+const FORMAT_VERSION := 2
+const SUPPORTED_VERSIONS: Array[int] = [2]
 const BYTE_CAP := 65536
 const GRID_MIN := 24
 const GRID_MAX := 64
@@ -76,7 +103,9 @@ const FLOOR_ROLES: Array[String] = ["ground", "middle", "top"]
 
 const CELL_FLOOR := "."
 const CELL_SOLID := "#"
-const ALPHABET: Array[String] = [".", "#", "P", "R", "C"]
+const CELL_MOB_ZONE := "m"
+const CELL_BOSS_AREA := "b"
+const ALPHABET: Array[String] = [".", "#", "P", "R", "C", "m", "b"]
 ## Obstacle alphabet char -> PropBuilder visual type.
 const OBSTACLE_VISUALS := {"P": "pillar", "R": "rubble", "C": "crate"}
 ## The validator's own prop whitelist (§4.3): every type
@@ -97,21 +126,22 @@ const ZONE_ROWS := 3
 ## Minimum spacing between distributed capacity points: the 0.8 m
 ## capsule diameter plus margin (§5.2).
 const MIN_POINT_SPACING := 1.2
-## Authored mobs/boss keep this far from every capacity point —
-## the runtime's own mob-spawn precedent (§5.2: >= 8 m).
+## Spawn-area cells (m / b) keep this far from every capacity
+## point — the runtime's own mob-spawn precedent (§5.2: >= 8 m).
 const MOB_SAFETY_RADIUS := 8.0
 
-## PROPOSED caps (§4.3 — Jesse's numbers, proposed in this build).
-const MOB_COUNT_CAP := 40
-const MOB_CREDIT_CAP := 625
-const ELITE_CAP := 8
-const CHAMPION_CAP := 2
-const LOOT_COUNT_CAP := 20
-const LOOT_VALUE_CAP := 2000
+## PROPOSED Director budget parameters (§4.3, converted by the
+## P2 amendment — Jesse's numbers, proposed in this build; the
+## Director enforces them on designed floors via
+## AIDirector.set_designed_budget; they gate nothing the
+## author writes).
+const DIRECTOR_MOB_CAP := 40
+const DIRECTOR_CREDIT_CAP := 625
+const DIRECTOR_ELITE_CAP := 8
+const DIRECTOR_CHAMPION_CAP := 2
+## PROPOSED validator cap (§4.3): props are authored, so their
+## cap still refuses at validation.
 const PROP_COUNT_CAP := 200
-## Yardstick for mobs the Director menu does not price
-## (stone_sentry, slime_small): the menu's priciest entry.
-const DEFAULT_MOB_COST := 30
 
 ## Transfer offsets from the spawn anchor — mirrored from
 ## Dungeon._spawn_floor_transfers (the reservation is computed
@@ -125,9 +155,6 @@ const TRANSFER_OFFSETS := {
 const USER_DIR := "user://designed_levels"
 
 static var _pending: Dictionary = {}
-static var _mob_cache: Dictionary = {}
-static var _item_cache: Dictionary = {}
-static var _cost_cache: Dictionary = {}
 
 
 # --- Canonical JSON + SHA-256 (mirrors WarlordMap) ---
@@ -234,68 +261,6 @@ static func role_matches(role: String, floor_index: int,
 	return false
 
 
-# --- Data sources (validator-side, no autoloads: the same
-# directory scans ItemDB and the mob loader perform) ---
-
-## id -> {"is_boss": bool} for every res://data/mobs/*.tres.
-static func _mob_table() -> Dictionary:
-	if not _mob_cache.is_empty():
-		return _mob_cache
-	var dir := DirAccess.open("res://data/mobs")
-	if dir != null:
-		for fname in dir.get_files():
-			if fname.ends_with(".remap"):
-				fname = fname.get_basename()
-			if not fname.ends_with(".tres"):
-				continue
-			var md := load("res://data/mobs/" + fname) as MobData
-			if md != null and not md.id.is_empty():
-				_mob_cache[md.id] = {"is_boss": md.is_boss}
-	return _mob_cache
-
-
-## id -> {"sell_value", "starting_gear", "supermarket_loot"} for
-## every res://data/items/*.tres (ItemDB's own scan, §4.2/§4.3).
-static func _item_table() -> Dictionary:
-	if not _item_cache.is_empty():
-		return _item_cache
-	var dir := DirAccess.open("res://data/items")
-	if dir != null:
-		for fname in dir.get_files():
-			if fname.ends_with(".remap"):
-				fname = fname.get_basename()
-			if not fname.ends_with(".tres"):
-				continue
-			var it := load("res://data/items/" + fname) as ItemData
-			if it != null and not it.id.is_empty():
-				_item_cache[it.id] = {
-					"sell_value": it.sell_value,
-					"starting_gear": it.starting_gear,
-					"supermarket_loot": it.supermarket_loot}
-	return _item_cache
-
-
-## The AI Director's price menu + upgrade step (the §4.3
-## yardstick), read from the Director script's own constants.
-static func _director_costs() -> Dictionary:
-	if not _cost_cache.is_empty():
-		return _cost_cache
-	var script := load("res://scripts/systems/ai_director.gd")
-	if script != null:
-		var consts: Dictionary = script.get_script_constant_map()
-		_cost_cache = {
-			"costs": consts.get("ENEMY_COSTS", {}),
-			"step": int(consts.get("UPGRADE_STEP_COST", 40))}
-	return _cost_cache
-
-
-static func mob_cost(mob_id: String, tier: int) -> int:
-	var dc := _director_costs()
-	var costs: Dictionary = dc.get("costs", {})
-	var base := int(costs.get(mob_id, DEFAULT_MOB_COST))
-	return base + tier * int(dc.get("step", 40))
-
-
 # --- Geometry helpers (shared by validator + loader) ---
 
 ## A LevelLayout used purely for cell math (never built from).
@@ -393,14 +358,6 @@ static func exit_cell(data: Dictionary) -> Vector2i:
 	return _cell_of(data.get("exit", []))
 
 
-static func boss_placement(data: Dictionary) -> Dictionary:
-	var b := _dict(data.get("boss", {}))
-	if b.is_empty():
-		return {}
-	return {"id": str(b.get("id", "")),
-		"cell": _cell_of(b.get("cell", []))}
-
-
 static func key_cells(data: Dictionary) -> Array:
 	var out: Array = []
 	for k in _arr(data.get("keys", [])):
@@ -408,26 +365,31 @@ static func key_cells(data: Dictionary) -> Array:
 	return out
 
 
+## The authored spawn areas, as grid cells in row-major order:
+## the cells painted "m" (where the Director's mobs may
+## appear) and "b" (where the floor's boss may appear).
+static func mob_zone_cells(data: Dictionary) -> Array:
+	return _cells_with_char(data, CELL_MOB_ZONE)
+
+
+static func boss_area_cells(data: Dictionary) -> Array:
+	return _cells_with_char(data, CELL_BOSS_AREA)
+
+
+static func _cells_with_char(data: Dictionary, ch: String) -> Array:
+	var out: Array = []
+	var n := int(data.get("grid_size", 0))
+	var rows := grid_rows(data)
+	if rows.size() != n:
+		return out
+	for cz in n:
+		for cx in n:
+			if cell_char(data, cx, cz) == ch:
+				out.append(Vector2i(cx, cz))
+	return out
+
+
 ## Normalized placement lists (typed cells, spec order).
-static func mob_placements(data: Dictionary) -> Array:
-	var out: Array = []
-	for m in _arr(_dict(data.get("placements", {})).get("mobs", [])):
-		var md := _dict(m)
-		out.append({"id": str(md.get("id", "")),
-			"cell": _cell_of(md.get("cell", [])),
-			"tier": int(md.get("tier", 0))})
-	return out
-
-
-static func loot_placements(data: Dictionary) -> Array:
-	var out: Array = []
-	for m in _arr(_dict(data.get("placements", {})).get("loot", [])):
-		var md := _dict(m)
-		out.append({"id": str(md.get("id", "")),
-			"cell": _cell_of(md.get("cell", []))})
-	return out
-
-
 static func prop_placements(data: Dictionary) -> Array:
 	var out: Array = []
 	for m in _arr(_dict(data.get("placements", {})).get("props", [])):
@@ -472,7 +434,7 @@ static func validate(data_in: Variant,
 		return "unsupported format_version %d" % ver
 	for key in REFUSED_KEYS:
 		if data.has(key):
-			return "level carries %s — refused in format v1" % key
+			return "level carries %s — refused in format v2" % key
 	# §4.2 strings: length-capped + sanitized.
 	var title := str(data.get("title", ""))
 	if title.strip_edges() != title or title.length() < 1 \
@@ -529,6 +491,65 @@ static func validate(data_in: Variant,
 	var spawn_err := _validate_spawn(data, n)
 	if spawn_err != "":
 		return spawn_err
+	# Structure: transfers, the boss refusal, exit/boss area by
+	# role, keys (its own group so the editor's all-failures
+	# readout can name its verdict independently).
+	var struct_err := _validate_structure(data, n)
+	if struct_err != "":
+		return struct_err
+	# Placements: shape + per-class rules (§4.2/§4.3).
+	var pl_err := _validate_placements(data)
+	if pl_err != "":
+		return pl_err
+	# Occupancy: every claimed cell is claimed once.
+	var occ_err := _validate_occupancy(data)
+	if occ_err != "":
+		return occ_err
+	# Spawn areas (§5.2 shape, the amendment's zones): existence
+	# + spawn safety — the areas keep off the player spawn.
+	var zone_err := _validate_zones(data)
+	if zone_err != "":
+		return zone_err
+	# Reachability (§4.4): flood-fill from the capacity points;
+	# every required target — and every floor cell — reachable.
+	# (P1 has no decorative-enclosure marker in the format, so an
+	# unreachable floor cell is refused, not exempted.)
+	var reached := _flood_reach(data)
+	for spot in transfer_spots(data):
+		if not reached.has(spot["cell"]):
+			return "the %s transfer spot is unreachable from spawn" \
+				% str(spot["name"])
+	if data.has("exit") and not reached.has(exit_cell(data)):
+		return "exit is unreachable from spawn"
+	var keys := key_cells(data)
+	for i in keys.size():
+		if not reached.has(keys[i]):
+			return "key %d is unreachable from spawn" % i
+	for zc in mob_zone_cells(data):
+		if not reached.has(zc):
+			return "mob spawn cell %d,%d is unreachable " \
+				% [zc.x, zc.y] + "from spawn"
+	for zc in boss_area_cells(data):
+		if not reached.has(zc):
+			return "boss spawn cell %d,%d is unreachable " \
+				% [zc.x, zc.y] + "from spawn"
+	for pp in prop_placements(data):
+		if not reached.has(pp["cell"]):
+			return "prop placement is unreachable from spawn"
+	for cz in n:
+		for cx in n:
+			if cell_char(data, cx, cz) == CELL_FLOOR \
+					and not reached.has(Vector2i(cx, cz)):
+				return "floor cell %d,%d is unreachable from spawn" \
+					% [cx, cz]
+	return ""
+
+
+## The structural rules: transfer footprints on floor, the
+## authored-boss refusal, exit / boss area by role, and the
+## keys. A group of validate() (extracted so validate_all can
+## surface its verdict alongside the first refusal).
+static func _validate_structure(data: Dictionary, n: int) -> String:
 	# Transfer reservation: the runtime's spots land on floor.
 	for spot in transfer_spots(data):
 		var cell: Vector2i = spot["cell"]
@@ -538,46 +559,38 @@ static func validate(data_in: Variant,
 		if cell_char(data, cell.x, cell.y) != CELL_FLOOR:
 			return "the %s transfer spot is not on floor " \
 				% str(spot["name"]) + "(reserved footprint)"
-	# Exit / boss by role (§4.1: exactly-one, position-bound).
+	# The authored boss slot is refused in v2 (Jesse's ruling):
+	# the Director chooses the boss; the author paints the boss
+	# spawn area instead.
+	if data.has("boss"):
+		return "boss is refused in format v2 — the Director " \
+			+ "chooses the boss; paint a boss spawn area " \
+			+ "(b cells) instead"
+	# Exit / boss area by role (§4.1: exactly-one, position-bound).
 	var role := str(data.get("floor_role", ""))
 	var has_exit := data.has("exit")
-	var has_boss := data.has("boss")
+	var boss_cells := boss_area_cells(data)
 	if role == "ground":
 		if not has_exit:
 			return "ground designs need exactly one exit"
-		if has_boss:
-			return "boss is top-floor only"
+		if not boss_cells.is_empty():
+			return "boss spawn area is top-floor only"
 	elif role == "top":
-		if not has_boss:
-			return "top designs need exactly one boss"
+		if boss_cells.is_empty():
+			return "top designs need a boss spawn area (b cells)"
 		if has_exit:
 			return "exit is ground-floor only"
 	else:
 		if has_exit:
 			return "exit is ground-floor only"
-		if has_boss:
-			return "boss is top-floor only"
+		if not boss_cells.is_empty():
+			return "boss spawn area is top-floor only"
 	if has_exit:
 		var ec := exit_cell(data)
 		if ec.x < 0:
 			return "exit must be [x, z]"
 		if cell_char(data, ec.x, ec.y) != CELL_FLOOR:
 			return "exit is not on floor"
-	var boss := boss_placement(data)
-	if has_boss:
-		if boss.is_empty() or str(boss.get("id", "")) == "":
-			return "boss must be {id, cell}"
-		var bid := str(boss["id"])
-		var mobs := _mob_table()
-		if not mobs.has(bid):
-			return "unknown mob id %s" % bid
-		if not bool((mobs[bid] as Dictionary).get("is_boss", false)):
-			return "boss id %s is not a boss" % bid
-		var bc: Vector2i = boss["cell"]
-		if bc.x < 0:
-			return "boss cell must be [x, z]"
-		if cell_char(data, bc.x, bc.y) != CELL_FLOOR:
-			return "boss is not on floor"
 	# Keys (§4.3): exactly 2, authored, on floor.
 	var keys := key_cells(data)
 	if keys.size() != 2:
@@ -590,62 +603,66 @@ static func validate(data_in: Variant,
 			return "key %d is not on floor" % i
 	if keys[0] == keys[1]:
 		return "keys must be on distinct cells"
-	# Placements: shape + per-class rules (§4.2/§4.3).
-	var pl_err := _validate_placements(data)
-	if pl_err != "":
-		return pl_err
-	# Occupancy: every claimed cell is claimed once.
-	var occ_err := _validate_occupancy(data)
-	if occ_err != "":
-		return occ_err
-	# Spawn safety (§5.2): authored mobs/boss keep off the spawn.
-	var cap := capacity_points(data)
-	var l := _math_layout(data)
-	for mp in mob_placements(data):
-		var mc: Vector2i = mp["cell"]
-		var mw := l.cell_to_world(mc.x, mc.y)
-		for cp in cap:
-			if mw.distance_to(cp) < MOB_SAFETY_RADIUS:
-				return "mob placement is inside the spawn " \
-					+ "safety radius"
-	if has_boss:
-		var bc2: Vector2i = boss["cell"]
-		var bw := l.cell_to_world(bc2.x, bc2.y)
-		for cp in cap:
-			if bw.distance_to(cp) < MOB_SAFETY_RADIUS:
-				return "boss is inside the spawn safety radius"
-	# Reachability (§4.4): flood-fill from the capacity points;
-	# every required target — and every floor cell — reachable.
-	# (P1 has no decorative-enclosure marker in the format, so an
-	# unreachable floor cell is refused, not exempted.)
+	return ""
+
+
+## Editor readout (§5.3): validate() names the FIRST failing
+## rule; the editor shows ALL of them. Returns the first
+## refusal plus each independent rule-group's own verdict
+## (spawn, structure, zones, placements, occupancy) and an
+## unreachable-floor summary, deduplicated, in a stable order.
+## The groups only run when the grid shape parses (their cell
+## reads are meaningless otherwise).
+static func validate_all(data_in: Variant) -> Array:
+	var out: Array = []
+	var first := validate(data_in)
+	if first != "":
+		out.append(first)
+	if not (data_in is Dictionary):
+		return out
+	var data: Dictionary = data_in
+	var n := int(data.get("grid_size", 0))
+	if n < GRID_MIN or n > GRID_MAX or grid_rows(data).size() != n:
+		return out
+	for e in [_validate_spawn(data, n), _validate_structure(data, n),
+			_validate_zones(data), _validate_placements(data),
+			_validate_occupancy(data)]:
+		if e != "" and e not in out:
+			out.append(e)
+	var un := unreachable_floor_cells(data)
+	if not un.is_empty():
+		var line := "unreachable floor cells: %d (first at %d,%d)" \
+			% [un.size(), un[0].x, un[0].y]
+		if line not in out:
+			out.append(line)
+	return out
+
+
+## The §4.4 flood-fill, exposed for the editor's unreachable
+## highlight (§5.3): every walkable cell (floor + spawn areas)
+## the fill cannot reach from the capacity points, row-major.
+## Empty when the spawn spec yields no capacity points (no
+## seed, no highlight).
+static func unreachable_floor_cells(data: Dictionary) -> Array:
+	var out: Array = []
+	if capacity_points(data).is_empty():
+		return out
 	var reached := _flood_reach(data)
-	for spot in transfer_spots(data):
-		if not reached.has(spot["cell"]):
-			return "the %s transfer spot is unreachable from spawn" \
-				% str(spot["name"])
-	if has_exit and not reached.has(exit_cell(data)):
-		return "exit is unreachable from spawn"
-	if has_boss and not reached.has(boss["cell"]):
-		return "boss is unreachable from spawn"
-	for i in keys.size():
-		if not reached.has(keys[i]):
-			return "key %d is unreachable from spawn" % i
-	for mp in mob_placements(data):
-		if not reached.has(mp["cell"]):
-			return "mob placement is unreachable from spawn"
-	for lp in loot_placements(data):
-		if not reached.has(lp["cell"]):
-			return "loot placement is unreachable from spawn"
-	for pp in prop_placements(data):
-		if not reached.has(pp["cell"]):
-			return "prop placement is unreachable from spawn"
+	var n := int(data.get("grid_size", 0))
 	for cz in n:
 		for cx in n:
-			if cell_char(data, cx, cz) == CELL_FLOOR \
+			if _is_walkable(cell_char(data, cx, cz)) \
 					and not reached.has(Vector2i(cx, cz)):
-				return "floor cell %d,%d is unreachable from spawn" \
-					% [cx, cz]
-	return ""
+				out.append(Vector2i(cx, cz))
+	return out
+
+
+## What the editor's budget meters read (§5.3): the authored
+## usage against the caps that still gate authored content
+## (props). The Director's budget is not an author control —
+## the editor displays the DIRECTOR_* parameters read-only.
+static func budget_usage(data: Dictionary) -> Dictionary:
+	return {"prop_count": prop_placements(data).size()}
 
 
 static func _validate_spawn(data: Dictionary, n: int) -> String:
@@ -697,68 +714,48 @@ static func _validate_spawn(data: Dictionary, n: int) -> String:
 	return ""
 
 
+## Spawn areas: a design needs at least one mob spawn cell,
+## and every spawn-area cell (mob + boss) keeps the spawn
+## safety radius from every capacity point (§5.2 geometry,
+## carried to the amendment's zones). Reachability is checked
+## in validate()'s flood section.
+static func _validate_zones(data: Dictionary) -> String:
+	var zones := mob_zone_cells(data)
+	if zones.is_empty():
+		return "level has no mob spawn area (m cells)"
+	var cap := capacity_points(data)
+	var l := _math_layout(data)
+	for zc in zones:
+		var w := l.cell_to_world(zc.x, zc.y)
+		for cp in cap:
+			if w.distance_to(cp) < MOB_SAFETY_RADIUS:
+				return "mob spawn cell %d,%d is inside the " \
+					% [zc.x, zc.y] + "spawn safety radius"
+	for zc in boss_area_cells(data):
+		var w := l.cell_to_world(zc.x, zc.y)
+		for cp in cap:
+			if w.distance_to(cp) < MOB_SAFETY_RADIUS:
+				return "boss spawn cell %d,%d is inside the " \
+					% [zc.x, zc.y] + "spawn safety radius"
+	return ""
+
+
 static func _validate_placements(data: Dictionary) -> String:
 	var pl: Variant = data.get("placements", {})
 	if not (pl is Dictionary):
 		return "placements must be an object"
-	var mobs := mob_placements(data)
-	var mob_table := _mob_table()
-	if mobs.size() > MOB_COUNT_CAP:
-		return "mob placements exceed the cap of %d" % MOB_COUNT_CAP
-	var credits := 0
-	var elites := 0
-	var champions := 0
-	for mp in mobs:
-		var mid := str(mp["id"])
-		var mc: Vector2i = mp["cell"]
-		if mc.x < 0:
-			return "mob placement cell must be [x, z]"
-		if not mob_table.has(mid):
-			return "unknown mob id %s" % mid
-		if bool((mob_table[mid] as Dictionary).get("is_boss", false)):
-			return "mob id %s is a boss — bosses belong " % mid \
-				+ "in the boss slot"
-		var tier := int(mp["tier"])
-		if tier < 0 or tier > 2:
-			return "mob tier must be 0, 1, or 2"
-		if cell_char(data, mc.x, mc.y) != CELL_FLOOR:
-			return "mob placement is not on floor"
-		credits += mob_cost(mid, tier)
-		if tier == 1:
-			elites += 1
-		elif tier == 2:
-			champions += 1
-	if credits > MOB_CREDIT_CAP:
-		return "mob credit cost %d exceeds the cap of %d" \
-			% [credits, MOB_CREDIT_CAP]
-	if elites > ELITE_CAP:
-		return "elite placements exceed the cap of %d" % ELITE_CAP
-	if champions > CHAMPION_CAP:
-		return "champion placements exceed the cap of %d" \
-			% CHAMPION_CAP
-	var loot := loot_placements(data)
-	var item_table := _item_table()
-	if loot.size() > LOOT_COUNT_CAP:
-		return "loot placements exceed the cap of %d" % LOOT_COUNT_CAP
-	var value := 0
-	for lp in loot:
-		var iid := str(lp["id"])
-		var lc: Vector2i = lp["cell"]
-		if lc.x < 0:
-			return "loot placement cell must be [x, z]"
-		if not item_table.has(iid):
-			return "unknown item id %s" % iid
-		var it: Dictionary = item_table[iid]
-		if bool(it.get("starting_gear", false)) \
-				or bool(it.get("supermarket_loot", false)):
-			return "item %s may not be placed as loot " % iid \
-				+ "(starting gear / supermarket-only)"
-		if cell_char(data, lc.x, lc.y) != CELL_FLOOR:
-			return "loot placement is not on floor"
-		value += int(it.get("sell_value", 0))
-	if value > LOOT_VALUE_CAP:
-		return "loot value %d exceeds the cap of %d" \
-			% [value, LOOT_VALUE_CAP]
+	# Authored mobs and loot are refused in v2 (Jesse's ruling):
+	# the Director composes mobs and distributes loot. The keys
+	# stay authored (structural, checked in validate); props
+	# are the only placements left.
+	var pld := _dict(pl)
+	if not _arr(pld.get("mobs", [])).is_empty():
+		return "authored mob placements are refused in " \
+			+ "format v2 — the Director composes mobs; " \
+			+ "paint mob spawn areas (m cells) instead"
+	if not _arr(pld.get("loot", [])).is_empty():
+		return "authored loot placements are refused in " \
+			+ "format v2 — loot is Director-distributed"
 	var props := prop_placements(data)
 	if props.size() > PROP_COUNT_CAP:
 		return "prop placements exceed the cap of %d" % PROP_COUNT_CAP
@@ -794,28 +791,22 @@ static func _validate_occupancy(data: Dictionary) -> String:
 		var e3: String = claim.call(exit_cell(data), "the exit")
 		if e3 != "":
 			return e3
-	if data.has("boss"):
-		var e4: String = claim.call(boss_placement(data)["cell"],
-			"the boss")
-		if e4 != "":
-			return e4
 	for kc in key_cells(data):
 		var e5: String = claim.call(kc, "a key")
 		if e5 != "":
 			return e5
-	for mp in mob_placements(data):
-		var e6: String = claim.call(mp["cell"], "a mob placement")
-		if e6 != "":
-			return e6
-	for lp in loot_placements(data):
-		var e7: String = claim.call(lp["cell"], "a loot placement")
-		if e7 != "":
-			return e7
 	for pp in prop_placements(data):
 		var e8: String = claim.call(pp["cell"], "a prop placement")
 		if e8 != "":
 			return e8
 	return ""
+
+
+## Walkable for the flood: plain floor plus the two spawn-area
+## chars (areas are floor cells with spawn semantics).
+static func _is_walkable(ch: String) -> bool:
+	return ch == CELL_FLOOR or ch == CELL_MOB_ZONE \
+		or ch == CELL_BOSS_AREA
 
 
 ## Flood-fill over floor cells from every capacity point's cell
@@ -825,7 +816,7 @@ static func _flood_reach(data: Dictionary) -> Dictionary:
 	var reached := {}
 	var stack: Array = []
 	for c in capacity_cells(data):
-		if cell_char(data, c.x, c.y) == CELL_FLOOR \
+		if _is_walkable(cell_char(data, c.x, c.y)) \
 				and not reached.has(c):
 			reached[c] = true
 			stack.append(c)
@@ -839,7 +830,7 @@ static func _flood_reach(data: Dictionary) -> Dictionary:
 				continue
 			if reached.has(nb):
 				continue
-			if cell_char(data, nb.x, nb.y) != CELL_FLOOR:
+			if not _is_walkable(cell_char(data, nb.x, nb.y)):
 				continue
 			reached[nb] = true
 			stack.append(nb)
@@ -897,12 +888,16 @@ static func build_layout(data: Dictionary) -> LevelLayout:
 			"rot": float(pp["rot"]), "scl": 1.0,
 			"obstacle_visual": false})
 	l.player_spawns.assign(capacity_points(data))
-	for mp in mob_placements(data):
-		var mc: Vector2i = mp["cell"]
-		l.mob_spawns.append(l.cell_to_world(mc.x, mc.y))
-	if data.has("boss"):
-		var bc: Vector2i = boss_placement(data)["cell"]
-		l.mob_spawns.append(l.cell_to_world(bc.x, bc.y))
+	# The loader seam (the amendment): the authored spawn areas
+	# become the layout's spawn points, so the dungeon's whole
+	# wave machinery — Director composition, _random_mob_pos,
+	# the spawn tick — places inside the painted areas with no
+	# runtime change. The boss wave reads boss_spawns (the
+	# farthest-from-centre entrance rule, area-constrained).
+	for zc in mob_zone_cells(data):
+		l.mob_spawns.append(l.cell_to_world(zc.x, zc.y))
+	for zc in boss_area_cells(data):
+		l.boss_spawns.append(l.cell_to_world(zc.x, zc.y))
 	return l
 
 

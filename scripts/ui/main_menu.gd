@@ -863,6 +863,14 @@ func _on_editor_pressed() -> void:
 	get_tree().change_scene_to_file("res://scenes/rts/warlord_editor.tscn")
 
 
+## Issue #313 P2: the dungeon level designer opens from the
+## Mode phase beside the Warlord editor. Local only; the
+## designer scene owns its teardown and returns here.
+func _on_level_designer_pressed() -> void:
+	AudioManager.sfx("ui_click")
+	get_tree().change_scene_to_file("res://scenes/ui/level_editor.tscn")
+
+
 func _on_mode_back_pressed() -> void:
 	AudioManager.sfx("ui_click")
 	_show_phase("TitlePhase")
