@@ -17,14 +17,19 @@ extends Control
 ## gates authored content (props) plus the Director's
 ## PROPOSED budget parameters, display-only.
 ##
-## Publish is P3: the top bar carries the button as a named
-## stub. Test-play (§5.4) stashes the working level, sets
-## DesignedLevel's pending seam, and stamps the dungeon's
-## building context (the Warlord playtest shape) — returning
-## to this scene restores the stash byte for byte, and no run
-## save is ever written (no run vars are stamped).
+## Publish (§5.5, P3) opens the publish panel: the
+## LevelPublisher flow (create + update-existing on the
+## stored file_id, real preview render, TOS agreement path,
+## failure reasons, the hintergald-level tag) behind the
+## same validation gate as save and test-play. Test-play
+## (§5.4) stashes the working level, sets DesignedLevel's
+## pending seam, and stamps the dungeon's building context
+## (the Warlord playtest shape) — returning to this scene
+## restores the stash byte for byte, and no run save is ever
+## written (no run vars are stamped).
 
 const DL := preload("res://scripts/dungeon/designed_level.gd")
+const PUB := preload("res://scripts/ui/level_publisher.gd")
 const DUNGEON_SCENE := "res://scenes/dungeon/dungeon.tscn"
 const MENU_SCENE := "res://scenes/ui/main_menu.tscn"
 const SIZES: Array[int] = [24, 32, 40, 48, 64]
@@ -60,6 +65,16 @@ var _cat_buttons: Dictionary = {}
 var _confirm: ConfirmationDialog
 var _pending_save_name: String = ""
 var _confirm_action: String = ""
+var _publisher: LevelPublisher
+var _saved_path: String = ""
+var _pub_panel: PanelContainer
+var _pub_preview: TextureRect
+var _pub_item_label: Label
+var _pub_status: Label
+var _pub_go_btn: Button
+var _pub_agree_btn: Button
+var _pub_retry_btn: Button
+var _pub_page_btn: Button
 
 
 func _ready() -> void:
@@ -123,6 +138,7 @@ func new_level(size: int, role: String, theme: String) -> void:
 		"keys": [],
 		"placements": {"props": []},
 	}
+	_saved_path = ""
 	_sync_top_bar()
 	_after_edit()
 	if _canvas != null:
@@ -441,6 +457,7 @@ func save_level(display_name: String, overwrite: bool) -> String:
 		return "could not write " + path
 	f.store_string(DL.canonical_json(_level))
 	f.close()
+	_saved_path = path
 	_refresh_load_list()
 	return ""
 
@@ -456,6 +473,7 @@ func load_level(path: String) -> String:
 	if not bool(parsed.get("ok", false)):
 		return str(parsed.get("error", "unparseable"))
 	_level = (parsed["data"] as Dictionary).duplicate(true)
+	_saved_path = path
 	_sync_top_bar()
 	_after_edit()
 	if _canvas != null:
@@ -519,6 +537,104 @@ func launch_test_play() -> String:
 		return err
 	get_tree().change_scene_to_file(DUNGEON_SCENE)
 	return ""
+
+
+# --- Publish (§5.5: gate + flow, from the same screen) ---
+
+## The local identity the stored Workshop file_id hangs on:
+## the level's saved file when it has one, else the filename
+## Save would write for its title (the editor's own save
+## identity — sanitize_name of the name edit, which the title
+## drives).
+func publish_key() -> String:
+	if _saved_path != "":
+		return _saved_path.get_file()
+	return sanitize_name(str(_level.get("title", ""))) + ".json"
+
+
+## The publish entry point (the panel's button calls this;
+## the suite drives it directly). "" = the flow started —
+## the LevelPublisher gate refuses an invalid level with the
+## validator's named rule, exactly as save and test-play.
+func publish_level() -> String:
+	if _publisher == null:
+		return "the publisher is not ready"
+	return _publisher.publish(_level, publish_key())
+
+
+func publish_state() -> String:
+	return _publisher.state if _publisher != null else "idle"
+
+
+func publish_status() -> String:
+	return _publisher.status_message if _publisher != null else ""
+
+
+func publish_retry() -> String:
+	if _publisher == null:
+		return "the publisher is not ready"
+	return _publisher.retry_publish()
+
+
+func publish_open_agreement() -> void:
+	if _publisher != null:
+		_publisher.open_agreement()
+
+
+## Inject the UGC surface (the suite's fake; production
+## leaves the publisher on its Steam adapter).
+func set_publish_surface(s: Object) -> void:
+	if _publisher != null:
+		_publisher.set_surface(s)
+
+
+func open_publish_panel() -> void:
+	if _pub_panel == null:
+		return
+	var stored := PUB.stored_file_id(publish_key())
+	_pub_item_label.text = str(_level.get("title", "")) \
+		+ ("\nWorkshop item %d — re-publish updates it."
+			% stored if stored > 0
+			else "\nNot yet published — this creates the Workshop item.")
+	_pub_go_btn.text = "Update Workshop Item" if stored > 0 \
+		else "Publish to Workshop"
+	var img := PUB.render_preview(_level)
+	if img != null:
+		_pub_preview.texture = ImageTexture.create_from_image(img)
+	if _publisher.state != "idle":
+		_pub_status.text = _publisher.status_message
+	elif validation_error() == "":
+		_pub_status.text = "Ready to publish."
+	else:
+		_pub_status.text = "This level is invalid — publishing is gated on the same validation as Save and Test-Play. Fix the problems in the readout first."
+	_refresh_publish_buttons()
+	_pub_panel.visible = true
+
+
+func _refresh_publish_buttons() -> void:
+	if _pub_panel == null or _publisher == null:
+		return
+	var st := _publisher.state
+	_pub_go_btn.disabled = st == "creating" or st == "submitting"
+	_pub_agree_btn.visible = st == "agreement"
+	_pub_retry_btn.visible = (st == "agreement" or st == "failed") \
+		and _publisher.active_file_id > 0
+	_pub_page_btn.visible = _publisher.active_file_id > 0 \
+		and (st == "published" or st == "agreement")
+
+
+func _on_publish_state(st: String, msg: String) -> void:
+	if _pub_status != null:
+		_pub_status.text = msg
+	_refresh_publish_buttons()
+	_note(msg)
+
+
+func _on_publish_go() -> void:
+	var r := publish_level()
+	if r != "":
+		_pub_status.text = "Publish refused: " + r
+		_note("Publish refused: " + r)
 
 
 ## The P1 fixture's building search, mirrored: the first
@@ -621,6 +737,10 @@ func _sync_top_bar() -> void:
 
 
 func _build_ui() -> void:
+	_publisher = PUB.new()
+	add_child(_publisher)
+	_publisher.publish_state_changed.connect(_on_publish_state)
+
 	var bg := ColorRect.new()
 	bg.color = Color(0.10, 0.10, 0.11)
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -692,8 +812,7 @@ func _build_ui() -> void:
 	trow.add_child(test_btn)
 	var pub_btn := Button.new()
 	pub_btn.text = "Publish"
-	pub_btn.pressed.connect(func() -> void:
-		_note("Publish arrives with the Workshop phase (P3)."))
+	pub_btn.pressed.connect(open_publish_panel)
 	trow.add_child(pub_btn)
 	var back_btn := Button.new()
 	back_btn.text = "Back"
@@ -801,6 +920,93 @@ func _build_ui() -> void:
 	_status = Label.new()
 	_status.add_theme_font_size_override("font_size", 12)
 	bv.add_child(_status)
+
+	# Publish panel (§5.5): overlays the canvas area,
+	# fit-to-screen, hidden until the Publish button opens it.
+	_pub_panel = PanelContainer.new()
+	_pub_panel.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_pub_panel.offset_left = 306
+	_pub_panel.offset_top = 44
+	_pub_panel.offset_bottom = -104
+	_pub_panel.visible = false
+	# The project's PanelContainer stylebox is transparent
+	# (the other panels sit over the flat bg) — over the
+	# drawn canvas this panel needs its own opaque ground.
+	var pub_bg := StyleBoxFlat.new()
+	pub_bg.bg_color = Color(0.10, 0.10, 0.11)
+	pub_bg.border_color = Color(0.45, 0.42, 0.38)
+	pub_bg.set_border_width_all(1)
+	pub_bg.content_margin_left = 12
+	pub_bg.content_margin_right = 12
+	pub_bg.content_margin_top = 10
+	pub_bg.content_margin_bottom = 10
+	_pub_panel.add_theme_stylebox_override("panel", pub_bg)
+	add_child(_pub_panel)
+	var pv2 := VBoxContainer.new()
+	pv2.add_theme_constant_override("separation", 6)
+	_pub_panel.add_child(pv2)
+	var pub_title := Label.new()
+	pub_title.text = "Publish to Steam Workshop"
+	pub_title.add_theme_font_size_override("font_size", 18)
+	pv2.add_child(pub_title)
+	var prow := HBoxContainer.new()
+	prow.add_theme_constant_override("separation", 10)
+	pv2.add_child(prow)
+	_pub_preview = TextureRect.new()
+	_pub_preview.custom_minimum_size = Vector2(300, 300)
+	_pub_preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_pub_preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	prow.add_child(_pub_preview)
+	var pcol := VBoxContainer.new()
+	pcol.add_theme_constant_override("separation", 6)
+	pcol.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	prow.add_child(pcol)
+	_pub_item_label = Label.new()
+	_pub_item_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	pcol.add_child(_pub_item_label)
+	var tags_label := Label.new()
+	tags_label.text = "Tags: hintergald-level\nVisibility: Public"
+	pcol.add_child(tags_label)
+	var desc_label := Label.new()
+	desc_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	desc_label.text = "The preview is a real render of this level. Publishing does not add the level to the scatter pool — the pool harvest does that."
+	pcol.add_child(desc_label)
+	var terms_label := Label.new()
+	terms_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	terms_label.text = "By submitting this item, you agree to the workshop terms of service."
+	pcol.add_child(terms_label)
+	_pub_status = Label.new()
+	_pub_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	pv2.add_child(_pub_status)
+	var btn_row := HBoxContainer.new()
+	btn_row.add_theme_constant_override("separation", 6)
+	pv2.add_child(btn_row)
+	_pub_go_btn = Button.new()
+	_pub_go_btn.text = "Publish to Workshop"
+	_pub_go_btn.pressed.connect(_on_publish_go)
+	btn_row.add_child(_pub_go_btn)
+	_pub_agree_btn = Button.new()
+	_pub_agree_btn.text = "Open Workshop Agreement"
+	_pub_agree_btn.pressed.connect(publish_open_agreement)
+	btn_row.add_child(_pub_agree_btn)
+	_pub_retry_btn = Button.new()
+	_pub_retry_btn.text = "Retry"
+	_pub_retry_btn.pressed.connect(func() -> void:
+		var r := publish_retry()
+		if r != "":
+			_pub_status.text = "Retry refused: " + r)
+	btn_row.add_child(_pub_retry_btn)
+	_pub_page_btn = Button.new()
+	_pub_page_btn.text = "Open Workshop Page"
+	_pub_page_btn.pressed.connect(func() -> void:
+		if _publisher != null:
+			_publisher.open_item_page())
+	btn_row.add_child(_pub_page_btn)
+	var close_btn := Button.new()
+	close_btn.text = "Close"
+	close_btn.pressed.connect(func() -> void:
+		_pub_panel.visible = false)
+	btn_row.add_child(close_btn)
 
 	_confirm = ConfirmationDialog.new()
 	_confirm.confirmed.connect(_on_confirmed)

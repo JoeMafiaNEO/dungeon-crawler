@@ -380,6 +380,7 @@ func _run() -> void:
 	_test_warlord_menu_pan_gate()
 	_test_designed_level_313p1()
 	_test_level_editor_313p2()
+	_test_level_publish_313p3()
 	_print_results()
 	quit()
 
@@ -54744,3 +54745,346 @@ func _test_level_editor_313p2() -> void:
 	root.remove_child(ed)
 	ed.queue_free()
 	print("[Playtest] Level editor (313 P2) done.")
+
+
+## Issue #313 P3 fake UGC surface: the publish flow's Steam
+## seam, test-driven. Records every call; the flow's async
+## results are emitted synchronously with canned outcomes, so
+## the section drives the publisher's own state machine
+## deterministically (the suite has no Steam client — the live
+## legs are held for the scoped PC session).
+class FakeUGC313:
+	extends RefCounted
+	signal item_created(result: int, file_id: int, accept_tos: bool)
+	signal item_updated(result: int, need_tos: bool, file_id: int)
+	var calls: Array = []
+	var is_available := true
+	var next_create_result := 1
+	var next_create_file_id := 424242
+	var next_accept_tos := false
+	var next_update_result := 1
+	var next_need_tos := false
+	var agreement_opens := 0
+	var page_opens := 0
+	var last_handle := 777
+
+	func available() -> bool:
+		return is_available
+
+	func app_id() -> int:
+		return 3441590
+
+	func create_item(app: int) -> void:
+		calls.append(["create_item", app])
+		var fid := next_create_file_id if next_create_result == 1 else 0
+		item_created.emit(next_create_result, fid, next_accept_tos)
+
+	func start_item_update(app: int, file_id: int) -> int:
+		calls.append(["start_item_update", app, file_id])
+		return last_handle
+
+	func set_item_title(handle: int, title: String) -> bool:
+		calls.append(["set_item_title", handle, title])
+		return true
+
+	func set_item_description(handle: int, desc: String) -> bool:
+		calls.append(["set_item_description", handle, desc])
+		return true
+
+	func set_item_tags(handle: int, tags: Array) -> bool:
+		calls.append(["set_item_tags", handle, tags])
+		return true
+
+	func set_item_content(handle: int, folder: String) -> bool:
+		calls.append(["set_item_content", handle, folder])
+		return true
+
+	func set_item_preview(handle: int, path: String) -> bool:
+		calls.append(["set_item_preview", handle, path])
+		return true
+
+	func set_item_visibility(handle: int, vis: int) -> bool:
+		calls.append(["set_item_visibility", handle, vis])
+		return true
+
+	func submit_item_update(handle: int, note: String) -> void:
+		calls.append(["submit_item_update", handle, note])
+		item_updated.emit(next_update_result, next_need_tos, 0)
+
+	func show_agreement(_file_id: int) -> void:
+		agreement_opens += 1
+
+	func open_item_page(_file_id: int) -> void:
+		page_opens += 1
+
+	func count_calls(kind: String) -> int:
+		var n := 0
+		for c in calls:
+			if str(c[0]) == kind:
+				n += 1
+		return n
+
+	func find_call(kind: String) -> Array:
+		for c in calls:
+			if str(c[0]) == kind:
+				return c
+		return []
+
+
+func _test_level_publish_313p3() -> void:
+	print("[Playtest] Level publish (issue #313 P3)...")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	var Pub = load("res://scripts/ui/level_publisher.gd")
+	var ed_scene = load("res://scenes/ui/level_editor.tscn")
+	var probe = null
+	if ed_scene != null:
+		probe = ed_scene.instantiate()
+	var surface_missing: bool = Pub == null or probe == null \
+		or not probe.has_method("publish_level")
+	if probe != null:
+		probe.free()
+	if surface_missing:
+		_assert(false, "313P3: the level publisher loads (absent on the unmodified tree)")
+		_assert(false, "313P3: publish gate + create/update paths (surface missing)")
+		_assert(false, "313P3: TOS + failure surfacing (surface missing)")
+		_assert(false, "313P3: preview render + editor wiring (surface missing)")
+		return
+	# Registry isolation: a scratch registry file, restored
+	# and removed at the end (never the real published.json).
+	var saved_registry: String = Pub.registry_path
+	Pub.registry_path = DL.USER_DIR + "/Published_Test.json"
+	if not DirAccess.dir_exists_absolute(DL.USER_DIR):
+		DirAccess.make_dir_recursive_absolute(DL.USER_DIR)
+	if FileAccess.file_exists(Pub.registry_path):
+		DirAccess.remove_absolute(Pub.registry_path)
+	var ed = ed_scene.instantiate()
+	root.add_child(ed)
+	# The valid top fixture, built through the editor's own
+	# tools (the P2 section's fixture shape).
+	var zone_cells: Array = [Vector2i(4, 3), Vector2i(5, 3),
+		Vector2i(6, 3), Vector2i(4, 4), Vector2i(5, 4),
+		Vector2i(6, 4), Vector2i(4, 5), Vector2i(6, 5)]
+	ed.new_level(24, "top", "city")
+	ed.set_level_title("Publish Fixture")
+	ed.commit_spawn_zone(Vector2i(10, 18), Vector2i(13, 20))
+	ed.set_tool("mob_zone")
+	for c in zone_cells:
+		ed.paint_cell(c)
+	ed.set_tool("boss_area")
+	ed.paint_cell(Vector2i(11, 5))
+	ed.paint_cell(Vector2i(12, 5))
+	ed.set_tool("key")
+	ed.paint_cell(Vector2i(3, 4))
+	ed.paint_cell(Vector2i(20, 4))
+	ed.set_prop_type("rock")
+	ed.paint_cell(Vector2i(3, 20))
+	var fixture: Dictionary = ed.level_dict()
+	_assert(DL.validate(fixture) == "",
+		"313P3: the publish fixture validates (got: %s)"
+			% DL.validate(fixture))
+	var pub = Pub.new()
+	root.add_child(pub)
+	var fake = FakeUGC313.new()
+	pub.set_surface(fake)
+
+	# --- The publish gate: the shared validator refuses ---
+	var bad: Dictionary = fixture.duplicate(true)
+	bad["keys"] = [[3, 4]]
+	_assert(pub.publish(bad, "Pub_Fixture.json")
+			== DL.validate(bad) and DL.validate(bad) != ""
+			and fake.calls.is_empty() and pub.state == "idle",
+		"313P3: publishing an invalid level is refused by the shared validation gate (named rule, no Steam call)")
+
+	# --- Offline: the seam reports unavailable ---
+	fake.is_available = false
+	var off_r: String = pub.publish(fixture, "Pub_Fixture.json")
+	_assert(off_r.contains("offline") and fake.calls.is_empty(),
+		"313P3: with Steam unavailable the publish refuses with the offline reason, no calls made")
+	fake.is_available = true
+
+	# --- Create path: no stored id -> create, stage, submit ---
+	_assert(pub.publish(fixture, "Pub_Fixture.json") == "",
+		"313P3: a valid level with no stored id starts the publish flow")
+	_assert(fake.count_calls("create_item") == 1,
+		"313P3: the create path calls createItem exactly once")
+	var upd := fake.find_call("start_item_update")
+	_assert(upd.size() == 3 and int(upd[2]) == 424242,
+		"313P3: the update submit targets the created file_id")
+	var tag_call := fake.find_call("set_item_tags")
+	_assert(tag_call.size() == 3
+			and (tag_call[2] as Array) == ["hintergald-level"],
+		"313P3: the item carries the spec's tag family (hintergald-level)")
+	var vis_call := fake.find_call("set_item_visibility")
+	_assert(vis_call.size() == 3 and int(vis_call[2]) == 0,
+		"313P3: the item is submitted with public visibility")
+	var content_call := fake.find_call("set_item_content")
+	var staged_level := ""
+	if content_call.size() == 3:
+		staged_level = str(content_call[2]) + "/level.json"
+	_assert(staged_level != "" and FileAccess.file_exists(staged_level)
+			and FileAccess.get_file_as_string(staged_level)
+				== DL.canonical_json(fixture),
+		"313P3: the staged content folder carries the level's canonical bytes")
+	var preview_call := fake.find_call("set_item_preview")
+	var staged_png := ""
+	if preview_call.size() == 3:
+		staged_png = str(preview_call[2])
+	var png_bytes := FileAccess.get_file_as_bytes(staged_png) \
+		if staged_png != "" else PackedByteArray()
+	_assert(png_bytes.size() > 8
+			and png_bytes[0] == 0x89 and png_bytes[1] == 0x50
+			and png_bytes[2] == 0x4E and png_bytes[3] == 0x47,
+		"313P3: the staged preview is a real PNG file")
+	var png_img := Image.new()
+	_assert(png_img.load_png_from_buffer(png_bytes) == OK
+			and png_img.get_width() == 512
+			and png_img.get_height() == 512,
+		"313P3: the preview PNG decodes at the render's dimensions")
+	_assert(pub.state == "published" and pub.active_file_id == 424242
+			and pub.status_message.contains("424242")
+			and pub.status_message.contains("scatter pool"),
+		"313P3: a successful create lands in the published state, naming the item and the pool note (§5.5)")
+
+	# --- Stored file_id: persisted with the local level ---
+	_assert(Pub.stored_file_id("Pub_Fixture.json") == 424242,
+		"313P3: after a successful create the file_id is stored for the local level")
+	var reg = JSON.parse_string(
+		FileAccess.get_file_as_string(Pub.registry_path))
+	_assert(reg is Dictionary
+			and int((reg as Dictionary).get("Pub_Fixture.json", 0))
+				== 424242,
+		"313P3: the stored file_id is read back from the on-disk registry")
+
+	# --- Update path: the stored id is reused, no duplicate ---
+	fake.calls.clear()
+	_assert(pub.publish(fixture, "Pub_Fixture.json") == ""
+			and fake.count_calls("create_item") == 0,
+		"313P3: re-publishing takes the update path — no createItem, no duplicate item")
+	var upd2 := fake.find_call("start_item_update")
+	_assert(upd2.size() == 3 and int(upd2[2]) == 424242,
+		"313P3: the update path reuses the stored file_id")
+
+	# --- A second level creates its own item ---
+	fake.next_create_file_id = 515151
+	fake.calls.clear()
+	_assert(pub.publish(fixture, "Pub_Other.json") == ""
+			and fake.count_calls("create_item") == 1
+			and Pub.stored_file_id("Pub_Other.json") == 515151
+			and Pub.stored_file_id("Pub_Fixture.json") == 424242,
+		"313P3: a level without a stored id creates its own item; the first level's id is untouched")
+	fake.next_create_file_id = 424242
+
+	# --- TOS on create: agreement path, id still recorded ---
+	fake.next_accept_tos = true
+	fake.next_create_file_id = 636363
+	fake.calls.clear()
+	_assert(pub.publish(fixture, "Pub_Tos.json") == ""
+			and pub.state == "agreement"
+			and pub.status_message.contains("agreement"),
+		"313P3: the create-time TOS flag surfaces the agreement path instead of an opaque failure")
+	_assert(Pub.stored_file_id("Pub_Tos.json") == 636363,
+		"313P3: the created item's file_id is recorded even when the agreement is outstanding (retry updates, never duplicates)")
+	fake.next_accept_tos = false
+	fake.calls.clear()
+	_assert(pub.retry_publish() == "" and pub.state == "published"
+			and fake.count_calls("create_item") == 0,
+		"313P3: after accepting, Retry submits the update against the stored id")
+	fake.next_create_file_id = 424242
+
+	# --- TOS on update: agreement path + the open action ---
+	fake.next_need_tos = true
+	fake.calls.clear()
+	_assert(pub.publish(fixture, "Pub_Tos.json") == ""
+			and pub.state == "agreement",
+		"313P3: the update-time need_tos flag surfaces the agreement path")
+	pub.open_agreement()
+	_assert(fake.agreement_opens == 1,
+		"313P3: the agreement action reaches the surface (the EULA / item-page path)")
+	fake.next_need_tos = false
+
+	# --- Failed submit surfaces the reason ---
+	fake.next_update_result = 15
+	_assert(pub.publish(fixture, "Pub_Tos.json") == ""
+			and pub.state == "failed"
+			and pub.status_message.contains("15")
+			and pub.status_message.contains("AccessDenied"),
+		"313P3: a failed submit surfaces the Steam result and its reason (got: %s)"
+			% pub.status_message)
+	fake.next_update_result = 1
+	fake.next_create_result = 2
+	fake.calls.clear()
+	_assert(pub.publish(fixture, "Pub_Fail.json") == ""
+			and pub.state == "failed"
+			and pub.status_message.contains("Fail")
+			and Pub.stored_file_id("Pub_Fail.json") == 0,
+		"313P3: a failed create surfaces its reason and records no file_id")
+	fake.next_create_result = 1
+	_assert(Pub.result_name(1) == "OK"
+			and Pub.result_name(15) == "AccessDenied"
+			and Pub.result_name(999) == "Unknown",
+		"313P3: result codes name their reasons (unknown codes stay numeric in the message)")
+
+	# --- Preview render: the level's own data, pixel-true ---
+	var img: Image = Pub.render_preview(fixture)
+	_assert(img != null and img.get_width() == 512
+			and img.get_height() == 512,
+		"313P3: the preview renders the fixture at 512x512")
+	var ctr := func(cell: Vector2i) -> Color:
+		var x0 := cell.x * 512 / 24
+		var x1 := (cell.x + 1) * 512 / 24
+		var z0 := cell.y * 512 / 24
+		var z1 := (cell.y + 1) * 512 / 24
+		return img.get_pixel((x0 + x1) / 2, (z0 + z1) / 2)
+	var col_ok := func(got: Color, want: Color) -> bool:
+		return absf(got.r - want.r) < 0.01 \
+			and absf(got.g - want.g) < 0.01 \
+			and absf(got.b - want.b) < 0.01
+	_assert(col_ok.call(ctr.call(Vector2i(0, 0)),
+			Color(0.42, 0.38, 0.33)),
+		"313P3: the preview's border cell renders in the canvas's solid color")
+	_assert(col_ok.call(ctr.call(Vector2i(10, 10)),
+			Color(0.23, 0.25, 0.20)),
+		"313P3: the preview's floor cell renders in the canvas's floor color")
+	_assert(col_ok.call(ctr.call(Vector2i(4, 3)),
+			Color(0.45, 0.22, 0.16)),
+		"313P3: the preview's mob-zone cell renders in the canvas's zone color")
+	_assert(col_ok.call(ctr.call(Vector2i(11, 5)),
+			Color(0.38, 0.18, 0.42)),
+		"313P3: the preview's boss-area cell renders in the canvas's boss color")
+	_assert(Pub.description_for(fixture).contains("Publish Fixture")
+			and Pub.description_for(fixture).contains("city"),
+		"313P3: the item description is built from the level's own data")
+
+	# --- Editor wiring: the button's flow, gate included ---
+	ed.set_publish_surface(fake)
+	fake.calls.clear()
+	_assert(ed.publish_level() == "" and ed.publish_state() == "published",
+		"313P3: the editor's Publish drives the flow to the published state")
+	_assert(ed.save_level("Publish Fixture", true) == "",
+		"313P3: the fixture saves for the key check")
+	_assert(ed.publish_key() == "Publish_Fixture.json",
+		"313P3: the publish key is the level's local file (the stored-id identity)")
+	ed.delete_level(DL.USER_DIR + "/Publish_Fixture.json")
+	ed.new_level(24, "top", "city")
+	_assert(ed.publish_level() == ed.validation_error()
+			and ed.validation_error() != "",
+		"313P3: the editor's publish entry point refuses an invalid level with the named rule")
+
+	# Cleanup: registry scratch + staged folders.
+	for key in ["Pub_Fixture", "Pub_Other", "Pub_Tos", "Pub_Fail",
+			"Publish_Fixture"]:
+		var dir: String = "user://workshop_staging/levels/" + str(key)
+		for f in ["level.json", "preview.png"]:
+			var p: String = dir + "/" + str(f)
+			if FileAccess.file_exists(p):
+				DirAccess.remove_absolute(p)
+		if DirAccess.dir_exists_absolute(dir):
+			DirAccess.remove_absolute(dir)
+	if FileAccess.file_exists(Pub.registry_path):
+		DirAccess.remove_absolute(Pub.registry_path)
+	Pub.registry_path = saved_registry
+	root.remove_child(pub)
+	pub.queue_free()
+	root.remove_child(ed)
+	ed.queue_free()
+	print("[Playtest] Level publish (313 P3) done.")
