@@ -384,6 +384,7 @@ func _run() -> void:
 	_test_level_pool_313p4()
 	_test_level_pool_claims_313p4b()
 	_test_level_pool_finding_b_313fb()
+	_test_level_publisher_claim_tags_313pct()
 	_print_results()
 	quit()
 
@@ -54915,8 +54916,10 @@ func _test_level_publish_313p3() -> void:
 		"313P3: the update submit targets the created file_id")
 	var tag_call := fake.find_call("set_item_tags")
 	_assert(tag_call.size() == 3
-			and (tag_call[2] as Array) == ["hintergald-level"],
-		"313P3: the item carries the spec's tag family (hintergald-level)")
+			and (tag_call[2] as Array) == ["hintergald-level",
+				"hg-epoch:1", "hg-fmt:2", "hg-theme:city",
+				"hg-sha:" + DL.content_hash(fixture).substr(0, 16)],
+		"313P3: the item carries the spec's tag family plus the Amendment 3 claim tags built from the level's own validated data (hintergald-level + hg-epoch:1 / hg-fmt:2 / hg-theme:city / hg-sha:<hash prefix>)")
 	var vis_call := fake.find_call("set_item_visibility")
 	_assert(vis_call.size() == 3 and int(vis_call[2]) == 0,
 		"313P3: the item is submitted with public visibility")
@@ -56264,3 +56267,223 @@ func _test_level_pool_finding_b_313fb() -> void:
 	root.remove_child(client)
 	client.queue_free()
 	print("[Playtest] Level pool Finding B author-id round-trip (313 FB) done.")
+
+
+## Issue #313 publisher claim-tags twin (the Amendment 3
+## follow-up, after P4 + delta + Finding B landed): the
+## harvest side reads and verifies claim tags, but the
+## landed P3 publisher still submitted exactly
+## ["hintergald-level"], so a published level arrived at
+## the harvest carrying no claims at all. This section
+## pins the publish side of the loop: the publisher builds
+## the submitted set through its own tag builder
+## (LevelPublisher.tags_for — the harvest's claim scheme
+## applied to the level's own validated data), submits it
+## on BOTH the create and the update path, and — the
+## closing pin — an item carrying the publisher's actual
+## submitted tags, fed through the harvest's claim path,
+## verifies clean: accepted, "claims verified", no
+## CLAIM-SKIP, no reclassification. Publisher and harvest
+## agreeing is the defect surface this twin exists to
+## close.
+func _test_level_publisher_claim_tags_313pct() -> void:
+	print("[Playtest] Level publisher claim tags (issue #313 PCT)...")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	var Pub = load("res://scripts/ui/level_publisher.gd")
+	var Harv = load("res://scripts/systems/pool_harvest.gd")
+	if DL == null or Pub == null or Harv == null:
+		_assert(false, "313PCT: the publisher + harvest load (absent on the unmodified tree)")
+		_assert(false, "313PCT: the publisher submits the full claim set (surface missing)")
+		_assert(false, "313PCT: publisher and harvest agree — the claims verify (surface missing)")
+		return
+
+	# --- Fixtures: the P4 section's builder recipe ---
+	var mk_rows := func(mods: Dictionary) -> Array:
+		var cells: Array = []
+		for cz in 24:
+			var r: Array = []
+			for cx in 24:
+				r.append("#" if (cx == 0 or cz == 0 or cx == 23
+					or cz == 23) else ".")
+			cells.append(r)
+		for x in range(9, 15):
+			cells[3][x] = "#"
+			cells[7][x] = "#"
+		for z in range(3, 8):
+			cells[z][9] = "#"
+			cells[z][14] = "#"
+		cells[7][12] = "."
+		for x in range(4, 9):
+			cells[11][x] = "#"
+		for z in range(10, 13):
+			cells[z][19] = "#"
+		cells[5][5] = "P"
+		cells[6][18] = "R"
+		cells[14][6] = "C"
+		cells[15][17] = "P"
+		for zx in range(4, 7):
+			cells[3][zx] = "m"
+			cells[4][zx] = "m"
+		cells[5][4] = "m"
+		cells[5][6] = "m"
+		cells[5][11] = "b"
+		cells[5][12] = "b"
+		for k in mods:
+			var c: Vector2i = k
+			cells[c.y][c.x] = str(mods[k])
+		var rows: Array = []
+		for cz in 24:
+			rows.append("".join(cells[cz]))
+		return rows
+	var mk_fx := func(title: String, author: String,
+			theme: String) -> Dictionary:
+		return {
+			"format_version": 2,
+			"title": title,
+			"author_name": author,
+			"theme_family": theme,
+			"floor_role": "top",
+			"grid_size": 24,
+			"cell_size": 2.0,
+			"grid": mk_rows.call({}),
+			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
+			"keys": [[3, 4], [20, 4]],
+			"placements": {
+				"props": [
+					{"type": "rock", "cell": [3, 20], "rot": 0.0},
+					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
+					{"type": "bones", "cell": [16, 4], "rot": 0.0},
+				],
+			},
+		}
+	var fx: Dictionary = mk_fx.call("Publisher Claims", "Pam",
+		"city")
+	var fx_wild: Dictionary = mk_fx.call("Publisher Wild",
+		"Wren", "wilderness")
+	_assert(DL.validate(fx) == ""
+			and DL.validate(fx_wild) == "",
+		"313PCT: the publisher-claims fixtures validate through the shared ruleset")
+	var want_tags: Array = ["hintergald-level", "hg-epoch:1",
+		"hg-fmt:2", "hg-theme:city",
+		"hg-sha:" + DL.content_hash(fx).substr(0, 16)]
+
+	# --- The publisher's own builder (guarded probe: the
+	# static is absent on the un-fixed tree) ---
+	var probe = Pub.new()
+	var builder_ok: bool = probe != null \
+		and probe.has_method("tags_for")
+	if probe != null:
+		probe.free()
+	_assert(builder_ok
+			and (Pub.tags_for(fx) as Array) == want_tags,
+		"313PCT: the publisher's tag builder builds the family tag + the four claim tags from the level's own data, in submitted order (family · epoch · format · theme · short-form hash)")
+	_assert(builder_ok
+			and (Pub.tags_for(fx_wild) as Array) == [
+				"hintergald-level", "hg-epoch:1", "hg-fmt:2",
+				"hg-theme:wilderness",
+				"hg-sha:" + DL.content_hash(fx_wild).substr(0, 16)],
+		"313PCT: the claim values track the level's own data — a wilderness level claims its own theme and hash, not the city fixture's")
+
+	# --- The real publish flow submits the set: create ---
+	# Registry isolation (the P3 pattern): a scratch
+	# registry, restored and removed at the end.
+	var saved_registry: String = Pub.registry_path
+	Pub.registry_path = DL.USER_DIR + "/Published_PCT_Test.json"
+	if not DirAccess.dir_exists_absolute(DL.USER_DIR):
+		DirAccess.make_dir_recursive_absolute(DL.USER_DIR)
+	if FileAccess.file_exists(Pub.registry_path):
+		DirAccess.remove_absolute(Pub.registry_path)
+	var pub = Pub.new()
+	root.add_child(pub)
+	var fake = FakeUGC313.new()
+	pub.set_surface(fake)
+	_assert(pub.publish(fx, "Pct_Fixture.json") == ""
+			and pub.state == "published",
+		"313PCT: the create-path publish completes against the fake seam")
+	var create_tags: Array = []
+	var ctc := fake.find_call("set_item_tags")
+	if ctc.size() == 3:
+		create_tags = (ctc[2] as Array).duplicate()
+	_assert(create_tags == want_tags,
+		"313PCT: the create path submits the full claim set at the seam (got: %s)"
+			% str(create_tags))
+	# --- Update path: the stored id, the same set ---
+	fake.calls.clear()
+	_assert(pub.publish(fx, "Pct_Fixture.json") == ""
+			and fake.count_calls("create_item") == 0
+			and pub.state == "published",
+		"313PCT: the re-publish takes the update path (stored id, no duplicate item)")
+	var utc := fake.find_call("set_item_tags")
+	_assert(utc.size() == 3
+			and (utc[2] as Array) == want_tags,
+		"313PCT: the update path submits the same full claim set (got: %s)"
+			% str(utc))
+
+	# --- The closing pin: the publisher's actual submitted
+	# tags through the harvest's claim path ---
+	var pfake = FakePoolUGC313.new()
+	var install_root: String = DL.USER_DIR + "/Pool_PCT_Install"
+	var dir7031: String = install_root + "/7031"
+	DirAccess.make_dir_recursive_absolute(dir7031)
+	var bf := FileAccess.open(dir7031 + "/level.json",
+		FileAccess.WRITE)
+	bf.store_string(DL.canonical_json(fx))
+	bf.close()
+	pfake.install_dirs[7031] = OS.get_user_data_dir() + "/" \
+		+ dir7031.trim_prefix("user://")
+	pfake.query_items_by_tag["hintergald-level"] = [
+		{"file_id": 7031, "title": "Publisher Claims",
+			"votes_up": 10, "votes_down": 0,
+			"steam_id_owner": 444, "tags": create_tags}]
+	Harv.manifest_file_id = 0
+	var harv = Harv.new()
+	root.add_child(harv)
+	harv.set_surface(pfake)
+	_assert(harv.run_harvest({}, {}) == "",
+		"313PCT: the harvest run over the publisher-tagged item starts")
+	var rep: Dictionary = harv.last_report
+	_assert(bool(rep.get("ok", false)) and harv.state == "done",
+		"313PCT: the harvest run over the publisher-tagged item completes")
+	var acc_ids: Array = []
+	for e in (rep.get("accepted", []) as Array):
+		acc_ids.append(int((e as Dictionary).get("file_id", 0)))
+	var log_text := "\n".join(PackedStringArray(
+		rep.get("log", [])))
+	_assert(acc_ids.has(7031)
+			and log_text.contains("CLAIM 7031: claims verified"),
+		"313PCT: CLOSING PIN — the publisher-tagged item is accepted with its claims verified against the downloaded bytes (publisher and harvest agree)")
+	_assert(not log_text.contains("CLAIM-SKIP 7031")
+			and not log_text.contains("is false"),
+		"313PCT: no claim-skip and no reclassification line for the publisher-tagged item — every claim it carries is true")
+
+	# Cleanup: candidate installs, the staged manifest,
+	# the publish staging + registry scratch.
+	var lp: String = dir7031 + "/level.json"
+	if FileAccess.file_exists(lp):
+		DirAccess.remove_absolute(lp)
+	if DirAccess.dir_exists_absolute(dir7031):
+		DirAccess.remove_absolute(dir7031)
+	if DirAccess.dir_exists_absolute(install_root):
+		DirAccess.remove_absolute(install_root)
+	var stage_dir: String = Harv.staging_dir
+	var mp: String = stage_dir + "/manifest.json"
+	if FileAccess.file_exists(mp):
+		DirAccess.remove_absolute(mp)
+	if DirAccess.dir_exists_absolute(stage_dir):
+		DirAccess.remove_absolute(stage_dir)
+	Harv.manifest_file_id = 0
+	root.remove_child(harv)
+	harv.queue_free()
+	var pdir: String = "user://workshop_staging/levels/Pct_Fixture"
+	for fn in ["level.json", "preview.png"]:
+		var pp: String = pdir + "/" + str(fn)
+		if FileAccess.file_exists(pp):
+			DirAccess.remove_absolute(pp)
+	if DirAccess.dir_exists_absolute(pdir):
+		DirAccess.remove_absolute(pdir)
+	if FileAccess.file_exists(Pub.registry_path):
+		DirAccess.remove_absolute(Pub.registry_path)
+	Pub.registry_path = saved_registry
+	root.remove_child(pub)
+	pub.queue_free()
+	print("[Playtest] Level publisher claim tags (313 PCT) done.")

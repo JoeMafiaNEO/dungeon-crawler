@@ -36,10 +36,17 @@ signal publish_state_changed(state: String, message: String)
 
 const DL := preload("res://scripts/dungeon/designed_level.gd")
 
-## The spec's tag family (§5.5/§7). Theme tags join only if
-## Jesse rules them in (the Workshop checklist's ruling #4) —
-## until then the family is exactly this one tag.
+## The spec's tag family (§5.5/§7): every published item
+## carries this family tag. Amendment 3 (Jesse, 2026-12-23)
+## adds the verified-claim tags beside it — see tags_for.
 const TAGS: Array[String] = ["hintergald-level"]
+## The pool epoch this publisher claims (Amendment 3).
+## The pool design has no epoch counter yet — the P4 delta
+## named the gap and the P4 live leg applied hg-epoch:1 —
+## so the current epoch is 1, claimed through the scheme's
+## own builder. When an epoch mechanism exists, it lands
+## here and in the harvest's expectations together.
+const POOL_EPOCH := 1
 ## k_ERemoteStoragePublishedFileVisibilityPublic (P0-proven).
 const VISIBILITY_PUBLIC := 0
 const CONTENT_FILENAME := "level.json"
@@ -168,6 +175,30 @@ static func description_for(data: Dictionary) -> String:
 	lines.append("The author paints where mobs and the boss may appear; encounter composition stays with the game's Director, exactly as on generated floors.")
 	lines.append("DesignedLevel format v%d." % DL.FORMAT_VERSION)
 	return "\n".join(lines)
+
+
+## The full tag set submitted for a level: the family tag
+## plus the Amendment 3 claim tags, built by the harvest's
+## own scheme (PoolHarvest.claim_tags) from the level's
+## validated data — its format version, its theme family,
+## and the content hash over the canonical bytes
+## stage_content writes (the same hash the harvest
+## computes on download and verifies the claim against).
+## One builder for both sides of the claim, so the two
+## sides cannot drift. Referenced through the global
+## class, not a preload: PoolHarvest preloads this file
+## for the shared UGC surface, and a preload back-edge
+## would close a cycle.
+static func tags_for(data: Dictionary) -> Array:
+	# A fresh array: Array(TAGS) can alias the const's
+	# read-only backing, and appending to it errors out.
+	var out: Array = []
+	out.append_array(TAGS)
+	out.append_array(PoolHarvest.claim_tags(POOL_EPOCH,
+		int(data.get("format_version", 0)),
+		str(data.get("theme_family", "")),
+		DL.content_hash(data)))
+	return out
 
 
 # --- The preview render (§5.5: a real top-down grid render) ---
@@ -364,7 +395,7 @@ func _begin_update(staged: Dictionary) -> void:
 		_fail("Steam rejected the item description while preparing the update")
 		return
 	if not bool(surface.call("set_item_tags", handle,
-			Array(TAGS))):
+			tags_for(_data))):
 		_fail("Steam rejected the item tags while preparing the update")
 		return
 	if not bool(surface.call("set_item_content", handle,

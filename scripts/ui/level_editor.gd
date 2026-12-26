@@ -70,6 +70,7 @@ var _saved_path: String = ""
 var _pub_panel: PanelContainer
 var _pub_preview: TextureRect
 var _pub_item_label: Label
+var _pub_tags_label: Label
 var _pub_status: Label
 var _pub_go_btn: Button
 var _pub_agree_btn: Button
@@ -598,6 +599,12 @@ func open_publish_panel() -> void:
 			else "\nNot yet published — this creates the Workshop item.")
 	_pub_go_btn.text = "Update Workshop Item" if stored > 0 \
 		else "Publish to Workshop"
+	# The tags line names what will actually be submitted
+	# for THIS level: the family tag plus its Amendment 3
+	# claim tags (the publisher's own builder).
+	_pub_tags_label.text = "Tags: " \
+		+ ", ".join(PackedStringArray(PUB.tags_for(_level))) \
+		+ "\nVisibility: Public"
 	var img := PUB.render_preview(_level)
 	if img != null:
 		_pub_preview.texture = ImageTexture.create_from_image(img)
@@ -964,9 +971,10 @@ func _build_ui() -> void:
 	_pub_item_label = Label.new()
 	_pub_item_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	pcol.add_child(_pub_item_label)
-	var tags_label := Label.new()
-	tags_label.text = "Tags: hintergald-level\nVisibility: Public"
-	pcol.add_child(tags_label)
+	_pub_tags_label = Label.new()
+	_pub_tags_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_pub_tags_label.text = "Tags: hintergald-level\nVisibility: Public"
+	pcol.add_child(_pub_tags_label)
 	var desc_label := Label.new()
 	desc_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	desc_label.text = "The preview is a real render of this level. Publishing does not add the level to the scatter pool — the pool harvest does that."
