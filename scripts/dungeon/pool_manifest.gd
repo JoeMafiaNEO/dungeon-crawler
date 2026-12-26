@@ -16,6 +16,12 @@ extends RefCounted
 ##   generated_at (ISO-8601 UTC, informational),
 ##   entries[]: {file_id, content_sha256, title,
 ##     author_steam_id, author_name (snapshot), format_version}
+##     — author_steam_id rides as its DECIMAL STRING form
+##     (Finding B, the P4 live-leg record: JSON numbers
+##     cannot carry int64 through Godot's parser — a
+##     Steam64 parsed back as a rounded double
+##     canonicalized differently and the client-pinned sha
+##     diverged from the harvest-reported sha),
 ##     — one per harvested level; content_sha256 pins the
 ##     level's exact bytes (§3.2: author updates never move a
 ##     lock, because the lock pins the hash, not just the item),
@@ -131,14 +137,17 @@ static func version_from_title(title: String) -> int:
 ## One manifest entry for a harvested level: the item id, the
 ## level's own content hash (computed over its parsed data —
 ## the harvest validated the exact bytes first), and the
-## author snapshot the entry credit reads.
+## author snapshot the entry credit reads. The author id is
+## stored in its decimal STRING form (Finding B: as a JSON
+## number it would re-parse as a rounded double on the
+## client and change the manifest's canonical bytes).
 static func make_entry(file_id: int, level_data: Dictionary,
 		author_steam_id: int) -> Dictionary:
 	return {
 		"file_id": file_id,
 		"content_sha256": DL.content_hash(level_data),
 		"title": str(level_data.get("title", "")),
-		"author_steam_id": author_steam_id,
+		"author_steam_id": str(author_steam_id),
 		"author_name": str(level_data.get("author_name", "")),
 		"format_version": int(level_data.get("format_version", 0)),
 	}
@@ -216,7 +225,9 @@ static func validate_manifest(data_in: Variant) -> String:
 		if str(ed.get("author_name", "")).length() > DL.AUTHOR_MAX:
 			return "entry %d author_name exceeds %d characters" \
 				% [fid, DL.AUTHOR_MAX]
-		if int(ed.get("author_steam_id", -1)) < 0:
+		var author_raw: Variant = ed.get("author_steam_id", "")
+		if not (author_raw is String) \
+				or not _is_valid_author_id(author_raw as String):
 			return "entry %d carries a bad author_steam_id" % fid
 		if int(ed.get("format_version", -1)) \
 				not in DL.SUPPORTED_VERSIONS:
@@ -242,6 +253,22 @@ static func validate_manifest(data_in: Variant) -> String:
 			return "file_id %d is both a pool entry and a tombstone" \
 				% fid
 	return ""
+
+
+## An entry's author id in its string form (Finding B):
+## the decimal digits of a valid non-negative int64.
+## Empty, signed (a negative id refuses on this same
+## rule), non-numeric, and out-of-int64-range forms all
+## refuse — the string must parse as the id it claims
+## to carry.
+static func _is_valid_author_id(s: String) -> bool:
+	if not _is_int_text(s) or s.begins_with("-"):
+		return false
+	if s.length() > 19:
+		return false
+	if s.length() == 19 and s > "9223372036854775807":
+		return false
+	return true
 
 
 static func _is_hex(s: String) -> bool:

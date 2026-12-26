@@ -383,6 +383,7 @@ func _run() -> void:
 	_test_level_publish_313p3()
 	_test_level_pool_313p4()
 	_test_level_pool_claims_313p4b()
+	_test_level_pool_finding_b_313fb()
 	_print_results()
 	quit()
 
@@ -55266,7 +55267,7 @@ func _test_level_pool_313p4() -> void:
 	# --- The manifest format (§7), pure ---
 	var ent := func(fid: int) -> Dictionary:
 		return {"file_id": fid, "content_sha256": "a".repeat(64),
-			"title": "T%d" % fid, "author_steam_id": 0,
+			"title": "T%d" % fid, "author_steam_id": "0",
 			"author_name": "A", "format_version": 2}
 	var pool1: Dictionary = PM.build_next({},
 		[ent.call(101), ent.call(202)], [], "2026-12-23T00:00:00")
@@ -56028,3 +56029,238 @@ func _test_level_pool_claims_313p4b() -> void:
 	root.remove_child(harv)
 	harv.queue_free()
 	print("[Playtest] Level pool claims — Amendment 3 (313 P4 delta) done.")
+
+
+# Issue #313 Finding B (the P4 live-leg record, 2026-12-26):
+# the harvest-reported manifest sha and the client-pinned
+# sha diverged for the same manifest, because
+# author_steam_id (int64) canonicalized as an int literal
+# on the harvest side but as a ROUNDED DOUBLE after the
+# client's JSON parse — Godot parses JSON numbers as
+# doubles, and a Steam64 exceeds 2^53, so it loses
+# precision and the canonical bytes (hence the hash)
+# differ. Clients agreed with each other (the cache
+# rehash passes client-side), so no client-observable
+# behavior moved; the suite never caught it because every
+# fixture author id was a small int, which survives
+# double conversion exactly. The fix: the entry carries
+# author_steam_id as its DECIMAL STRING form
+# (manifest_version stays 1 — no real pool content
+# exists, and the field's encoding is the only change).
+# These pins drive the exact production paths the live
+# session drove — PoolHarvest through the fake seam to
+# last_report's manifest_sha (the harvest-reported
+# number), then PoolClient fetch/pin (the client-pinned
+# number) — with the Finding B record's own example
+# author id, plus the parse/validate/rehash round-trip
+# and the string-form validation refusals.
+func _test_level_pool_finding_b_313fb() -> void:
+	print("[Playtest] Level pool Finding B author-id round-trip (issue #313 FB)...")
+	var PM = load("res://scripts/dungeon/pool_manifest.gd")
+	var Harv = load("res://scripts/systems/pool_harvest.gd")
+	var PC = load("res://scripts/dungeon/pool_client.gd")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	if PM == null or Harv == null or PC == null or DL == null:
+		_assert(false, "313FB: pool scripts load (absent on the unmodified tree)")
+		_assert(false, "313FB: harvest/client sha agreement (surface missing)")
+		return
+	var big_owner := 76561198414951018
+	var big_owner_text := "76561198414951018"
+
+	# --- The fixture: one valid level (the P4 builder
+	# shape, fabricated-fixture doctrine: it must validate
+	# through the shared ruleset before any pin trusts it).
+	var mk_rows := func(mods: Dictionary) -> Array:
+		var cells: Array = []
+		for cz in 24:
+			var r: Array = []
+			for cx in 24:
+				r.append("#" if (cx == 0 or cz == 0 or cx == 23
+					or cz == 23) else ".")
+			cells.append(r)
+		for x in range(9, 15):
+			cells[3][x] = "#"
+			cells[7][x] = "#"
+		for z in range(3, 8):
+			cells[z][9] = "#"
+			cells[z][14] = "#"
+		cells[7][12] = "."
+		for x in range(4, 9):
+			cells[11][x] = "#"
+		for z in range(10, 13):
+			cells[z][19] = "#"
+		cells[5][5] = "P"
+		cells[6][18] = "R"
+		cells[14][6] = "C"
+		cells[15][17] = "P"
+		for zx in range(4, 7):
+			cells[3][zx] = "m"
+			cells[4][zx] = "m"
+		cells[5][4] = "m"
+		cells[5][6] = "m"
+		cells[5][11] = "b"
+		cells[5][12] = "b"
+		for k in mods:
+			var c: Vector2i = k
+			cells[c.y][c.x] = str(mods[k])
+		var rows: Array = []
+		for cz in 24:
+			rows.append("".join(cells[cz]))
+		return rows
+	var mk_fx := func(mods: Dictionary, title: String,
+			author: String) -> Dictionary:
+		return {
+			"format_version": 2,
+			"title": title,
+			"author_name": author,
+			"theme_family": "city",
+			"floor_role": "top",
+			"grid_size": 24,
+			"cell_size": 2.0,
+			"grid": mk_rows.call(mods),
+			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
+			"keys": [[3, 4], [20, 4]],
+			"placements": {
+				"props": [
+					{"type": "rock", "cell": [3, 20], "rot": 0.0},
+					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
+					{"type": "bones", "cell": [16, 4], "rot": 0.0},
+				],
+			},
+		}
+	var fx: Dictionary = mk_fx.call({}, "Finding B Fixture",
+		"Big Author")
+	_assert(DL.validate(fx) == "",
+		"313FB: the fixture validates through the shared ruleset (got: %s)"
+			% DL.validate(fx))
+
+	var fake = FakePoolUGC313.new()
+	var install_root: String = DL.USER_DIR + "/Pool_FB_Install"
+	var cand_dir: String = install_root + "/7101"
+	DirAccess.make_dir_recursive_absolute(cand_dir)
+	var lf := FileAccess.open(cand_dir + "/level.json",
+		FileAccess.WRITE)
+	lf.store_string(DL.canonical_json(fx))
+	lf.close()
+	fake.install_dirs[7101] = OS.get_user_data_dir() + "/" \
+		+ cand_dir.trim_prefix("user://")
+	fake.query_items_by_tag["hintergald-level"] = [
+		{"file_id": 7101, "title": "Item 7101", "votes_up": 12,
+			"votes_down": 1, "steam_id_owner": big_owner},
+	]
+
+	# --- The harvest leg: the harvest-reported sha ---
+	Harv.manifest_file_id = 0
+	var harv = Harv.new()
+	root.add_child(harv)
+	harv.set_surface(fake)
+	_assert(harv.run_harvest({}, {"min_votes_up": 5}) == "",
+		"313FB: the harvest starts against an empty pool")
+	var rep: Dictionary = harv.last_report
+	var man: Dictionary = rep.get("manifest", {})
+	_assert(bool(rep.get("ok", false))
+			and (rep.get("accepted", []) as Array).size() == 1
+			and int(man.get("pool_version", 0)) == 1,
+		"313FB: the harvest accepts the big-author candidate and publishes pool v1")
+	var harvest_sha := str(rep.get("manifest_sha", ""))
+	_assert(harvest_sha != "" and harvest_sha == PM.content_hash(man),
+		"313FB: the harvest report pins the manifest by its own hash (§7)")
+	_assert(PM.validate_manifest(man) == "",
+		"313FB: the harvest-built manifest validates (got: %s)"
+			% PM.validate_manifest(man))
+
+	# --- The pure round-trip: the client's own parse +
+	# validate + rehash sequence, verbatim ---
+	var rt: Dictionary = PM.parse_manifest(PM.canonical_json(man))
+	_assert(bool(rt.get("ok", false))
+			and PM.validate_manifest(rt.get("data", {})) == ""
+			and PM.content_hash(rt.get("data", {})) == harvest_sha,
+		"313FB: build -> serialize -> parse -> validate -> rehash reproduces the harvest sha exactly (the Finding B defect site)")
+
+	# --- The client leg: the client-pinned sha ---
+	var saved_cache: String = PC.cache_path
+	var saved_pin: String = PC.pin_path
+	PC.cache_path = DL.USER_DIR + "/Pool_FB_Cache.json"
+	PC.pin_path = DL.USER_DIR + "/Pool_FB_Pin.json"
+	for p in [PC.cache_path, PC.pin_path]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(p)
+	var content_call := fake.find_call("set_item_content")
+	if content_call.size() == 3:
+		fake.install_dirs[7999] = str(content_call[2])
+	fake.query_items_by_tag[PM.MANIFEST_TAG] = [
+		{"file_id": 7999, "title": PM.title_for_version(1)}]
+	var client = PC.new()
+	root.add_child(client)
+	client.set_surface(fake)
+	_assert(client.refresh() == "" and client.state == "fetched",
+		"313FB: the client fetches the manifest on first refresh (state: %s)"
+			% client.state)
+	_assert(client.pinned_hash() == harvest_sha,
+		"313FB: the client-pinned sha EQUALS the harvest-reported sha for the same manifest (Finding B: they diverged live)")
+	var centry := {}
+	for e in client.entries():
+		if int((e as Dictionary).get("file_id", 0)) == 7101:
+			centry = e
+	_assert(centry.get("author_steam_id", "") is String
+			and str(centry.get("author_steam_id", ""))
+				== big_owner_text,
+		"313FB: the entry's author_steam_id survives the round-trip exactly, as its decimal string form")
+	var dl_before := fake.count_downloads(7999)
+	_assert(client.refresh() == "" and client.state == "current"
+			and fake.count_downloads(7999) == dl_before,
+		"313FB: a current cache does not refetch (clients agree with themselves, as before)")
+
+	# --- The string-form validation discipline ---
+	var with_author := func(v: Variant) -> Dictionary:
+		var m: Dictionary = man.duplicate(true)
+		((m["entries"] as Array)[0]
+			as Dictionary)["author_steam_id"] = v
+		return m
+	var without_author: Dictionary = man.duplicate(true)
+	((without_author["entries"] as Array)[0]
+		as Dictionary).erase("author_steam_id")
+	_assert(PM.validate_manifest(with_author.call(big_owner))
+			.contains("bad author_steam_id"),
+		"313FB: an int-typed author_steam_id refuses by name (JSON numbers cannot carry int64 through the parse)")
+	_assert(PM.validate_manifest(with_author.call("-5"))
+			.contains("bad author_steam_id"),
+		"313FB: a negative author id in string form refuses by name (the string-form negative-author refusal)")
+	_assert(PM.validate_manifest(with_author.call("not-a-number"))
+			.contains("bad author_steam_id"),
+		"313FB: a non-numeric author_steam_id refuses by name")
+	_assert(PM.validate_manifest(with_author.call(""))
+			.contains("bad author_steam_id"),
+		"313FB: an empty author_steam_id refuses by name")
+	_assert(PM.validate_manifest(without_author)
+			.contains("bad author_steam_id"),
+		"313FB: a missing author_steam_id refuses by name")
+	_assert(PM.validate_manifest(with_author.call("0")) == "",
+		"313FB: author id 0 in string form validates (the unknown author stays representable)")
+
+	# Cleanup: the candidate install, the staged pool
+	# manifest, the client's scratch cache/pin.
+	var lp: String = cand_dir + "/level.json"
+	if FileAccess.file_exists(lp):
+		DirAccess.remove_absolute(lp)
+	if DirAccess.dir_exists_absolute(cand_dir):
+		DirAccess.remove_absolute(cand_dir)
+	if DirAccess.dir_exists_absolute(install_root):
+		DirAccess.remove_absolute(install_root)
+	var stage_dir: String = Harv.staging_dir
+	var mp: String = stage_dir + "/manifest.json"
+	if FileAccess.file_exists(mp):
+		DirAccess.remove_absolute(mp)
+	if DirAccess.dir_exists_absolute(stage_dir):
+		DirAccess.remove_absolute(stage_dir)
+	for p in [PC.cache_path, PC.pin_path]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(p)
+	PC.cache_path = saved_cache
+	PC.pin_path = saved_pin
+	Harv.manifest_file_id = 0
+	root.remove_child(harv)
+	harv.queue_free()
+	root.remove_child(client)
+	client.queue_free()
+	print("[Playtest] Level pool Finding B author-id round-trip (313 FB) done.")
