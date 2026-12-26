@@ -381,6 +381,8 @@ func _run() -> void:
 	_test_designed_level_313p1()
 	_test_level_editor_313p2()
 	_test_level_publish_313p3()
+	_test_level_pool_313p4()
+	_test_level_pool_claims_313p4b()
 	_print_results()
 	quit()
 
@@ -55088,3 +55090,941 @@ func _test_level_publish_313p3() -> void:
 	root.remove_child(ed)
 	ed.queue_free()
 	print("[Playtest] Level publish (313 P3) done.")
+
+
+## Issue #313 P4 fake pool surface: the union seam (P3's
+## publish subset + the query/download subset the harvest and
+## the manifest client drive). Records every call; results are
+## emitted synchronously with canned outcomes, so the section
+## drives the harvest's and client's own state machines
+## deterministically (the suite has no Steam client — the one
+## live-item leg is held for a scoped session, per the P4
+## runbook).
+class FakePoolUGC313:
+	extends RefCounted
+	signal item_created(result: int, file_id: int, accept_tos: bool)
+	signal item_updated(result: int, need_tos: bool, file_id: int)
+	signal query_completed(handle: int, result: int, returned: int, total: int)
+	signal item_downloaded(result: int, file_id: int)
+	var calls: Array = []
+	var is_available := true
+	var next_create_result := 1
+	var next_create_file_id := 7999
+	var next_update_result := 1
+	var query_items_by_tag: Dictionary = {}
+	var query_page_size := 2
+	var download_results: Dictionary = {}
+	var install_dirs: Dictionary = {}
+	var _next_handle := 100
+	var _handles: Dictionary = {}
+
+	func available() -> bool:
+		return is_available
+
+	func app_id() -> int:
+		return 3441590
+
+	func create_item(app: int) -> void:
+		calls.append(["create_item", app])
+		var fid := next_create_file_id if next_create_result == 1 else 0
+		item_created.emit(next_create_result, fid, false)
+
+	func start_item_update(app: int, file_id: int) -> int:
+		calls.append(["start_item_update", app, file_id])
+		return 555
+
+	func set_item_title(handle: int, title: String) -> bool:
+		calls.append(["set_item_title", handle, title])
+		return true
+
+	func set_item_description(handle: int, desc: String) -> bool:
+		calls.append(["set_item_description", handle, desc])
+		return true
+
+	func set_item_tags(handle: int, tags: Array) -> bool:
+		calls.append(["set_item_tags", handle, tags])
+		return true
+
+	func set_item_content(handle: int, folder: String) -> bool:
+		calls.append(["set_item_content", handle, folder])
+		return true
+
+	func set_item_preview(handle: int, path: String) -> bool:
+		calls.append(["set_item_preview", handle, path])
+		return true
+
+	func set_item_visibility(handle: int, vis: int) -> bool:
+		calls.append(["set_item_visibility", handle, vis])
+		return true
+
+	func submit_item_update(handle: int, note: String) -> void:
+		calls.append(["submit_item_update", handle, note])
+		item_updated.emit(next_update_result, false, 0)
+
+	func show_agreement(_file_id: int) -> void:
+		calls.append(["show_agreement", _file_id])
+
+	func open_item_page(_file_id: int) -> void:
+		calls.append(["open_item_page", _file_id])
+
+	func create_query(tag: String, page: int) -> int:
+		calls.append(["create_query", tag, page])
+		_next_handle += 1
+		_handles[_next_handle] = {"tag": tag, "page": page,
+			"slice": []}
+		return _next_handle
+
+	func send_query(handle: int) -> void:
+		calls.append(["send_query", handle])
+		var h: Dictionary = _handles.get(handle, {})
+		var items: Array = query_items_by_tag.get(
+			str(h.get("tag", "")), [])
+		var page := int(h.get("page", 1))
+		var start := (page - 1) * query_page_size
+		var slice: Array = []
+		if start < items.size():
+			slice = items.slice(start,
+				mini(start + query_page_size, items.size()))
+		h["slice"] = slice
+		_handles[handle] = h
+		query_completed.emit(handle, 1, slice.size(), items.size())
+
+	func query_result(handle: int, index: int) -> Dictionary:
+		var h: Dictionary = _handles.get(handle, {})
+		var slice: Array = h.get("slice", [])
+		if index >= 0 and index < slice.size():
+			return slice[index]
+		return {}
+
+	# Amendment 3 delta: the seam's tag read. A candidate
+	# dict may carry a "tags" array; absent tags read as
+	# no claims, exactly like the production adapter's
+	# defensive read.
+	func query_tags(handle: int, index: int) -> Array:
+		calls.append(["query_tags", handle, index])
+		var h: Dictionary = _handles.get(handle, {})
+		var slice: Array = h.get("slice", [])
+		if index >= 0 and index < slice.size():
+			var t: Variant = (slice[index] as Dictionary).get(
+				"tags", [])
+			return t if t is Array else []
+		return []
+
+	func release_query(handle: int) -> void:
+		calls.append(["release_query", handle])
+		_handles.erase(handle)
+
+	func download_item(file_id: int) -> void:
+		calls.append(["download_item", file_id])
+		item_downloaded.emit(int(download_results.get(file_id, 1)),
+			file_id)
+
+	func install_folder(file_id: int) -> String:
+		return str(install_dirs.get(file_id, ""))
+
+	func count_calls(kind: String) -> int:
+		var n := 0
+		for c in calls:
+			if str(c[0]) == kind:
+				n += 1
+		return n
+
+	func count_downloads(file_id: int) -> int:
+		var n := 0
+		for c in calls:
+			if str(c[0]) == "download_item" and int(c[1]) == file_id:
+				n += 1
+		return n
+
+	func find_call(kind: String) -> Array:
+		for c in calls:
+			if str(c[0]) == kind:
+				return c
+		return []
+
+
+# Issue #313 P4: the pool manifest (§7 format + dev-owned
+# item), the harvest tool (query/tag/thresholds, download +
+# validate, pool version publish), and the client manifest
+# fetch/cache/pin. Fixtures are hand-authored through the P1
+# format builder (the fabricated-fixture doctrine) and served
+# through the fake pool surface's install folders — the same
+# code path the live session will drive.
+func _test_level_pool_313p4() -> void:
+	print("[Playtest] Level pool manifest + harvest (issue #313 P4)...")
+	var PM = load("res://scripts/dungeon/pool_manifest.gd")
+	var Harv = load("res://scripts/systems/pool_harvest.gd")
+	var PC = load("res://scripts/dungeon/pool_client.gd")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	if PM == null or Harv == null or PC == null:
+		_assert(false, "313P4: pool_manifest.gd loads (absent on the unmodified tree)")
+		_assert(false, "313P4: manifest format + append-only build (surface missing)")
+		_assert(false, "313P4: harvest accept/reject through the seam (surface missing)")
+		_assert(false, "313P4: client fetch/cache/pin round-trip (surface missing)")
+		return
+
+	# --- The manifest format (§7), pure ---
+	var ent := func(fid: int) -> Dictionary:
+		return {"file_id": fid, "content_sha256": "a".repeat(64),
+			"title": "T%d" % fid, "author_steam_id": 0,
+			"author_name": "A", "format_version": 2}
+	var pool1: Dictionary = PM.build_next({},
+		[ent.call(101), ent.call(202)], [], "2026-12-23T00:00:00")
+	_assert(int(pool1["pool_version"]) == 1
+			and (pool1["entries"] as Array).size() == 2,
+		"313P4: build_next opens pool v1 with the accepted entries")
+	_assert(PM.validate_manifest(pool1) == "",
+		"313P4: a built manifest validates (got: %s)"
+			% PM.validate_manifest(pool1))
+	var pool1_rt: Dictionary = PM.parse_manifest(
+		PM.canonical_json(pool1))["data"]
+	_assert(PM.content_hash(pool1_rt) == PM.content_hash(pool1),
+		"313P4: the manifest hash is stable across serialize/parse (the client's pin, §7)")
+	var dup: Dictionary = pool1.duplicate(true)
+	(dup["entries"] as Array).append(ent.call(101))
+	_assert(PM.validate_manifest(dup).contains("duplicate"),
+		"313P4: a manifest with a duplicated entry refuses")
+	var ovl: Dictionary = pool1.duplicate(true)
+	(ovl["tombstones"] as Array).append(
+		{"file_id": 101, "reason_class": "banned"})
+	_assert(PM.validate_manifest(ovl).contains("both"),
+		"313P4: an entry that is also tombstoned refuses")
+	var badsha: Dictionary = pool1.duplicate(true)
+	((badsha["entries"] as Array)[0] as Dictionary)[
+		"content_sha256"] = "xyz"
+	_assert(PM.validate_manifest(badsha).contains("content_sha256"),
+		"313P4: an entry without a real content hash refuses")
+	var badmv: Dictionary = pool1.duplicate(true)
+	badmv["manifest_version"] = 99
+	_assert(PM.validate_manifest(badmv).contains("manifest_version"),
+		"313P4: an unsupported manifest_version refuses")
+	var badfv: Dictionary = pool1.duplicate(true)
+	((badfv["entries"] as Array)[0] as Dictionary)[
+		"format_version"] = 7
+	_assert(PM.validate_manifest(badfv).contains("format_version"),
+		"313P4: an entry carrying an unsupported level format refuses")
+	_assert(PM.version_from_title(PM.title_for_version(7)) == 7
+			and PM.version_from_title("Somebody's Level") == -1,
+		"313P4: the manifest title convention round-trips (a foreign title reads as unknown version)")
+	var pool2: Dictionary = PM.build_next(pool1, [ent.call(303)], [],
+		"2026-12-23T01:00:00")
+	_assert(int(pool2["pool_version"]) == 2
+			and (pool2["entries"] as Array).size() == 3,
+		"313P4: pool v2 appends without disturbing v1")
+	_assert((pool2["entries"] as Array)[0]
+				== (pool1["entries"] as Array)[0]
+			and (pool2["entries"] as Array)[1]
+				== (pool1["entries"] as Array)[1],
+		"313P4: appended pools carry old entries byte-identical (entries never mutate, §7)")
+	var pool2t: Dictionary = PM.build_next(pool1, [],
+		[{"file_id": 202, "reason_class": "author request"}],
+		"2026-12-23T02:00:00")
+	_assert((pool2t["entries"] as Array).size() == 1
+			and int(((pool2t["entries"] as Array)[0]
+				as Dictionary)["file_id"]) == 101
+			and (pool2t["tombstones"] as Array).size() == 1,
+		"313P4: a tombstone removes its entry in the next version and is carried on the manifest (§7)")
+	var pool_dup: Dictionary = PM.build_next(pool1, [ent.call(101)],
+		[], "2026-12-23T03:00:00")
+	_assert((pool_dup["entries"] as Array).size() == 2,
+		"313P4: re-harvesting a pooled item never duplicates or mutates its entry")
+
+	# --- Rendezvous assignment (§3.2), on fixtures ---
+	var keys: Array = []
+	for i in 24:
+		keys.append("%d,%d" % [i * 3 - 20, i * 7 - 50])
+	var win1 := {}
+	for k in keys:
+		win1[k] = PM.assign(pool1["entries"],
+			PM.building_key_hash(k))
+	_assert(PM.assign(pool1["entries"],
+				PM.building_key_hash(keys[0])) == int(win1[keys[0]]),
+		"313P4: rendezvous assignment is deterministic (same key, same winner)")
+	_assert(PM.assign([], 12345) == 0,
+		"313P4: an empty pool assigns nothing")
+	var all_in := true
+	for k in keys:
+		if int(win1[k]) not in [101, 202]:
+			all_in = false
+	_assert(all_in,
+		"313P4: every assignment lands on a pooled entry")
+	var stable := true
+	for k in keys:
+		var w2: int = PM.assign(pool2["entries"],
+			PM.building_key_hash(k))
+		if w2 != int(win1[k]) and w2 != 303:
+			stable = false
+	_assert(stable,
+		"313P4: append-only rendezvous — adding an entry can only move a building TO the new entry, never reshuffle old winners (§3.2)")
+	_assert(PM.building_key_hash("3,7")
+				== PM.building_key_hash("3,7")
+			and PM.building_key_hash("3,7")
+				!= PM.building_key_hash("4,7"),
+		"313P4: the building key hash is a pure function of the lot coords (never String.hash())")
+
+	# --- Harvest fixtures: the P1 builder, harvest clothes ---
+	var mk_rows := func(mods: Dictionary) -> Array:
+		var cells: Array = []
+		for cz in 24:
+			var r: Array = []
+			for cx in 24:
+				r.append("#" if (cx == 0 or cz == 0 or cx == 23
+					or cz == 23) else ".")
+			cells.append(r)
+		for x in range(9, 15):
+			cells[3][x] = "#"
+			cells[7][x] = "#"
+		for z in range(3, 8):
+			cells[z][9] = "#"
+			cells[z][14] = "#"
+		cells[7][12] = "."
+		for x in range(4, 9):
+			cells[11][x] = "#"
+		for z in range(10, 13):
+			cells[z][19] = "#"
+		cells[5][5] = "P"
+		cells[6][18] = "R"
+		cells[14][6] = "C"
+		cells[15][17] = "P"
+		for zx in range(4, 7):
+			cells[3][zx] = "m"
+			cells[4][zx] = "m"
+		cells[5][4] = "m"
+		cells[5][6] = "m"
+		cells[5][11] = "b"
+		cells[5][12] = "b"
+		for k in mods:
+			var c: Vector2i = k
+			cells[c.y][c.x] = str(mods[k])
+		var rows: Array = []
+		for cz in 24:
+			rows.append("".join(cells[cz]))
+		return rows
+	var mk_fx := func(role: String, mods: Dictionary,
+			title: String, author: String) -> Dictionary:
+		var eff_mods := mods.duplicate()
+		if role != "top":
+			eff_mods[Vector2i(11, 5)] = "."
+			eff_mods[Vector2i(12, 5)] = "."
+		var d := {
+			"format_version": 2,
+			"title": title,
+			"author_name": author,
+			"theme_family": "city",
+			"floor_role": role,
+			"grid_size": 24,
+			"cell_size": 2.0,
+			"grid": mk_rows.call(eff_mods),
+			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
+			"keys": [[3, 4], [20, 4]],
+			"placements": {
+				"props": [
+					{"type": "rock", "cell": [3, 20], "rot": 0.0},
+					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
+					{"type": "bones", "cell": [16, 4], "rot": 0.0},
+				],
+			},
+		}
+		if role == "ground":
+			d["exit"] = [16, 13]
+		return d
+	var set_cell := func(d: Dictionary, x: int, z: int,
+			ch: String) -> void:
+		var rows: Array = (d["grid"] as Array).duplicate()
+		var row := str(rows[z])
+		rows[z] = row.substr(0, x) + ch + row.substr(x + 1)
+		d["grid"] = rows
+	var fx_a: Dictionary = mk_fx.call("top", {}, "Harvest Alpha",
+		"Alice")
+	var fx_b: Dictionary = mk_fx.call("ground", {}, "Harvest Beta",
+		"Bob")
+	var fx_g: Dictionary = mk_fx.call("top", {}, "Harvest Gamma",
+		"Gail")
+	_assert(DL.validate(fx_a) == "" and DL.validate(fx_b) == ""
+			and DL.validate(fx_g) == "",
+		"313P4: the harvest's valid fixtures validate through the shared ruleset")
+
+	var fake = FakePoolUGC313.new()
+	var install_root: String = DL.USER_DIR + "/Pool_Test_Install"
+	var put_candidate := func(file_id: int, text: String) -> void:
+		var dir: String = install_root + "/" + str(file_id)
+		DirAccess.make_dir_recursive_absolute(dir)
+		var f := FileAccess.open(dir + "/level.json",
+			FileAccess.WRITE)
+		f.store_string(text)
+		f.close()
+		fake.install_dirs[file_id] = OS.get_user_data_dir() + "/" \
+			+ dir.trim_prefix("user://")
+	put_candidate.call(7001, DL.canonical_json(fx_a))
+	put_candidate.call(7002, DL.canonical_json(fx_b))
+	put_candidate.call(7003, "{not json")
+	var bad_ver: Dictionary = fx_a.duplicate(true)
+	bad_ver["format_version"] = 3
+	put_candidate.call(7004, DL.canonical_json(bad_ver))
+	var refused: Dictionary = fx_a.duplicate(true)
+	refused["tuning"] = {"x": 1}
+	put_candidate.call(7005, DL.canonical_json(refused))
+	var junk: Dictionary = fx_a.duplicate(true)
+	junk["junk"] = "x".repeat(70000)
+	put_candidate.call(7006, DL.canonical_json(junk))
+	var border: Dictionary = fx_a.duplicate(true)
+	set_cell.call(border, 5, 0, ".")
+	put_candidate.call(7007, DL.canonical_json(border))
+	var one_key: Dictionary = fx_a.duplicate(true)
+	one_key["keys"] = [[3, 4]]
+	put_candidate.call(7008, DL.canonical_json(one_key))
+	var no_zone: Dictionary = fx_a.duplicate(true)
+	for zc in DL.mob_zone_cells(no_zone):
+		set_cell.call(no_zone, zc.x, zc.y, ".")
+	put_candidate.call(7009, DL.canonical_json(no_zone))
+	var unsafe: Dictionary = fx_a.duplicate(true)
+	set_cell.call(unsafe, 10, 16, "m")
+	put_candidate.call(7010, DL.canonical_json(unsafe))
+	var sealed: Dictionary = mk_fx.call("top",
+		{Vector2i(19, 4): "#", Vector2i(21, 4): "#",
+			Vector2i(20, 3): "#", Vector2i(20, 5): "#"},
+		"Harvest Sealed", "Sue")
+	put_candidate.call(7011, DL.canonical_json(sealed))
+	var bad_prop: Dictionary = fx_a.duplicate(true)
+	((bad_prop["placements"] as Dictionary)["props"]
+		as Array)[0] = {"type": "prop_zzz", "cell": [3, 20],
+			"rot": 0.0}
+	put_candidate.call(7012, DL.canonical_json(bad_prop))
+	# 7013: the download itself fails at the surface.
+	fake.download_results[7013] = 9
+	# 7014: an install folder with no level.json inside.
+	var empty_dir: String = install_root + "/7014"
+	DirAccess.make_dir_recursive_absolute(empty_dir)
+	fake.install_dirs[7014] = OS.get_user_data_dir() + "/" \
+		+ empty_dir.trim_prefix("user://")
+	put_candidate.call(7015, DL.canonical_json(mk_fx.call("top",
+		{}, "Harvest Quiet", "Quinn")))
+	var cand := func(fid: int, up: int, down: int,
+			owner: int) -> Dictionary:
+		return {"file_id": fid, "title": "Item %d" % fid,
+			"votes_up": up, "votes_down": down,
+			"steam_id_owner": owner}
+	fake.query_items_by_tag["hintergald-level"] = [
+		cand.call(7001, 12, 1, 111), cand.call(7003, 10, 0, 0),
+		cand.call(7004, 10, 0, 0), cand.call(7002, 8, 0, 222),
+		cand.call(7005, 10, 0, 0), cand.call(7006, 10, 0, 0),
+		cand.call(7007, 10, 0, 0), cand.call(7008, 10, 0, 0),
+		cand.call(7009, 10, 0, 0), cand.call(7010, 10, 0, 0),
+		cand.call(7011, 10, 0, 0), cand.call(7012, 10, 0, 0),
+		cand.call(7013, 10, 0, 0), cand.call(7014, 10, 0, 0),
+		cand.call(7015, 2, 0, 0),
+	]
+
+	# --- The harvest run: accept the valid, reject the rest ---
+	Harv.manifest_file_id = 0
+	var harv = Harv.new()
+	root.add_child(harv)
+	harv.set_surface(fake)
+	_assert(harv.run_harvest({}, {"min_votes_up": 5}) == "",
+		"313P4: the harvest starts against an empty pool")
+	var rep: Dictionary = harv.last_report
+	_assert(bool(rep.get("ok", false)) and harv.state == "done",
+		"313P4: the harvest completes its run")
+	var acc_ids: Array = []
+	for e in (rep.get("accepted", []) as Array):
+		acc_ids.append(int((e as Dictionary).get("file_id", 0)))
+	_assert(acc_ids == [7001, 7002],
+		"313P4: the harvest accepts exactly the valid candidates, in query order")
+	var rej := {}
+	for r in (rep.get("rejected", []) as Array):
+		rej[int((r as Dictionary).get("file_id", 0))] = \
+			str((r as Dictionary).get("reason", ""))
+	_assert(str(rej.get(7003, "")).contains("not valid JSON"),
+		"313P4: unparseable bytes reject with the parse reason logged")
+	_assert(str(rej.get(7004, "")).contains(
+			"unsupported format_version 3"),
+		"313P4: an unsupported format_version rejects with its reason logged")
+	_assert(str(rej.get(7005, "")).contains("tuning"),
+		"313P4: a refused key (§4.2) rejects with its reason logged")
+	_assert(str(rej.get(7006, "")).contains("byte cap"),
+		"313P4: an over-cap payload rejects with its reason logged")
+	_assert(str(rej.get(7007, "")).contains("border must be solid"),
+		"313P4: a structural failure rejects with its reason logged")
+	_assert(str(rej.get(7008, "")).contains(
+			"keys must number exactly 2"),
+		"313P4: a key-count failure rejects with its reason logged")
+	_assert(str(rej.get(7009, "")).contains("no mob spawn area"),
+		"313P4: a missing spawn area rejects with its reason logged")
+	_assert(str(rej.get(7010, "")).contains("spawn safety radius"),
+		"313P4: a spawn-safety failure rejects with its reason logged")
+	_assert(str(rej.get(7011, "")).contains("unreachable"),
+		"313P4: an unreachable target rejects with its reason logged")
+	_assert(str(rej.get(7012, "")).contains(
+			"unknown prop type prop_zzz"),
+		"313P4: an unknown prop rejects with its reason logged")
+	_assert(str(rej.get(7013, "")).contains("Steam result 9"),
+		"313P4: a failed download rejects with the Steam reason logged")
+	_assert(str(rej.get(7014, "")).contains("level.json"),
+		"313P4: an item without level content rejects with its reason logged")
+	_assert(str(rej.get(7015, "")).contains("threshold"),
+		"313P4: a below-threshold candidate rejects with its reason logged")
+	_assert(rej.size() == 13,
+		"313P4: every invalid candidate is rejected — none silently dropped, none double-counted")
+	var log_text := "\n".join(PackedStringArray(
+		rep.get("log", [])))
+	_assert(log_text.contains("ACCEPT 7001")
+			and log_text.contains("REJECT 7004"),
+		"313P4: every harvest decision lands in the run log with its reason")
+	_assert(fake.count_calls("create_query") == 8
+			and fake.count_calls("release_query") == 8,
+		"313P4: the harvest paginates the query and releases every handle (the echo flow's leak, fixed)")
+
+	# --- The manifest publish leg ---
+	var man: Dictionary = rep.get("manifest", {})
+	_assert(int(man.get("pool_version", 0)) == 1,
+		"313P4: the first harvest publishes pool v1")
+	_assert(int(rep.get("manifest_file_id", 0)) == 7999
+			and Harv.manifest_file_id == 7999,
+		"313P4: the manifest item is created once and its id recorded for the next run")
+	_assert(fake.count_calls("create_item") == 1,
+		"313P4: the manifest item is created exactly once")
+	var title_call := fake.find_call("set_item_title")
+	_assert(title_call.size() == 3
+			and str(title_call[2]) == PM.title_for_version(1),
+		"313P4: the manifest item's title carries the pool version (the client's staleness signal)")
+	var mtags := fake.find_call("set_item_tags")
+	_assert(mtags.size() == 3
+			and (mtags[2] as Array) == [PM.MANIFEST_TAG],
+		"313P4: the manifest item carries the manifest tag, not the level tag (the harvest never eats its own manifest)")
+	var content_call := fake.find_call("set_item_content")
+	var man_path := ""
+	if content_call.size() == 3:
+		man_path = str(content_call[2]) + "/manifest.json"
+	_assert(man_path != "" and FileAccess.file_exists(man_path)
+			and FileAccess.get_file_as_string(man_path)
+				== PM.canonical_json(man),
+		"313P4: the staged manifest content is the pool manifest's canonical bytes")
+	_assert(str(rep.get("manifest_sha", ""))
+			== PM.content_hash(man),
+		"313P4: the harvest report pins the manifest by its own hash (§7)")
+	var e1 := {}
+	for e in (man.get("entries", []) as Array):
+		if int((e as Dictionary).get("file_id", 0)) == 7001:
+			e1 = e
+	_assert(str(e1.get("content_sha256", ""))
+				== DL.content_hash(fx_a)
+			and int(e1.get("author_steam_id", 0)) == 111
+			and str(e1.get("title", "")) == "Harvest Alpha",
+		"313P4: a harvested entry pins the level's content hash + the manifest author snapshot (§2 credit rule)")
+
+	# --- The client: fetch, pin, no-refetch, refresh ---
+	var saved_cache: String = PC.cache_path
+	var saved_pin: String = PC.pin_path
+	PC.cache_path = DL.USER_DIR + "/Pool_Test_Cache.json"
+	PC.pin_path = DL.USER_DIR + "/Pool_Test_Pin.json"
+	for p in [PC.cache_path, PC.pin_path]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(p)
+	if content_call.size() == 3:
+		fake.install_dirs[7999] = str(content_call[2])
+	fake.query_items_by_tag[PM.MANIFEST_TAG] = [
+		{"file_id": 7999, "title": PM.title_for_version(1)}]
+	var client = PC.new()
+	root.add_child(client)
+	client.set_surface(fake)
+	_assert(client.refresh() == "" and client.state == "fetched",
+		"313P4: the client fetches the manifest on first refresh (state: %s)"
+			% client.state)
+	_assert(client.pinned_version() == 1
+			and client.pinned_hash() == PM.content_hash(man),
+		"313P4: the client pins pool_version + hash from the fetched manifest")
+	_assert(client.entries().size() == 2,
+		"313P4: the client's pinned pool carries the harvested entries")
+	var win_c: int = client.assign_for_key("12,40")
+	_assert(win_c == 7001 or win_c == 7002,
+		"313P4: the client's rendezvous assignment lands on a pooled entry")
+	var dl_before := fake.count_downloads(7999)
+	_assert(client.refresh() == "" and client.state == "current"
+			and fake.count_downloads(7999) == dl_before,
+		"313P4: a current cache does not refetch (the item title's version matches the pin)")
+
+	# --- Harvest run 2: append-only, in place ---
+	put_candidate.call(7017, DL.canonical_json(fx_g))
+	fake.query_items_by_tag["hintergald-level"] = [
+		cand.call(7001, 12, 1, 111), cand.call(7999, 0, 0, 0),
+		cand.call(7017, 9, 0, 333),
+	]
+	fake.calls.clear()
+	_assert(harv.run_harvest(man, {"min_votes_up": 5}) == "",
+		"313P4: the second harvest starts from pool v1")
+	var rep2: Dictionary = harv.last_report
+	var acc2: Array = []
+	for e in (rep2.get("accepted", []) as Array):
+		acc2.append(int((e as Dictionary).get("file_id", 0)))
+	_assert(acc2 == [7017],
+		"313P4: the second harvest accepts only the new valid candidate")
+	var skip2 := {}
+	for s in (rep2.get("skipped", []) as Array):
+		skip2[int((s as Dictionary).get("file_id", 0))] = \
+			str((s as Dictionary).get("reason", ""))
+	_assert(str(skip2.get(7001, "")).contains("already in pool"),
+		"313P4: a pooled item is skipped, never re-entered (append-only)")
+	_assert(str(skip2.get(7999, "")).contains("manifest item"),
+		"313P4: the manifest item itself is skipped by the harvest")
+	var man2: Dictionary = rep2.get("manifest", {})
+	_assert(int(man2.get("pool_version", 0)) == 2
+			and fake.count_calls("create_item") == 0,
+		"313P4: pool v2 publishes as an update to the same manifest item (no duplicate item)")
+	var title2 := fake.find_call("set_item_title")
+	_assert(title2.size() == 3
+			and str(title2[2]) == PM.title_for_version(2),
+		"313P4: the updated manifest item's title carries pool v2")
+	_assert((man2["entries"] as Array)[0]
+				== (man["entries"] as Array)[0]
+			and (man2["entries"] as Array)[1]
+				== (man["entries"] as Array)[1],
+		"313P4: the harvested v2 manifest carries the v1 entries byte-identical")
+	var stable2 := true
+	for k in keys:
+		var w_old: int = PM.assign(man["entries"],
+			PM.building_key_hash(k))
+		var w_new: int = PM.assign(man2["entries"],
+			PM.building_key_hash(k))
+		if w_new != w_old and w_new != 7017:
+			stable2 = false
+	_assert(stable2,
+		"313P4: rendezvous holds over the real harvested manifests (v1 winners stand or move only to the v2 addition)")
+	fake.query_items_by_tag[PM.MANIFEST_TAG] = [
+		{"file_id": 7999, "title": PM.title_for_version(2)}]
+	_assert(client.refresh() == ""
+			and client.state == "refreshed"
+			and client.pinned_version() == 2
+			and client.pinned_hash() == PM.content_hash(man2)
+			and client.entries().size() == 3,
+		"313P4: a stale cache refreshes to the new pool version + hash")
+	var dl2 := fake.count_downloads(7999)
+	_assert(client.refresh() == "" and client.state == "current"
+			and fake.count_downloads(7999) == dl2,
+		"313P4: after the refresh the cache is current again (no refetch)")
+
+	# --- Tombstoned items stay out of the next harvest ---
+	var prev3: Dictionary = PM.build_next(man2, [],
+		[{"file_id": 7002, "reason_class": "author request"}],
+		"2026-12-23T04:00:00")
+	fake.query_items_by_tag["hintergald-level"] = [
+		cand.call(7002, 8, 0, 222)]
+	var submits_before := fake.count_calls("submit_item_update")
+	_assert(harv.run_harvest(prev3, {"min_votes_up": 5}) == "",
+		"313P4: the third harvest starts from the tombstoned pool")
+	var rep3: Dictionary = harv.last_report
+	var skip3 := {}
+	for s in (rep3.get("skipped", []) as Array):
+		skip3[int((s as Dictionary).get("file_id", 0))] = \
+			str((s as Dictionary).get("reason", ""))
+	_assert(str(skip3.get(7002, "")).contains("tombstoned")
+			and (rep3.get("accepted", []) as Array).is_empty()
+			and not bool(rep3.get("changed", true))
+			and fake.count_calls("submit_item_update")
+				== submits_before,
+		"313P4: a tombstoned item is skipped, and a no-change harvest publishes nothing")
+
+	# --- Offline: spoken refusals, the cache survives ---
+	fake.is_available = false
+	_assert(harv.run_harvest({}, {}).contains("offline"),
+		"313P4: with Steam unavailable the harvest refuses with the offline reason")
+	_assert(client.refresh().contains("offline")
+			and client.pinned_version() == 2,
+		"313P4: offline, the client keeps its pinned cache and says so")
+	fake.is_available = true
+
+	# Cleanup: candidate installs, staged pool manifest, the
+	# client's scratch cache/pin, the harvest's staged levels
+	# are none (the harvest stages only the manifest).
+	for fid in [7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008,
+			7009, 7010, 7011, 7012, 7013, 7014, 7015, 7017]:
+		var d: String = install_root + "/" + str(fid)
+		var lp: String = d + "/level.json"
+		if FileAccess.file_exists(lp):
+			DirAccess.remove_absolute(lp)
+		if DirAccess.dir_exists_absolute(d):
+			DirAccess.remove_absolute(d)
+	if DirAccess.dir_exists_absolute(install_root):
+		DirAccess.remove_absolute(install_root)
+	var stage_dir: String = Harv.staging_dir
+	var mp: String = stage_dir + "/manifest.json"
+	if FileAccess.file_exists(mp):
+		DirAccess.remove_absolute(mp)
+	if DirAccess.dir_exists_absolute(stage_dir):
+		DirAccess.remove_absolute(stage_dir)
+	for p in [PC.cache_path, PC.pin_path]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(p)
+	PC.cache_path = saved_cache
+	PC.pin_path = saved_pin
+	Harv.manifest_file_id = 0
+	root.remove_child(harv)
+	harv.queue_free()
+	root.remove_child(client)
+	client.queue_free()
+	print("[Playtest] Level pool manifest + harvest (313 P4) done.")
+
+
+# Issue #313 P4 delta — Amendment 3 (Jesse, 2026-12-23),
+# rules 5–6: Workshop tags as VERIFIED CLAIMS, harvest
+# side. Claims pre-filter (a format claim naming an
+# unsupported version skips the download — a CLAIM-SKIP,
+# neither acceptance nor verified rejection) and sort
+# (supported-format claims processed first); after
+# download, claims are checked against the verified
+# facts: a stated-hash mismatch rejects, a format/theme
+# lie is logged and the item is judged on its true values
+# (reclassified), honest claims verify clean. Entries
+# record verified facts only — the manifest stays the
+# sole trust anchor. Fixtures are hand-authored through
+# the P1 format builder, as in the P4 section.
+func _test_level_pool_claims_313p4b() -> void:
+	print("[Playtest] Level pool claims — Amendment 3 (issue #313 P4 delta)...")
+	var PM = load("res://scripts/dungeon/pool_manifest.gd")
+	var Harv = load("res://scripts/systems/pool_harvest.gd")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	var probe: Object = Harv.new() if Harv != null else null
+	if Harv == null or probe == null \
+			or not probe.has_method("parse_claims") \
+			or not probe.has_method("claim_tags"):
+		_assert(false, "313P4B: the claim-tag scheme exists (absent on the unmodified tree)")
+		_assert(false, "313P4B: the claim pre-filter skips without downloading (surface missing)")
+		_assert(false, "313P4B: claims verify after download — lies reclassify or reject (surface missing)")
+		_assert(false, "313P4B: the claim sort orders processing (surface missing)")
+		if probe != null:
+			probe.free()
+		return
+	probe.free()
+
+	# --- Fixtures: the P4 section's builder recipe ---
+	var mk_rows := func(mods: Dictionary) -> Array:
+		var cells: Array = []
+		for cz in 24:
+			var r: Array = []
+			for cx in 24:
+				r.append("#" if (cx == 0 or cz == 0 or cx == 23
+					or cz == 23) else ".")
+			cells.append(r)
+		for x in range(9, 15):
+			cells[3][x] = "#"
+			cells[7][x] = "#"
+		for z in range(3, 8):
+			cells[z][9] = "#"
+			cells[z][14] = "#"
+		cells[7][12] = "."
+		for x in range(4, 9):
+			cells[11][x] = "#"
+		for z in range(10, 13):
+			cells[z][19] = "#"
+		cells[5][5] = "P"
+		cells[6][18] = "R"
+		cells[14][6] = "C"
+		cells[15][17] = "P"
+		for zx in range(4, 7):
+			cells[3][zx] = "m"
+			cells[4][zx] = "m"
+		cells[5][4] = "m"
+		cells[5][6] = "m"
+		cells[5][11] = "b"
+		cells[5][12] = "b"
+		for k in mods:
+			var c: Vector2i = k
+			cells[c.y][c.x] = str(mods[k])
+		var rows: Array = []
+		for cz in 24:
+			rows.append("".join(cells[cz]))
+		return rows
+	var mk_fx := func(title: String, author: String) -> Dictionary:
+		return {
+			"format_version": 2,
+			"title": title,
+			"author_name": author,
+			"theme_family": "city",
+			"floor_role": "top",
+			"grid_size": 24,
+			"cell_size": 2.0,
+			"grid": mk_rows.call({}),
+			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
+			"keys": [[3, 4], [20, 4]],
+			"placements": {
+				"props": [
+					{"type": "rock", "cell": [3, 20], "rot": 0.0},
+					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
+					{"type": "bones", "cell": [16, 4], "rot": 0.0},
+				],
+			},
+		}
+	var fx_none: Dictionary = mk_fx.call("Claim None", "Nia")
+	var fx_honest: Dictionary = mk_fx.call("Claim Honest", "Hal")
+	var fx_skip: Dictionary = mk_fx.call("Claim Skip", "Skye")
+	var fx_theme: Dictionary = mk_fx.call("Claim Theme", "Thea")
+	var fx_hash: Dictionary = mk_fx.call("Claim Hash", "Hana")
+	var fx_badver: Dictionary = mk_fx.call("Claim BadVer", "Vera")
+	fx_badver["format_version"] = 3
+	_assert(DL.validate(fx_none) == "" and DL.validate(fx_honest) == ""
+			and DL.validate(fx_skip) == ""
+			and DL.validate(fx_theme) == ""
+			and DL.validate(fx_hash) == "",
+		"313P4B: the claims fixtures validate through the shared ruleset (the bad-version fixture is the deliberate exception)")
+
+	# --- The scheme itself (pure) ---
+	var honest_sha: String = DL.content_hash(fx_honest)
+	var honest_tags: Array = Harv.claim_tags(1, 2, "city",
+		honest_sha)
+	_assert(honest_tags == ["hg-epoch:1", "hg-fmt:2",
+			"hg-theme:city",
+			"hg-sha:" + honest_sha.substr(0, 16)],
+		"313P4B: claim_tags builds the four claim tags (epoch · format · theme · short-form hash)")
+	var pc1: Dictionary = Harv.parse_claims(honest_tags)
+	_assert(int(pc1["epoch"]) == 1
+			and int(pc1["format_version"]) == 2
+			and str(pc1["theme_family"]) == "city"
+			and str(pc1["content_sha"]) == honest_sha.substr(0, 16),
+		"313P4B: claims round-trip through parse_claims")
+	var pc0: Dictionary = Harv.parse_claims(
+		["hintergald-level", "unrelated"])
+	_assert(int(pc0["epoch"]) == -1
+			and int(pc0["format_version"]) == -1
+			and str(pc0["theme_family"]) == ""
+			and str(pc0["content_sha"]) == "",
+		"313P4B: foreign tags carry no claims (an unclaimed item is judged on content alone)")
+	var enc_ok := true
+	for t in honest_tags:
+		var ts := str(t)
+		if ts.length() > 255 or ts.contains(","):
+			enc_ok = false
+	_assert(enc_ok and str(honest_tags[3]).length() == 23,
+		"313P4B: every claim encoding sits inside Steam's documented tag constraints (≤255 chars, printable, no comma) and the hash claim is short-form (23 chars)")
+
+	# --- The run: hostile query order, claims drive it ---
+	var fake = FakePoolUGC313.new()
+	var install_root: String = DL.USER_DIR + "/Pool_Claim_Install"
+	var put_candidate := func(file_id: int, text: String) -> void:
+		var dir: String = install_root + "/" + str(file_id)
+		DirAccess.make_dir_recursive_absolute(dir)
+		var f := FileAccess.open(dir + "/level.json",
+			FileAccess.WRITE)
+		f.store_string(text)
+		f.close()
+		fake.install_dirs[file_id] = OS.get_user_data_dir() + "/" \
+			+ dir.trim_prefix("user://")
+	put_candidate.call(7021, DL.canonical_json(fx_none))
+	put_candidate.call(7022, DL.canonical_json(fx_honest))
+	put_candidate.call(7023, DL.canonical_json(fx_skip))
+	put_candidate.call(7024, DL.canonical_json(fx_theme))
+	put_candidate.call(7025, DL.canonical_json(fx_hash))
+	put_candidate.call(7026, DL.canonical_json(fx_badver))
+	var cand := func(fid: int, tags: Array) -> Dictionary:
+		var d := {"file_id": fid, "title": "Item %d" % fid,
+			"votes_up": 10, "votes_down": 0,
+			"steam_id_owner": 444}
+		if not tags.is_empty():
+			d["tags"] = tags
+		return d
+	# Query order puts the claim-skip and the unclaimed
+	# item FIRST: the claim sort must move the
+	# supported-format claims ahead of both.
+	fake.query_items_by_tag["hintergald-level"] = [
+		cand.call(7023, ["hg-fmt:3"]),
+		cand.call(7021, []),
+		cand.call(7026, ["hg-fmt:2"]),
+		cand.call(7024, ["hg-fmt:2", "hg-theme:frost"]),
+		cand.call(7025, ["hg-fmt:2",
+			"hg-sha:0000000000000000"]),
+		cand.call(7022, honest_tags),
+	]
+	Harv.manifest_file_id = 0
+	var harv = Harv.new()
+	root.add_child(harv)
+	harv.set_surface(fake)
+	_assert(harv.run_harvest({}, {}) == "",
+		"313P4B: the claims harvest starts against an empty pool")
+	var rep: Dictionary = harv.last_report
+	_assert(bool(rep.get("ok", false)) and harv.state == "done",
+		"313P4B: the claims harvest completes its run")
+	var dl_order: Array = []
+	for c in fake.calls:
+		if str(c[0]) == "download_item":
+			dl_order.append(int(c[1]))
+	_assert(dl_order == [7026, 7024, 7025, 7022, 7021],
+		"313P4B: the claim sort orders processing — supported-format claims first (in query order), the unclaimed item last, the claim-skipped item never (got: %s)"
+			% str(dl_order))
+	var acc_ids: Array = []
+	var ent_by_id := {}
+	for e in (rep.get("accepted", []) as Array):
+		acc_ids.append(int((e as Dictionary).get("file_id", 0)))
+		ent_by_id[int((e as Dictionary).get("file_id", 0))] = e
+	_assert(acc_ids == [7024, 7022, 7021],
+		"313P4B: the run accepts the reclassified theme-lie, the honest claim, and the unclaimed item — in claim-sort order")
+	var rej := {}
+	for r in (rep.get("rejected", []) as Array):
+		rej[int((r as Dictionary).get("file_id", 0))] = \
+			str((r as Dictionary).get("reason", ""))
+	var csk := {}
+	for s in (rep.get("claim_skipped", []) as Array):
+		csk[int((s as Dictionary).get("file_id", 0))] = \
+			str((s as Dictionary).get("reason", ""))
+	var log_text := "\n".join(PackedStringArray(
+		rep.get("log", [])))
+	# The claim-skip: never downloaded, its own bucket,
+	# its own log shape.
+	_assert(fake.count_downloads(7023) == 0
+			and str(csk.get(7023, "")).contains("hg-fmt:3")
+			and not rej.has(7023) and not acc_ids.has(7023)
+			and log_text.contains("CLAIM-SKIP 7023"),
+		"313P4B: a format claim naming an unsupported version claim-skips the item — no download, neither accepted nor rejected, logged as CLAIM-SKIP with the claim named")
+	_assert(csk.size() == 1 and rej.size() == 2,
+		"313P4B: the report keeps claim-skips in their own bucket, distinct from verified rejections")
+	# The lying format claim admitted nothing: the item
+	# downloaded and the real ruleset rejected it.
+	_assert(fake.count_downloads(7026) == 1
+			and str(rej.get(7026, "")).contains(
+				"unsupported format_version 3"),
+		"313P4B: a lying format claim (claims v2, file is v3) admits nothing — the item downloads and the shared ruleset rejects it with the validator's reason")
+	# The lying theme claim reclassifies: accepted on its
+	# true values, the lie logged, the entry verified-only.
+	_assert(acc_ids.has(7024)
+			and log_text.contains("CLAIM 7024")
+			and log_text.contains("hg-theme:frost")
+			and log_text.contains("theme_family is 'city'")
+			and int((ent_by_id.get(7024, {}) as Dictionary)
+				.get("format_version", 0)) == 2,
+		"313P4B: a lying theme claim is logged with the true value and the item is judged on its true values (reclassified, accepted)")
+	# The lying hash claim rejects outright.
+	_assert(str(rej.get(7025, "")).contains("content hash claim")
+			and str(rej.get(7025, "")).contains(
+				"hg-sha:0000000000000000")
+			and not acc_ids.has(7025),
+		"313P4B: a stated content hash that does not match the downloaded bytes rejects the item, with the claim named in the reason")
+	# Honest claims verify clean; the entry pins the FULL
+	# verified hash, not the 16-char claim.
+	_assert(acc_ids.has(7022)
+			and log_text.contains("CLAIM 7022: claims verified")
+			and str((ent_by_id.get(7022, {}) as Dictionary)
+				.get("content_sha256", "")) == honest_sha,
+		"313P4B: honest claims verify against the downloaded bytes, and the entry records the full verified hash — never the claim")
+	# No claims at all: the pre-Amendment behavior, pinned.
+	_assert(acc_ids.has(7021)
+			and not log_text.contains("CLAIM 7021")
+			and not log_text.contains("CLAIM-SKIP 7021"),
+		"313P4B: an item with no claim tags is judged on content alone, exactly as before Amendment 3 (the claims machinery stays silent)")
+
+	# Cleanup: candidate installs + the staged manifest.
+	for fid in [7021, 7022, 7023, 7024, 7025, 7026]:
+		var d: String = install_root + "/" + str(fid)
+		var lp: String = d + "/level.json"
+		if FileAccess.file_exists(lp):
+			DirAccess.remove_absolute(lp)
+		if DirAccess.dir_exists_absolute(d):
+			DirAccess.remove_absolute(d)
+	if DirAccess.dir_exists_absolute(install_root):
+		DirAccess.remove_absolute(install_root)
+	var stage_dir: String = Harv.staging_dir
+	var mp: String = stage_dir + "/manifest.json"
+	if FileAccess.file_exists(mp):
+		DirAccess.remove_absolute(mp)
+	if DirAccess.dir_exists_absolute(stage_dir):
+		DirAccess.remove_absolute(stage_dir)
+	Harv.manifest_file_id = 0
+	root.remove_child(harv)
+	harv.queue_free()
+	print("[Playtest] Level pool claims — Amendment 3 (313 P4 delta) done.")

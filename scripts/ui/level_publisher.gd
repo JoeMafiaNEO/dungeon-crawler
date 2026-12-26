@@ -445,11 +445,31 @@ func _set_state(s: String, msg: String) -> void:
 ##     (handle, value) -> bool,
 ##   submit_item_update(handle, note) — result via item_updated,
 ##   show_agreement(file_id), open_item_page(file_id).
+## The pool subset (#313 P4 — PoolHarvest / PoolClient drive
+## the same adapter; there is one production surface for the
+## whole UGC seam, not one per feature):
+##   create_query(tag, page) -> int (handle),
+##   send_query(handle) — result via query_completed,
+##   query_result(handle, index) -> Dictionary (the raw
+##     result dict; consumers read its "file_id" key — the
+##     binding P0 finding),
+##   query_tags(handle, index) -> Array (the item's tags,
+##     read per-tag via GetQueryUGCNumTags/GetQueryUGCTag —
+##     both verified present in the shipped binary; the
+##     Amendment 3 claim pre-filter reads these, defensively:
+##     an absent/empty read means "no claims"),
+##   release_query(handle),
+##   download_item(file_id) — result via item_downloaded
+##     (explicit downloadItem: subscribing does not deliver
+##     bytes),
+##   install_folder(file_id) -> String ("" when unknown).
 class SteamUGCSurface:
 	extends Node
 
 	signal item_created(result: int, file_id: int, accept_tos: bool)
 	signal item_updated(result: int, need_tos: bool, file_id: int)
+	signal query_completed(handle: int, result: int, returned: int, total: int)
+	signal item_downloaded(result: int, file_id: int)
 
 	func _ready() -> void:
 		if SteamManager.initialized:
@@ -459,6 +479,13 @@ class SteamUGCSurface:
 			Steam.item_updated.connect(
 				func(r: int, t: bool, f: int) -> void:
 					item_updated.emit(r, t, f))
+			Steam.ugc_query_completed.connect(
+				func(h: int, r: int, n: int, tot: int,
+						_cached: bool, _cursor: String) -> void:
+					query_completed.emit(h, r, n, tot))
+			Steam.item_downloaded.connect(
+				func(r: int, f: int, _app: int) -> void:
+					item_downloaded.emit(r, f))
 
 	func available() -> bool:
 		return SteamManager.initialized
@@ -508,3 +535,61 @@ class SteamUGCSurface:
 
 	func open_item_page(file_id: int) -> void:
 		OS.shell_open("steam://url/CommunityFilePage/%d" % file_id)
+
+	# --- The pool subset (#313 P4): query + download ---
+
+	## A ranked-by-vote query over all Workshop items
+	## carrying the tag (the workshop_echo A-tier pattern).
+	func create_query(tag: String, page: int) -> int:
+		if not SteamManager.initialized:
+			return 0
+		var handle: int = Steam.createQueryAllUGCRequestPage(
+			Steam.UGC_QUERY_RANKED_BY_VOTE,
+			Steam.UGC_MATCHING_UGC_TYPE_ITEMS,
+			0, app_id(), page)
+		Steam.addRequiredTag(handle, tag)
+		return handle
+
+	func send_query(handle: int) -> void:
+		if SteamManager.initialized and handle != 0:
+			Steam.sendQueryUGCRequest(handle)
+
+	## The raw result dict for one query row. Its ID key is
+	## "file_id" (the binding P0 finding).
+	func query_result(handle: int, index: int) -> Dictionary:
+		if not SteamManager.initialized:
+			return {}
+		return Steam.getQueryUGCResult(handle, index)
+
+	## The item's tags, read per-tag (Amendment 3: the
+	## harvest's claim pre-filter consumes these). Both
+	## underlying calls are verified present in the shipped
+	## binary's registered surface.
+	func query_tags(handle: int, index: int) -> Array:
+		if not SteamManager.initialized or handle == 0:
+			return []
+		var out: Array = []
+		var n: int = Steam.getQueryUGCNumTags(handle, index)
+		for t in range(n):
+			out.append(str(Steam.getQueryUGCTag(handle, index,
+				t)))
+		return out
+
+	func release_query(handle: int) -> void:
+		if SteamManager.initialized and handle != 0:
+			Steam.releaseQueryUGCRequest(handle)
+
+	## Explicit download — the delivery mechanism (the
+	## binding P0 finding: subscribing alone leaves the item
+	## NEEDS_UPDATE with no bytes on disk).
+	func download_item(file_id: int) -> void:
+		if SteamManager.initialized:
+			Steam.downloadItem(file_id, true)
+
+	## The item's install folder once downloaded ("" until
+	## then) — getItemInstallInfo's proven "folder" key.
+	func install_folder(file_id: int) -> String:
+		if not SteamManager.initialized:
+			return ""
+		var info: Dictionary = Steam.getItemInstallInfo(file_id)
+		return str(info.get("folder", ""))
