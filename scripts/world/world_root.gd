@@ -968,7 +968,9 @@ func save_multiplayer_run(theme_id: String, level_number: int,
 	var lobby_name := ("%s's Dungeon" % SteamManager.persona_name) \
 		if SteamManager.initialized else "Dungeon"
 	_save_base["lobby"] = {
-		"max_players": NetworkManager.MAX_PLAYERS,
+		# Findings #3: the host's chosen cap (the size the
+		# lobby was created at), not the hard max.
+		"max_players": NetworkManager.lobby_player_cap,
 		"lobby_name": lobby_name,
 		"visibility": NetworkManager.lobby_visibility,
 	}

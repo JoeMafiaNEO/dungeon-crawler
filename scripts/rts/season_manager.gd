@@ -222,7 +222,9 @@ func _do_mercenary_raid() -> void:
 	if _rts == null or _dungeon == null:
 		return
 	var count: int = RTSTuning.get_int("seasons", "raid_unit_count", 8)
-	var unit_type: String = "spearman"  # Config: seasons.raid_unit_type (string getter TBD)
+	# Findings #11: read through the tuning getter — the cfg
+	# key seasons.raid_unit_type governs (default spearman).
+	var unit_type: String = RTSTuning.get_string("seasons", "raid_unit_type", "spearman")
 	# Find the nearest faction to the map center (0,0).
 	var target_faction := _nearest_faction_to_center()
 	if target_faction < 0:

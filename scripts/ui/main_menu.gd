@@ -289,6 +289,11 @@ var _lan_ip_field: LineEdit = null
 var _lan_name_field: LineEdit = null
 var _lan_host_toggle: Button = null
 var _lan_join_toggle: Button = null
+## Findings #4: the Steam-lobby password field (JoinPhase,
+## code-built alongside the LAN form; visible only while a
+## passworded lobby is selected).
+var _join_password_field: LineEdit = null
+var _join_password_form: VBoxContainer = null
 ## Host tab menu state (Jesse 2026-10-11 rework).
 var _host_tabs_built := false
 var _host_tab_container: TabContainer = null
@@ -1454,6 +1459,50 @@ func _build_join_lan_ui() -> void:
 	form.add_child(join_btn)
 	phase.add_child(form)
 	phase.move_child(form, 2)
+	# Findings #4: the lobby-password form (Steam mode only,
+	# and only while a passworded lobby is selected — the
+	# visibility is driven by _on_lobby_list / selection).
+	var pw_form := VBoxContainer.new()
+	pw_form.name = "LobbyPasswordForm"
+	pw_form.visible = false
+	var pw_label := Label.new()
+	pw_label.text = "Lobby password:"
+	pw_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	pw_form.add_child(pw_label)
+	_join_password_field = LineEdit.new()
+	_join_password_field.secret = true
+	_join_password_field.placeholder_text = "Password"
+	_join_password_field.custom_minimum_size = Vector2(280, 0)
+	_join_password_field.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_join_password_field.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_join_password_field.focus_entered.connect(
+		_request_text_entry.bind(_join_password_field))
+	pw_form.add_child(_join_password_field)
+	phase.add_child(pw_form)
+	phase.move_child(pw_form, 3)
+	_join_password_form = pw_form
+	%LobbyList.item_selected.connect(_on_lobby_selection_changed)
+
+
+## Findings #4: show the password field exactly when the
+## selected lobby is passworded (Steam mode).
+func _on_lobby_selection_changed(_index: int) -> void:
+	_update_join_password_visibility()
+
+
+func _update_join_password_visibility() -> void:
+	if _join_password_form == null:
+		return
+	var show := false
+	if not _lan_mode_join:
+		var selected: PackedInt32Array = %LobbyList.get_selected_items()
+		if not selected.is_empty() \
+				and selected[0] < _lobbies.size():
+			show = bool((_lobbies[selected[0]] as Dictionary)
+				.get("has_password", false))
+	_join_password_form.visible = show
+	if not show and _join_password_field != null:
+		_join_password_field.text = ""
 
 
 func _on_join_transport_toggled(pressed: bool, lan_mode: bool, other: Button, self_btn: Button) -> void:
@@ -1475,6 +1524,7 @@ func _on_join_transport_toggled(pressed: bool, lan_mode: bool, other: Button, se
 	var join_row := %JoinPhase.get_node_or_null("JoinRow")
 	if join_row != null:
 		join_row.visible = not lan_mode
+	_update_join_password_visibility()
 	AudioManager.sfx("ui_click")
 	# Issue #152: the form/list swap changes the focusable set —
 	# re-chain, seeding the mode's primary field/list.
@@ -2965,7 +3015,14 @@ func _on_join_selected_pressed() -> void:
 		return
 	var lobby: Dictionary = _lobbies[selected[0]]
 	%JoinStatusLabel.text = "Joining %s..." % lobby["name"]
-	NetworkManager.join_lobby(int(lobby["id"]))
+	# Findings #4: a passworded lobby joins WITH the entered
+	# password — NetworkManager.join_lobby enforces it and a
+	# refusal lands in JoinStatusLabel via connection_failed.
+	var pw := ""
+	if bool(lobby.get("has_password", false)) \
+			and _join_password_field != null:
+		pw = _join_password_field.text
+	NetworkManager.join_lobby(int(lobby["id"]), pw)
 
 
 func _on_join_back_pressed() -> void:
@@ -3953,6 +4010,7 @@ func _on_join_ready() -> void:
 func _on_lobby_list(lobbies: Array) -> void:
 	_lobbies = lobbies
 	%LobbyList.clear()
+	_update_join_password_visibility()
 	if lobbies.is_empty():
 		%JoinStatusLabel.text = "No lobbies found. Host one!"
 		return
@@ -3961,7 +4019,14 @@ func _on_lobby_list(lobbies: Array) -> void:
 	# every refresh with "not all arguments converted").
 	%JoinStatusLabel.text = "Found %d %s" % [lobbies.size(), "lobby" if lobbies.size() == 1 else "lobbies"]
 	for lobby in lobbies:
-		%LobbyList.add_item("%s (%d/%d)" % [lobby["name"], lobby["players"], lobby["max_players"]])
+		# Findings #3/#4: the size shown is the host's chosen
+		# cap (NetworkManager publishes it per lobby), and a
+		# passworded lobby is marked so the joiner knows the
+		# password field applies before pressing Join.
+		var label := "%s (%d/%d)" % [lobby["name"], lobby["players"], lobby["max_players"]]
+		if bool(lobby.get("has_password", false)):
+			label += " [password]"
+		%LobbyList.add_item(label)
 
 
 func _on_connection_failed(reason: String) -> void:

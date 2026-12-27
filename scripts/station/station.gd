@@ -1020,7 +1020,9 @@ func save_multiplayer_run(theme_id: String, level_number: int, level_seed: int) 
 	base["host_difficulty"] = NetworkManager.host_difficulty
 	base["host_loot_mult"] = NetworkManager.host_loot_mult
 	var lobby: Dictionary = (base.get("lobby", {}) as Dictionary).duplicate(true)
-	lobby["max_players"] = NetworkManager.MAX_PLAYERS
+	# Findings #3: the host's chosen cap, not the hard max
+	# (see dungeon.gd's stamp note).
+	lobby["max_players"] = NetworkManager.lobby_player_cap
 	lobby["lobby_name"] = ("%s's Dungeon" % SteamManager.persona_name) \
 		if SteamManager.initialized else "Dungeon"
 	# Issue #110 (M-5) parity with the dungeon producer: persist the

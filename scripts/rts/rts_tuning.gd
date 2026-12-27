@@ -43,6 +43,16 @@ static func get_int(section: String, key: String, default: int) -> int:
 	return default
 
 
+## String values (findings #11: seasons.raid_unit_type was
+## unread because the reader had no string getter — the
+## season manager hardcoded the value instead).
+static func get_string(section: String, key: String, default: String) -> String:
+	_ensure_loaded()
+	if _cfg != null and _cfg.has_section_key(section, key):
+		return str(_cfg.get_value(section, key, default))
+	return default
+
+
 static func get_array(section: String, key: String, default: Array) -> Array:
 	_ensure_loaded()
 	if _cfg != null and _cfg.has_section_key(section, key):

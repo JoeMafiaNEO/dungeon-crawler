@@ -553,6 +553,13 @@ func _on_lobby_created(connect_result: int, new_lobby_id: int) -> void:
 		Steam.setLobbyData(lobby_id, "warlord_slots", serialize_warlord_slots())
 	if not lobby_password.is_empty():
 		Steam.setLobbyData(lobby_id, "has_password", "1")
+		# Findings #4: the join side enforces the password
+		# application-level (Steam lobbies have no native
+		# password), comparing the joiner's attempt against
+		# this published hash — the plaintext never travels
+		# as lobby data.
+		Steam.setLobbyData(lobby_id, "password_hash",
+			lobby_password.sha256_text())
 	if host_difficulty_preset == "advanced":
 		Steam.setLobbyData(lobby_id, "adv_mob_hp", str(adv_mob_hp_mult))
 		Steam.setLobbyData(lobby_id, "adv_mob_dmg", str(adv_mob_dmg_mult))
@@ -979,6 +986,72 @@ var _transfer_last_ignored := ""
 ## instead of change_scene_to_file, so the suite can
 ## count executions without swapping the harness's scene.
 var _transfer_execute_hook := Callable()
+
+## --- Lobby size + password enforcement (findings #3/#4) ---
+## Steam lobbies carry no native size-beyond-creation or
+## password mechanism the joiner can consult, so both checks
+## are application-level over the data the host publishes:
+## the host's chosen cap rides as "player_cap" (published at
+## creation by both the fresh-host and continue paths) and a
+## passworded lobby publishes "has_password" + a SHA-256 of
+## the password. join_lobby reads both back through the two
+## transport reads below and refuses BEFORE Steam.joinLobby.
+## Test seam (the _transfer_execute_hook pattern):
+## lobby_test_data stands in for those transport reads —
+## {lobby_id: {"data": {key: value}, "members": int}} — and
+## _join_lobby_hook, when set, receives an ADMITTED join in
+## place of the Steam call, so the suite can drive the real
+## join path (and the real match-list handler) headless.
+var lobby_test_data: Dictionary = {}
+var _join_lobby_hook := Callable()
+
+
+## One lobby-data read: the seam table first, else Steam.
+func _lobby_data(id: int, key: String) -> String:
+	if lobby_test_data.has(id):
+		return str((lobby_test_data[id].get("data", {})
+			as Dictionary).get(key, ""))
+	return Steam.getLobbyData(id, key)
+
+
+## One member-count read: the seam table first, else Steam.
+func _lobby_member_count(id: int) -> int:
+	if lobby_test_data.has(id):
+		return int(lobby_test_data[id].get("members", 0))
+	return Steam.getNumLobbyMembers(id)
+
+
+## The cap a lobby published, as an int: absent or malformed
+## data falls back to the hard MAX_PLAYERS (a legacy lobby
+## that never published a cap), and any value clamps into
+## [1, MAX_PLAYERS].
+static func published_player_cap(raw: String) -> int:
+	var n := raw.to_int()
+	if n <= 0:
+		return MAX_PLAYERS
+	return clampi(n, 1, MAX_PLAYERS)
+
+
+## The join gate: "" admits; anything else is the refusal
+## reason shown to the joiner. Order matters — a full lobby
+## refuses before the password is judged, so the password is
+## never probed against a lobby that cannot take the player
+## anyway. A passworded lobby that published no hash (a host
+## build older than the enforcement) admits any NON-EMPTY
+## password and still refuses an empty one.
+func lobby_join_refusal(id: int, password: String) -> String:
+	var cap := published_player_cap(_lobby_data(id, "player_cap"))
+	var members := _lobby_member_count(id)
+	if members >= cap:
+		return "That lobby is full (%d/%d players)." % [members, cap]
+	if _lobby_data(id, "has_password") == "1":
+		if password.is_empty():
+			return "That lobby requires a password."
+		var want := _lobby_data(id, "password_hash")
+		if not want.is_empty() \
+				and password.sha256_text() != want:
+			return "Wrong password for that lobby."
+	return ""
 
 
 ## Entry check for every family handler: true when this
@@ -2557,14 +2630,31 @@ func _on_lobby_match_list(lobbies: Array) -> void:
 	for id in lobbies:
 		out.append({
 			"id": id,
-			"name": Steam.getLobbyData(id, "name"),
-			"players": Steam.getNumLobbyMembers(id),
-			"max_players": MAX_PLAYERS,
+			"name": _lobby_data(id, "name"),
+			"players": _lobby_member_count(id),
+			# Findings #3: the browser reports the host's
+			# chosen size (the published player_cap), not a
+			# blanket MAX_PLAYERS for every lobby.
+			"max_players": published_player_cap(
+				_lobby_data(id, "player_cap")),
+			"has_password": _lobby_data(id, "has_password") == "1",
 		})
 	lobby_list_updated.emit(out)
 
 
-func join_lobby(id: int) -> void:
+## Join a lobby (findings #3/#4): the published size and
+## password are enforced HERE, before Steam.joinLobby —
+## a refused join emits connection_failed with the reason
+## and never touches the transport. The suite seam's hook
+## receives an admitted join in place of the Steam call.
+func join_lobby(id: int, password: String = "") -> void:
+	var refusal := lobby_join_refusal(id, password)
+	if not refusal.is_empty():
+		connection_failed.emit(refusal)
+		return
+	if _join_lobby_hook.is_valid():
+		_join_lobby_hook.call(id)
+		return
 	if not SteamManager.initialized:
 		connection_failed.emit("Steam isn't running. Open Steam, then try again.")
 		return
@@ -3212,6 +3302,14 @@ func _on_continue_lobby_created() -> void:
 	Steam.setLobbyData(lobby_id, "name", str(_continued_run.get("lobby", {}).get("lobby_name", "Dungeon")))
 	Steam.setLobbyData(lobby_id, "visibility", lobby_visibility)
 	Steam.setLobbyData(lobby_id, "continued_run", "1")
+	# Findings #3: publish the size this lobby was created
+	# at (the continued save's recorded cap) so the browser
+	# and the join gate read the same number the fresh-host
+	# path publishes. (Continued lobbies stay passwordless
+	# by design — no password data is published here.)
+	Steam.setLobbyData(lobby_id, "player_cap",
+		str(int(_continued_run.get("lobby", {}).get(
+			"max_players", MAX_PLAYERS))))
 	Steam.setLobbyData(lobby_id, "run_id", run_id)
 	Steam.setLobbyData(lobby_id, "difficulty", str(host_difficulty))
 	Steam.setLobbyData(lobby_id, "loot_mult", str(host_loot_mult))

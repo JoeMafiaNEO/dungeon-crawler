@@ -387,6 +387,7 @@ func _run() -> void:
 	_test_level_publisher_claim_tags_313pct()
 	_test_transfer_reentry_guard_272th()
 	_test_scatter_runtime_313p5()
+	_test_findings_cleanup()
 	_print_results()
 	quit()
 
@@ -7671,7 +7672,9 @@ func _test_rts_troop_expansion_298() -> void:
 		u.set_physics_process(false)
 		return u
 	# (i) Each type trains at its building for cost/age; stats in
-	# BASE_STATS (10x) and cfg (live scale), cost + train time set.
+	# BASE_STATS and cfg (findings cleanup #2: the table was
+	# aligned to the cfg live scale — it is a fallback, and the
+	# two now agree), cost + train time set.
 	# [type, building, age_req, training faction]
 	var rows: Array = [
 		["swordsman", "barracks", 0, 0], ["pikeman", "barracks", 0, 0],
@@ -7699,7 +7702,7 @@ func _test_rts_troop_expansion_298() -> void:
 			"unit_stats", t, {})
 		_assert(not cfg_stats.is_empty()
 			and absf(float(base_stats[t].get("hp", 0.0))
-				- float(cfg_stats.get("hp", -1.0)) * 10.0) < 0.01
+				- float(cfg_stats.get("hp", -1.0))) < 0.01
 			and MgrScript.UNIT_COSTS.has(t)
 			and BldScript.TRAIN_TIMES.has(t),
 			"298(i): %s has stats (both), cost, train time" % t)
@@ -36318,6 +36321,7 @@ func _test_world_save_238() -> void:
 	mgr.set("_test_runs_dir", scratch)
 	var prev_mode := str(nm.get("active_run_mode"))
 	var prev_slot := int(nm.get("active_run_slot"))
+	var prev_cap := int(nm.get("lobby_player_cap"))
 	var prev_transport = nm.get("transport")
 	var prev_sid := int(steam.get("steam_id"))
 	# A fixture Steam ID: headless Steam is uninitialized (id 0),
@@ -36397,6 +36401,10 @@ func _test_world_save_238() -> void:
 	# --- Group 3: the world saver's peerless full save + the
 	# M-3 discipline it calls. Host entry = live state.
 	nm.set("peer_steam_ids", {})
+	# Findings cleanup (#3): the lobby stamp now records the
+	# host's live cap — set a distinctive one so the stamp
+	# assert below proves the value flows from the cap.
+	nm.set("lobby_player_cap", 7)
 	lp.global_position = Vector3(64, lp.global_position.y, -32)
 	lp.set("xp", 5555)
 	wroot.call("save_multiplayer_run", "apex", 7, 424242)
@@ -36418,8 +36426,8 @@ func _test_world_save_238() -> void:
 		and bool(mpw.get("is_multiplayer", false))
 		and not bool(mpw.get("at_station", true))
 		and int((mpw.get("lobby", {}) as Dictionary
-			).get("max_players", 0)) == int(nm.get("MAX_PLAYERS")),
-		"238(3): stamp block — carried values, is_multiplayer, at_station false, wave unchanged, lobby block")
+			).get("max_players", 0)) == 7,
+		"238(3): stamp block — carried values, is_multiplayer, at_station false, wave unchanged, lobby block (max_players = the host's live lobby_player_cap, findings #3)")
 	var mpos: Dictionary = (mpw.get("act2", {}) as Dictionary
 		).get("positions", {})
 	var mp2: Array = mpos.get(str(my_sid), [])
@@ -36643,6 +36651,7 @@ func _test_world_save_238() -> void:
 	nm.set("transport", prev_transport)
 	nm.set("active_run_mode", prev_mode)
 	nm.set("active_run_slot", prev_slot)
+	nm.set("lobby_player_cap", prev_cap)
 	nm.set("peer_steam_ids", {})
 	steam.set("steam_id", prev_sid)
 	mgr.set("_test_runs_dir", "")
@@ -57585,3 +57594,243 @@ func _test_scatter_runtime_313p5() -> void:
 	root.remove_child(holder)
 	holder.free()
 	print("[Playtest] Scatter runtime (313 P5) done.")
+
+
+func _test_findings_cleanup() -> void:
+	print("[Playtest] Findings cleanup bundle...")
+	var nm = root.get_node("NetworkManager")
+	var fsrc := func(p: String) -> String:
+		return FileAccess.get_file_as_string(p)
+	var nsrc: String = fsrc.call(
+		"res://scripts/autoload/network_manager.gd")
+
+	# --- #3/#4: lobby size + password enforcement at the
+	# join path. The suite seam stands in for the Steam
+	# transport reads (lobby data + member counts); the
+	# functions driven are the real match-list handler, the
+	# real join_lobby, and the real menu row render.
+	var have_seam: bool = nm.get("lobby_test_data") != null \
+		and nm.get("_join_lobby_hook") != null \
+		and nm.has_method("lobby_join_refusal") \
+		and nm.has_method("published_player_cap")
+	_assert(have_seam,
+		"cleanup #3/#4: NetworkManager carries the lobby-data seam + join enforcement surface (lobby_test_data / _join_lobby_hook / lobby_join_refusal / published_player_cap)")
+	# The published-cap parse: absent/malformed falls back to
+	# the hard cap; an over-cap value clamps to it.
+	if nm.has_method("published_player_cap"):
+		_assert(int(nm.call("published_player_cap", "")) == 12
+			and int(nm.call("published_player_cap", "junk")) == 12
+			and int(nm.call("published_player_cap", "6")) == 6
+			and int(nm.call("published_player_cap", "99")) == 12,
+			"cleanup #3: published_player_cap parses the published size (fallback/clamp at MAX_PLAYERS)")
+	# Fixture lobbies in the seam: a 6-cap room with 2 in, a
+	# 4-cap room that is full, a passworded 6-cap room, and a
+	# legacy room that never published a cap.
+	var pw_hash := "hunter2".sha256_text()
+	if nm.get("lobby_test_data") != null:
+		nm.set("lobby_test_data", {
+			77001: {"data": {"name": "Cleanup Six",
+				"player_cap": "6"}, "members": 2},
+			77002: {"data": {"name": "Full Four",
+				"player_cap": "4"}, "members": 4},
+			77003: {"data": {"name": "Locked Six",
+				"player_cap": "6", "has_password": "1",
+				"password_hash": pw_hash}, "members": 1},
+			77004: {"data": {"name": "Legacy Room"},
+				"members": 3},
+		})
+	var joined_ids: Array = []
+	var refusals: Array = []
+	var on_fail := func(reason: String) -> void:
+		refusals.append(reason)
+	nm.connection_failed.connect(on_fail)
+	var listed: Array = []
+	var on_list := func(lobbies: Array) -> void:
+		listed.clear()
+		listed.append_array(lobbies)
+	nm.lobby_list_updated.connect(on_list)
+	nm.call("_on_lobby_match_list",
+		[77001, 77002, 77003, 77004])
+	_assert(listed.size() == 4,
+		"cleanup #3: the match list reports all four fixture lobbies")
+	if listed.size() == 4:
+		_assert(int(listed[0].get("max_players", 0)) == 6
+			and int(listed[0].get("players", 0)) == 2,
+			"cleanup #3: the browser reports the host's chosen size (6), not a blanket 12")
+		_assert(int(listed[1].get("max_players", 0)) == 4,
+			"cleanup #3: the full room reports its published 4")
+		_assert(int(listed[3].get("max_players", 0)) == 12,
+			"cleanup #3: a lobby that published no cap falls back to MAX_PLAYERS")
+		_assert(bool(listed[2].get("has_password", false)),
+			"cleanup #4: the browser entry carries the password flag")
+	# The real menu renders the same numbers.
+	var menu = load("res://scenes/ui/main_menu.tscn").instantiate()
+	root.add_child(menu)
+	menu.call("_on_lobby_list", listed)
+	var lobby_list = menu.get_node("%LobbyList")
+	_assert(lobby_list.get_item_count() == 4
+		and str(lobby_list.get_item_text(0)).contains("(2/6)"),
+		"cleanup #3: the browser row shows the host's size - (2/6), not (2/12)")
+	if lobby_list.get_item_count() == 4:
+		_assert(str(lobby_list.get_item_text(2)).contains("password"),
+			"cleanup #4: the browser row marks the passworded lobby")
+	root.remove_child(menu)
+	menu.free()
+	# The join path itself: full-at-chosen-size refuses;
+	# under the cap admits; the password gates the locked room.
+	if have_seam:
+		nm.set("_join_lobby_hook",
+			func(id: int) -> void: joined_ids.append(id))
+		nm.call("join_lobby", 77002)
+		_assert(joined_ids.is_empty() and refusals.size() == 1
+			and str(refusals[0]).contains("full"),
+			"cleanup #3: joining a lobby full at its CHOSEN size (4/4) is refused through join_lobby")
+		nm.call("join_lobby", 77001)
+		_assert(joined_ids == [77001],
+			"cleanup #3: a join under the published cap is admitted")
+		(nm.get("lobby_test_data") as Dictionary)[77001]["members"] = 6
+		refusals.clear()
+		nm.call("join_lobby", 77001)
+		_assert(joined_ids == [77001] and refusals.size() == 1
+			and str(refusals[0]).contains("full"),
+			"cleanup #3: the cap is enforced at the published size - the 7th join into a 6-room refuses")
+		refusals.clear()
+		nm.call("join_lobby", 77003)
+		_assert(joined_ids == [77001] and refusals.size() == 1
+			and str(refusals[0]).contains("password"),
+			"cleanup #4: joining a passworded lobby with NO password is refused")
+		refusals.clear()
+		nm.call("join_lobby", 77003, "wrongpw")
+		_assert(joined_ids == [77001] and refusals.size() == 1
+			and str(refusals[0]).contains("Wrong password"),
+			"cleanup #4: joining with the WRONG password is refused")
+		nm.call("join_lobby", 77003, "hunter2")
+		_assert(joined_ids == [77001, 77003],
+			"cleanup #4: the correct password joins the passworded lobby")
+		_assert(str(nm.call("lobby_join_refusal", 77004, "")) == "",
+			"cleanup #4: a lobby that never published a password stays passwordless")
+		nm.set("_join_lobby_hook", Callable())
+		nm.set("lobby_test_data", {})
+	nm.connection_failed.disconnect(on_fail)
+	nm.lobby_list_updated.disconnect(on_list)
+	# The continue path publishes the cap too, and the save
+	# stamps record the host's live cap (238(3) covers the
+	# world stamp behaviorally).
+	_assert(nsrc.count(
+			"Steam.setLobbyData(lobby_id, \"player_cap\"") >= 2,
+		"cleanup #3: both the fresh-host and continue paths publish player_cap at creation")
+	var dsrc: String = fsrc.call("res://scripts/dungeon/dungeon.gd")
+	var wsrc: String = fsrc.call("res://scripts/world/world_root.gd")
+	var stsrc: String = fsrc.call("res://scripts/station/station.gd")
+	_assert(not dsrc.contains("lobby[\"max_players\"] = NetworkManager.MAX_PLAYERS")
+		and not stsrc.contains("lobby[\"max_players\"] = NetworkManager.MAX_PLAYERS")
+		and not wsrc.contains("\"max_players\": NetworkManager.MAX_PLAYERS"),
+		"cleanup #3: no save stamp writes the blanket MAX_PLAYERS anymore")
+
+	# --- #8: the echo query reads the shipped binary's key.
+	# The fixture mirrors the publisher's recorded query-result
+	# key set (file_id / title / votes_up / votes_down /
+	# steam_id_owner) - the shape the shipped binary returns.
+	var EchoScript = load("res://scripts/autoload/workshop_echo.gd")
+	var echo = EchoScript.new()
+	_assert(echo.has_method("echo_entry_from_result"),
+		"cleanup #8: the echo query parse is exposed for the fixture drive")
+	if echo.has_method("echo_entry_from_result"):
+		var fixture := {"file_id": 3861736434,
+			"title": "Daily Echo 20261225", "votes_up": 12,
+			"votes_down": 1, "steam_id_owner": 76561198000000002}
+		var entry: Dictionary = echo.call(
+			"echo_entry_from_result", fixture)
+		_assert(int(entry.get("file_id", 0)) == 3861736434
+			and str(entry.get("title", "")) == "Daily Echo 20261225",
+			"cleanup #8: a file_id-keyed query result (the shipped binary's shape) yields the real file_id")
+	var esrc: String = fsrc.call(
+		"res://scripts/autoload/workshop_echo.gd")
+	_assert(not esrc.contains("published_file_id"),
+		"cleanup #8: no read of the nonexistent published-file-id key remains")
+	echo.free()
+
+	# --- #2: BASE_STATS aligned to the cfg scale; the cfg
+	# stays the runtime authority either way.
+	var UnitScript = load("res://scripts/rts/unit.gd")
+	var TuningScript = load("res://scripts/rts/rts_tuning.gd")
+	var base_stats: Dictionary = (UnitScript
+		.get_script_constant_map().get("BASE_STATS", {})
+		as Dictionary)
+	var aligned := not base_stats.is_empty()
+	for t in base_stats.keys():
+		var row: Dictionary = base_stats[t]
+		var cfg_row: Dictionary = TuningScript.call(
+			"get_dict", "unit_stats", t, {})
+		if cfg_row.is_empty():
+			aligned = false
+			break
+		for k in ["hp", "dmg", "range", "speed"]:
+			if absf(float(row.get(k, -1.0))
+					- float(cfg_row.get(k, -2.0))) > 0.001:
+				aligned = false
+	_assert(aligned,
+		"cleanup #2: BASE_STATS fallback values equal the cfg live scale for every unit type (no 10x trap)")
+	var sentinel := {"hp": 12345.0}
+	_assert(TuningScript.call("get_dict", "unit_stats",
+			"no_such_type_cleanup", sentinel) == sentinel,
+		"cleanup #2: the cfg reader still returns the caller's fallback for an unknown type (fallback semantics unchanged)")
+
+	# --- #11a: the seasons raid key actually governs.
+	var have_gs := false
+	for m in TuningScript.get_script_method_list():
+		if str(m.get("name", "")) == "get_string":
+			have_gs = true
+	_assert(have_gs
+		and str(TuningScript.call("get_string", "seasons",
+			"raid_unit_type", "FALLBACK")) == "spearman",
+		"cleanup #11a: RTSTuning reads string values - seasons.raid_unit_type comes from the cfg")
+	var season_src: String = fsrc.call(
+		"res://scripts/rts/season_manager.gd")
+	_assert(season_src.contains(
+			"get_string(\"seasons\", \"raid_unit_type\""),
+		"cleanup #11a: the season manager reads the raid unit type through the tuning getter (no hardcoded string)")
+	# --- #11c: the population count has no dead branch.
+	var rm_src: String = fsrc.call(
+		"res://scripts/rts/rts_manager.gd")
+	var pop_seg := rm_src.substr(rm_src.find(
+		"func get_population"))
+	pop_seg = pop_seg.substr(0, pop_seg.find("\nfunc ", 10))
+	_assert(not pop_seg.contains("elif u.get("),
+		"cleanup #11c: get_population's dead if/elif (both branches +1) is collapsed")
+	# --- #6: SaveManager docs describe the dynamic world.
+	var save_src: String = fsrc.call(
+		"res://scripts/autoload/save_manager.gd")
+	_assert(not save_src.contains("const MAX_SLOTS")
+		and not save_src.contains("solo_0..2")
+		and not save_src.contains("Slot is an int 0..2")
+		and not save_src.contains("Last-write-wins"),
+		"cleanup #6: SaveManager's 3-slot-era text is gone (MAX_SLOTS / solo_0..2 / 0..2 / last-write-wins)")
+	# --- #7: the dead test driver is deleted; its tests/
+	# sibling is NOT part of the deletion.
+	_assert(not FileAccess.file_exists(
+			"res://scripts/autoload/test_driver_mn.gd"),
+		"cleanup #7: scripts/autoload/test_driver_mn.gd is deleted (unregistered, inert)")
+	_assert(FileAccess.file_exists(
+			"res://tests/test_monk_naval.gd"),
+		"cleanup #7: the tests/ sibling (test_monk_naval.gd) is NOT deleted")
+	# --- #10: the P3-era headers caught up with reality.
+	var dl_src: String = fsrc.call(
+		"res://scripts/dungeon/designed_level.gd")
+	var ed_src: String = fsrc.call(
+		"res://scripts/ui/level_editor.gd")
+	_assert(not dl_src.contains("local files only; Workshop/UGC wiring")
+		and not ed_src.contains("Workshop is P3"),
+		"cleanup #10: the stale 'Workshop is P3' headers are updated to landed reality")
+	# --- #1: the README points at the real docs.
+	var readme: String = fsrc.call("res://README.md")
+	_assert(readme.contains("dungeon-crawler-docs")
+		and not readme.contains("Spacewar"),
+		"cleanup #1: the game-repo README is a pointer to the docs repo (no prototype-era text)")
+	# --- #9: the scope split is written in both places.
+	var dir_src: String = fsrc.call(
+		"res://scripts/systems/ai_director.gd")
+	_assert(dir_src.contains("COMPOSITION ONLY")
+		and dsrc.contains("separate from the AI Director"),
+		"cleanup #9: the scope split is written into the Director header AND the dungeon HP-adaptation comment")
+	print("[Playtest] Findings cleanup bundle done.")

@@ -334,41 +334,49 @@ func _convert_range() -> float:
 				break
 	return r
 
-# Base stats per type.
+# Base stats per type — the FALLBACK defaults for
+# RTSTuning.get_dict("unit_stats", ...) in setup(): the cfg
+# [unit_stats] section is the live authority and wins
+# whenever it carries the type (it carries every type
+# below). Findings #2: these values are kept at the cfg's
+# scale on purpose — the table once sat at 10x the cfg's
+# hp/dmg, so any path that fell back to it silently
+# fielded 10x units. Keep the two in step; the suite pins
+# them equal.
 const BASE_STATS := {
-	"villager": {"hp": 400.0, "dmg": 30.0, "range": 1.2, "speed": 3.2},
-	"spearman": {"hp": 800.0, "dmg": 80.0, "range": 1.5, "speed": 3.0},
-	"archer": {"hp": 500.0, "dmg": 100.0, "range": 8.0, "speed": 3.0},
-	"knight": {"hp": 1400.0, "dmg": 140.0, "range": 1.8, "speed": 3.8},
-	"trade_cart": {"hp": 600.0, "dmg": 0.0, "range": 0.0, "speed": 4.0},
-	"catapult": {"hp": 800.0, "dmg": 400.0, "range": 15.0, "speed": 2.0},
-	"ram": {"hp": 2000.0, "dmg": 250.0, "range": 2.0, "speed": 2.5},
-	"monk": {"hp": 400.0, "dmg": 0.0, "range": 0.0, "speed": 2.8},
-	"fishing_ship": {"hp": 800.0, "dmg": 0.0, "range": 0.0, "speed": 3.5},
-	"war_galley": {"hp": 1200.0, "dmg": 150.0, "range": 10.0, "speed": 3.0},
+	"villager": {"hp": 40.0, "dmg": 3.0, "range": 1.2, "speed": 3.2},
+	"spearman": {"hp": 80.0, "dmg": 8.0, "range": 1.5, "speed": 3.0},
+	"archer": {"hp": 50.0, "dmg": 10.0, "range": 8.0, "speed": 3.0},
+	"knight": {"hp": 140.0, "dmg": 14.0, "range": 1.8, "speed": 3.8},
+	"trade_cart": {"hp": 60.0, "dmg": 0.0, "range": 0.0, "speed": 4.0},
+	"catapult": {"hp": 80.0, "dmg": 40.0, "range": 15.0, "speed": 2.0},
+	"ram": {"hp": 200.0, "dmg": 25.0, "range": 2.0, "speed": 2.5},
+	"monk": {"hp": 40.0, "dmg": 0.0, "range": 0.0, "speed": 2.8},
+	"fishing_ship": {"hp": 80.0, "dmg": 0.0, "range": 0.0, "speed": 3.5},
+	"war_galley": {"hp": 120.0, "dmg": 15.0, "range": 10.0, "speed": 3.0},
 	# Issue #297 (F5): civ-unique units (cfg carries the live scale).
-	"legionary": {"hp": 950.0, "dmg": 90.0, "range": 1.5, "speed": 2.6},
-	"ranger": {"hp": 550.0, "dmg": 120.0, "range": 11.0, "speed": 3.2},
-	"spellblade": {"hp": 1500.0, "dmg": 150.0, "range": 1.8, "speed": 3.8},
-	"golem_engineer": {"hp": 2200.0, "dmg": 120.0, "range": 1.8, "speed": 2.2},
+	"legionary": {"hp": 95.0, "dmg": 9.0, "range": 1.5, "speed": 2.6},
+	"ranger": {"hp": 55.0, "dmg": 12.0, "range": 11.0, "speed": 3.2},
+	"spellblade": {"hp": 150.0, "dmg": 15.0, "range": 1.8, "speed": 3.8},
+	"golem_engineer": {"hp": 220.0, "dmg": 12.0, "range": 1.8, "speed": 2.2},
 	# Issue #298 (F6): troop type expansion (cfg live scale).
-	"swordsman": {"hp": 950.0, "dmg": 110.0, "range": 1.5, "speed": 3.1},
-	"pikeman": {"hp": 850.0, "dmg": 90.0, "range": 2.2, "speed": 2.9},
-	"berserker": {"hp": 700.0, "dmg": 160.0, "range": 1.5, "speed": 3.6},
-	"crossbowman": {"hp": 550.0, "dmg": 160.0, "range": 9.0, "speed": 2.7},
-	"javelin_thrower": {"hp": 600.0, "dmg": 100.0, "range": 6.0, "speed": 3.4},
-	"ballista": {"hp": 900.0, "dmg": 300.0, "range": 16.0, "speed": 1.8},
-	"scout_cavalry": {"hp": 900.0, "dmg": 80.0, "range": 1.8, "speed": 5.0},
-	"lancer": {"hp": 1300.0, "dmg": 160.0, "range": 2.0, "speed": 4.4},
-	"medic": {"hp": 500.0, "dmg": 0.0, "range": 0.0, "speed": 3.2},
-	"standard_bearer": {"hp": 1000.0, "dmg": 50.0, "range": 1.5, "speed": 3.0},
-	"engineer": {"hp": 600.0, "dmg": 40.0, "range": 1.5, "speed": 3.2},
-	"trebuchet": {"hp": 1000.0, "dmg": 500.0, "range": 22.0, "speed": 1.5},
-	"siege_tower": {"hp": 3500.0, "dmg": 0.0, "range": 0.0, "speed": 2.0},
-	"transport_ship": {"hp": 1800.0, "dmg": 0.0, "range": 0.0, "speed": 3.2},
-	"fire_ship": {"hp": 1400.0, "dmg": 180.0, "range": 6.0, "speed": 3.6},
-	"war_hound": {"hp": 600.0, "dmg": 100.0, "range": 1.2, "speed": 4.6},
-	"battle_mage": {"hp": 900.0, "dmg": 180.0, "range": 9.0, "speed": 3.0},
+	"swordsman": {"hp": 95.0, "dmg": 11.0, "range": 1.5, "speed": 3.1},
+	"pikeman": {"hp": 85.0, "dmg": 9.0, "range": 2.2, "speed": 2.9},
+	"berserker": {"hp": 70.0, "dmg": 16.0, "range": 1.5, "speed": 3.6},
+	"crossbowman": {"hp": 55.0, "dmg": 16.0, "range": 9.0, "speed": 2.7},
+	"javelin_thrower": {"hp": 60.0, "dmg": 10.0, "range": 6.0, "speed": 3.4},
+	"ballista": {"hp": 90.0, "dmg": 30.0, "range": 16.0, "speed": 1.8},
+	"scout_cavalry": {"hp": 90.0, "dmg": 8.0, "range": 1.8, "speed": 5.0},
+	"lancer": {"hp": 130.0, "dmg": 16.0, "range": 2.0, "speed": 4.4},
+	"medic": {"hp": 50.0, "dmg": 0.0, "range": 0.0, "speed": 3.2},
+	"standard_bearer": {"hp": 100.0, "dmg": 5.0, "range": 1.5, "speed": 3.0},
+	"engineer": {"hp": 60.0, "dmg": 4.0, "range": 1.5, "speed": 3.2},
+	"trebuchet": {"hp": 100.0, "dmg": 50.0, "range": 22.0, "speed": 1.5},
+	"siege_tower": {"hp": 350.0, "dmg": 0.0, "range": 0.0, "speed": 2.0},
+	"transport_ship": {"hp": 180.0, "dmg": 0.0, "range": 0.0, "speed": 3.2},
+	"fire_ship": {"hp": 140.0, "dmg": 18.0, "range": 6.0, "speed": 3.6},
+	"war_hound": {"hp": 60.0, "dmg": 10.0, "range": 1.2, "speed": 4.6},
+	"battle_mage": {"hp": 90.0, "dmg": 18.0, "range": 9.0, "speed": 3.0},
 }
 
 ## Issue #298 (F6): implicit counter vocabulary — unit classes
@@ -1002,7 +1010,8 @@ func order_convert(target_path: NodePath) -> void:
 
 ## Issue #298 (F6): Medic heal channel (convert shape) —
 ## walk into range, channel hp back. Friendly units only.
-const HEAL_RATE := 10.0  # hp/sec, placeholder tuning
+const HEAL_RATE := 10.0  # hp/sec — the shipped medic heal rate (findings #11: it was
+# mislabeled "placeholder"; this value is what live medics heal at)
 const HEAL_RANGE := 4.5
 
 

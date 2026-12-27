@@ -5,10 +5,15 @@ extends Node
 ##      user://profile_<account>.cfg (Steam account id, or "local" when
 ##      headless/offline). Holds achievements, unlocked_items,
 ##      cipher_fragments, architect_unlocked, lifetime stats.
-##  (2) Run slots: user://runs/solo_0..2.cfg and user://runs/mp_0..2.cfg.
-##      Each slot file stores one run dict + save_version + saved_at.
-##      Slot paths derive from (mode, slot) ONLY — never from class_id, so
-##      switching class can never clobber another slot.
+##  (2) Run slots: DYNAMIC — user://runs/<mode>_<slot>.cfg with
+##      slot in [0, MAX_DYNAMIC_SLOTS); existing saves are found by
+##      scanning the runs directory, never by probing a fixed range
+##      (findings #6: this header once described a fixed 3-slot
+##      world). Each slot file stores one run dict — the run dict
+##      itself carries save_version + saved_at (see the format
+##      contract below). Slot paths derive from (mode, slot) ONLY —
+##      never from class_id, so switching class can never clobber
+##      another slot.
 ## Steam Cloud (GodotSteam RemoteStorage): write-through on every save,
 ## read-through at boot. Every cloud call is guarded by _cloud_available()
 ## (SteamManager.initialized); headless/offline is local-only, zero errors.
@@ -18,7 +23,7 @@ extends Node
 ## loser is preserved at <path>.precloud and the outcome is logged),
 ## and write-through failures surface via cloud_status().
 ##
-## RUN SAVE FORMAT CONTRACT (v1, SAVE_VERSION = 1) — frozen by issue #111
+## RUN SAVE FORMAT CONTRACT (v2, SAVE_VERSION = 2) — frozen by issue #111
 ## (Save-Format Future-Proofing). save_run() below is the ONLY sanctioned
 ## run-save writer; every run dict passes through migrate_run() on load.
 ## AMENDMENT (issue #192): SAVE_VERSION is now 2. The only v1 -> v2
@@ -59,7 +64,6 @@ const SETTINGS_PATH := "user://settings.cfg"
 # Run-slot modes for the slot API.
 const MODE_SOLO := "solo"
 const MODE_MP := "mp"
-const MAX_SLOTS := 3
 const RUNS_DIR := "user://runs"
 ## Jesse 2026-10-11: unlimited saves — slots grow dynamically. Existing
 ## saves keep their indices; new saves take the next free index.
@@ -336,9 +340,16 @@ func cloud_status() -> Dictionary:
 	}
 
 
-## Boot read-through: if the cloud copy exists and its saved_at is newer
-## than local (or local is missing), copy it down. Last-write-wins.
-## A zero-length cloud copy is a clear tombstone: never restored.
+## Boot read-through (post-#243 — this docstring once claimed
+## last-write-wins by saved_at; that is NOT what the code does):
+## every local slot file, plus every slot file that exists only
+## in the cloud (#107 M-2), is fetched through _cloud_fetch,
+## whose verdict comes from _cloud_decide over the copies'
+## content-embedded save_seq counters — never the saved_at
+## clock string. A winning cloud copy replaces the local file
+## only after the local bytes are preserved at <path>.precloud;
+## a stale cloud copy is refused and logged. A zero-length
+## cloud copy is a clear tombstone: never restored.
 func _cloud_sync_down() -> void:
 	if not _cloud_available():
 		return
@@ -1067,11 +1078,13 @@ func _migrate_legacy_meta() -> void:
 
 
 # --- Run slots ---
-# user://runs/solo_0..2.cfg and user://runs/mp_0..2.cfg. Each slot file
-# stores one run dict + save_version + saved_at. Auto-saved on every level
-# transition (annex departure); cleared on death.
+# user://runs/<mode>_<slot>.cfg, slot dynamic in
+# [0, MAX_DYNAMIC_SLOTS). Each slot file stores one run dict
+# (save_version + saved_at ride inside it). Auto-saved on every
+# level transition (annex departure); cleared on death.
 
-## Slot file path. Slot is an int 0..2; anything else is rejected ("").
+## Slot file path. Slot is an int in [0, MAX_DYNAMIC_SLOTS);
+## anything else is rejected ("").
 func _slot_path(mode: String, slot: int) -> String:
 	if mode != MODE_SOLO and mode != MODE_MP:
 		push_error("[SaveManager] Bad slot mode: %s" % mode)

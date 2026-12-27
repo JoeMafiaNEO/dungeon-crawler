@@ -1,7 +1,13 @@
 extends Node
 ## DailyRun: seeded daily challenge runs.
 ## Each day gets a deterministic seed from the date. One attempt per day.
-## Leaderboard is local (Steam leaderboards need App ID setup).
+## Scores post to the STEAM leaderboards (daily_depth /
+## daily_speed) through the Leaderboard autoload — a full
+## Steam implementation; the app ID (3441590) is set. What
+## this module keeps locally is only the attempt/best
+## bookkeeping under DAILY_SAVE_KEY. (Findings #7: this
+## header once claimed leaderboards were local pending App
+## ID setup — long since untrue.)
 
 const DAILY_SAVE_KEY := "daily"
 

@@ -17,7 +17,10 @@ extends Node
 ##   createQueryAllUGCRequestPage(query_type, matching_type, creator, consumer, page)
 ##   addRequiredTag(handle, tag), sendQueryUGCRequest(handle)
 ##   ugc_query_completed(handle, result, count, total, cached, cursor)
-##   getQueryUGCResult(handle, index) -> Dictionary {published_file_id, ...}
+##   getQueryUGCResult(handle, index) -> Dictionary {file_id, title,
+##     votes_up, votes_down, steam_id_owner, ...} — the key is
+##     file_id (the shipped binary's shape, per the P3
+##     publisher's recorded finding; findings #8)
 ##   downloadItem(file_id, high_priority) / item_downloaded(result, file_id, app_id)
 ##   getItemInstallInfo(file_id) -> Dictionary {folder, ...}
 
@@ -128,6 +131,20 @@ func query_today_echoes() -> void:
 	Steam.sendQueryUGCRequest(_pending_query_handle)
 
 
+## Parse one getQueryUGCResult dictionary into an echo
+## entry. Findings #8: the shipped binary keys the result
+## with file_id — the old read of a differently-named key
+## always yielded 0, so every queried echo was silently
+## undownloadable. Static + separate so the suite can drive
+## the parse against a fixture shaped like the binary's
+## real output.
+static func echo_entry_from_result(info: Dictionary) -> Dictionary:
+	return {
+		"file_id": int(info.get("file_id", 0)),
+		"title": str(info.get("title", "Echo")),
+	}
+
+
 func _on_ugc_query_completed(handle: int, result: int, results_returned: int,
 		_total_matching: int, _cached: bool, _cursor: String) -> void:
 	if handle != _pending_query_handle:
@@ -137,10 +154,7 @@ func _on_ugc_query_completed(handle: int, result: int, results_returned: int,
 	if result == 1:  # k_EResultOK
 		for i in mini(results_returned, MAX_DOWNLOADS):
 			var info: Dictionary = Steam.getQueryUGCResult(handle, i)
-			echoes.append({
-				"file_id": int(info.get("published_file_id", 0)),
-				"title": str(info.get("title", "Echo")),
-			})
+			echoes.append(echo_entry_from_result(info))
 	query_complete.emit(echoes)
 
 

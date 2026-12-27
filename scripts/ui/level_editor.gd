@@ -423,7 +423,8 @@ func add_spawn_point(cell: Vector2i) -> void:
 	_after_edit()
 
 
-# --- Save / load / delete (local only — Workshop is P3) ---
+# --- Save / load / delete (local files; Workshop publish is
+# the publish panel's flow — #313 P3/P4/P5 all landed) ---
 
 ## Filename-safe form of a player-chosen name (Warlord shape).
 static func sanitize_name(raw: String) -> String:

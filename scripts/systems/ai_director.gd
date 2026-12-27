@@ -2,6 +2,13 @@ extends Node
 ## AIDirector: Risk of Rain 2-style wave composition.
 ## Accumulates "credits" over time, spends them on a priced enemy menu.
 ## Cheap trash → expensive elites. Never rubber-bands to player performance.
+##
+## Scope split (findings #9): that last sentence is COMPOSITION ONLY —
+## WHAT spawns (this Director's credit spends) never adapts to player
+## performance. Mob HP scaling DOES adapt to team damage, uncapped,
+## but that is a separate system: the dungeon's _hp_scale() (see
+## dungeon.gd), not this Director. Read alone, this header once
+## implied nothing in the game adapts; only composition doesn't.
 
 # Enemy costs (credits).
 const ENEMY_COSTS := {

@@ -1106,11 +1106,12 @@ func get_gather_mult(faction_id: int) -> float:
 
 
 func get_population(faction_id: int) -> int:
+	# Findings #11: population is ALL of the faction's units,
+	# villagers included — the old if/elif counted +1 on both
+	# branches (a dead split); collapsed to the honest count.
 	var count := 0
 	for u in get_tree().get_nodes_in_group("rts_units"):
-		if u.get("faction") == faction_id and u.get("unit_type") != "villager":
-			count += 1
-		elif u.get("faction") == faction_id:
+		if u.get("faction") == faction_id:
 			count += 1
 	return count
 

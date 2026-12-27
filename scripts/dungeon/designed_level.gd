@@ -2,8 +2,10 @@ class_name DesignedLevel
 extends RefCounted
 ## Issue #313 P1 + the P2 amendment (Jesse's ruling, 2026-12-23)
 ## — the DesignedLevel format, the shared validator, and the
-## designed-floor loader (local files only; Workshop/UGC wiring
-## is P3).
+## designed-floor loader. (Landed-reality note, findings #10:
+## the Workshop/UGC wiring this header once deferred to "P3"
+## has landed — P3 publish, P4 manifest/harvest, P5 scatter
+## runtime; local files remain the loader's input format.)
 ##
 ## The ruling's model: the author paints WHERE things can
 ## happen; the Director owns everything else. Mob cap, mob
@@ -196,7 +198,8 @@ static func content_hash(data: Dictionary) -> String:
 	return ctx.finish().hex_encode()
 
 
-# --- Parse + local file loading (no Workshop — P3) ---
+# --- Parse + local file loading (the loader's input;
+# Workshop distribution rides these files — P3-P5 landed) ---
 
 ## Parse level JSON. Never crashes on malformed input.
 static func parse_level(text: String) -> Dictionary:

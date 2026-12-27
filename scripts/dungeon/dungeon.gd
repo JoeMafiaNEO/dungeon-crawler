@@ -2333,6 +2333,9 @@ func _team_avg_damage() -> float:
 ## damage adaptation. At 15 avg damage the adaptation is 1.0x; scales
 ## linearly beyond that. Uncapped per Jesse (2026-10-07): mob HP fully
 ## mirrors team damage, so high-DPS builds face proportionally tankier mobs.
+## Scope split (findings #9): this adaptation is the DUNGEON's system,
+## separate from the AI Director — the Director's composition never
+## adapts to player performance (see ai_director.gd); HP scaling does.
 func _hp_scale() -> float:
 	var adapt := _team_avg_damage() / 15.0
 	return _danger_mult() * NetworkManager.host_difficulty * adapt
@@ -6169,7 +6172,10 @@ func save_multiplayer_run(theme_id: String, level_number: int, level_seed: int) 
 	_save_base["host_difficulty"] = NetworkManager.host_difficulty
 	_save_base["host_loot_mult"] = NetworkManager.host_loot_mult
 	var lobby: Dictionary = (_save_base.get("lobby", {}) as Dictionary).duplicate(true)
-	lobby["max_players"] = NetworkManager.MAX_PLAYERS
+	# Findings #3: the stamp records the host's chosen cap
+	# (the size the lobby was created at), not the hard max —
+	# continue_multiplayer recreates the lobby at this size.
+	lobby["max_players"] = NetworkManager.lobby_player_cap
 	lobby["lobby_name"] = ("%s's Dungeon" % SteamManager.persona_name) \
 		if SteamManager.initialized else "Dungeon"
 	# Issue #110 (M-5): persist the lobby visibility so a continued run
