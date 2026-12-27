@@ -386,6 +386,7 @@ func _run() -> void:
 	_test_level_pool_finding_b_313fb()
 	_test_level_publisher_claim_tags_313pct()
 	_test_transfer_reentry_guard_272th()
+	_test_scatter_runtime_313p5()
 	_print_results()
 	quit()
 
@@ -19884,10 +19885,16 @@ func _test_floors_205() -> void:
 		and FloorGenRes.seed_for("12,9", 2)
 			!= FloorGenRes.seed_for("12,9", 3),
 		"237(7): the dungeon synthesizes theme + seed from exactly that pair (FloorGen, pure per peer)")
+	# Issue #313 P5 deliberate update: the saved pair is read
+	# into locals first (the scatter branch below it needs the
+	# pair twice); the non-scattered path still broadcasts
+	# load_floor with exactly the saved pair.
 	_assert(nmsrc.contains(
-		"rpc(\"load_floor\", str(a2.get(\"floor_key\", \"\"))")
+		"var ckey := str(a2.get(\"floor_key\", \"\"))")
 		and nmsrc.contains(
-			"int(a2.get(\"floor_index\", 0)), false)"),
+			"var cfloor := int(a2.get(\"floor_index\", 0))")
+		and nmsrc.contains(
+			"rpc(\"load_floor\", ckey, cfloor, false)"),
 		"237(7): the MP continue broadcasts load_floor with the SAVED pair")
 
 	DungeonScript.set("revealed", saved_revealed)
@@ -20203,8 +20210,16 @@ func _test_building_boards_209() -> void:
 		"209: every peer's handler posts under its own account")
 	var trig_src := FileAccess.get_file_as_string(
 		"res://scripts/world/transfer_trigger.gd")
+	# Issue #313 P5 deliberate update: the door routes through
+	# the scatter pending-entry machine, whose non-scattered
+	# resolution IS the existing transfer — the pin follows
+	# the routing and pins the fall-through in the resolver.
 	_assert(_source_has(trig_src, "func activate",
-			"load_floor\", building_key, 0, true"),
+			"scatter_door_entry(building_key)")
+		and _source_has(nm_src, "func scatter_door_entry",
+			"scatter_request_entry(building_key, 0, true)")
+		and _source_has(nm_src, "func _scatter_server_resolve",
+			"rpc(\"load_floor\", key, floor_idx, entry_flag)"),
 		"209: Enter building runs the existing transfer")
 	print("[Playtest] Building boards test done.")
 
@@ -56708,3 +56723,865 @@ func _test_transfer_reentry_guard_272th() -> void:
 	root.remove_child(holder)
 	holder.free()
 	print("[Playtest] Transfer re-entry guard (272 TH) done.")
+
+
+# --- #313 P5: the scatter runtime (spec section 3 + section 6 +
+# Amendment 3's ledger half). Drives the real surfaces: ScatterLock's
+# pure math, the Act 2 ledger round-trip, PoolClient's pinned
+# manifest, NetworkManager's pending-entry machine (solo barrier —
+# the two-peer leg is hardware-held and NOT claimed here), the P1
+# designed-floor seam, and the download screen scene. Peers beyond
+# the local one are fabricated into the server's roster where a leg
+# needs them (the note/cancel/disconnect handlers under test are
+# the real ones); every stamped static is restored.
+class FakeScatterUGC313:
+	extends RefCounted
+	signal query_completed(handle, result, returned, total)
+	signal item_downloaded(result, file_id)
+	var is_available := true
+	var auto_complete_downloads := false
+	var query_items_by_tag: Dictionary = {}
+	var query_titles: Dictionary = {}
+	var install_dirs: Dictionary = {}
+	var calls: Array = []
+
+	func available() -> bool:
+		return is_available
+
+	func app_id() -> int:
+		return 3441590
+
+	func create_query(tag: String, page: int) -> int:
+		calls.append(["create_query", tag, page])
+		return 913
+
+	func send_query(handle: int) -> void:
+		calls.append(["send_query", handle])
+		var items: Array = query_items_by_tag.get(
+			"hintergald-pool-manifest", [])
+		query_completed.emit(handle, 1, items.size(), items.size())
+
+	func query_result(handle: int, index: int) -> Dictionary:
+		var items: Array = query_items_by_tag.get(
+			"hintergald-pool-manifest", [])
+		if index < 0 or index >= items.size():
+			return {}
+		var fid := int(items[index])
+		return {"file_id": fid,
+			"title": str(query_titles.get(fid, ""))}
+
+	func query_tags(handle: int, index: int) -> Array:
+		return ["hintergald-pool-manifest"]
+
+	func release_query(handle: int) -> void:
+		calls.append(["release_query", handle])
+
+	func download_item(file_id: int) -> void:
+		calls.append(["download_item", file_id])
+		if auto_complete_downloads:
+			item_downloaded.emit(1, file_id)
+
+	func complete_download(result: int, file_id: int) -> void:
+		item_downloaded.emit(result, file_id)
+
+	func install_folder(file_id: int) -> String:
+		return str(install_dirs.get(file_id, ""))
+
+	func count_calls(method: String) -> int:
+		var n := 0
+		for c in calls:
+			if str(c[0]) == method:
+				n += 1
+		return n
+
+
+func _test_scatter_runtime_313p5() -> void:
+	print("[Playtest] #313 P5 scatter runtime pins...")
+	var SL = load("res://scripts/dungeon/scatter_lock.gd")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	var PM = load("res://scripts/dungeon/pool_manifest.gd")
+	var PC = load("res://scripts/dungeon/pool_client.gd")
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var nm: Node = root.get_node("NetworkManager")
+	_assert(SL != null,
+		"313P5: the scatter lock module exists (eligibility, roll, designation, cache, credit)")
+	_assert(nm.has_method("scatter_request_entry"),
+		"313P5: the pending-entry request surface exists on NetworkManager")
+	_assert(nm.has_method("scatter_world_entered"),
+		"313P5: the world-entry manifest refresh hook exists (section 6.1)")
+	var have_surface: bool = SL != null \
+		and nm.has_method("scatter_request_entry") \
+		and nm.has_method("scatter_world_entered") \
+		and nm.has_method("scatter_take_notice") \
+		and nm.has_method("scatter_pool_client") \
+		and nm.has_method("scatter_cancel_local")
+	if not have_surface:
+		_assert(false,
+			"313P5 roll determinism: literal roll fixtures pin the hash family outcome (surface absent)")
+		_assert(false,
+			"313P5 eligibility: the pure eligibility form pins (surface absent)")
+		_assert(false,
+			"313P5 designation: rendezvous + append-stability + tombstone-fall pins (surface absent)")
+		_assert(false,
+			"313P5 ledger persistence: the Act 2 record round-trip pins (surface absent)")
+		_assert(false,
+			"313P5 merge rule: entered keeps / unentered follows pins (surface absent)")
+		_assert(false,
+			"313P5 pending entry: the all-ready designed entry pins (surface absent)")
+		_assert(false,
+			"313P5 pending entry: cancel + timeout + disconnect pins (surface absent)")
+		_assert(false,
+			"313P5 hash mismatch: the fallback-never-silent pins (surface absent)")
+		_assert(false,
+			"313P5 offline cache build: the cache-hit designed build pins (surface absent)")
+		_assert(false,
+			"313P5 download screen: the fetch surface pins (surface absent)")
+		print("[Playtest] Scatter runtime (313 P5) done.")
+		return
+
+	# --- Fixtures: the P4 builder shape, scatter clothes ---
+	var mk_rows := func(mods: Dictionary) -> Array:
+		var cells: Array = []
+		for cz in 24:
+			var r: Array = []
+			for cx in 24:
+				r.append("#" if (cx == 0 or cz == 0 or cx == 23
+					or cz == 23) else ".")
+			cells.append(r)
+		for x in range(9, 15):
+			cells[3][x] = "#"
+			cells[7][x] = "#"
+		for z in range(3, 8):
+			cells[z][9] = "#"
+			cells[z][14] = "#"
+		cells[7][12] = "."
+		for x in range(4, 9):
+			cells[11][x] = "#"
+		for z in range(10, 13):
+			cells[z][19] = "#"
+		cells[5][5] = "P"
+		cells[6][18] = "R"
+		cells[14][6] = "C"
+		cells[15][17] = "P"
+		for zx in range(4, 7):
+			cells[3][zx] = "m"
+			cells[4][zx] = "m"
+		cells[5][4] = "m"
+		cells[5][6] = "m"
+		cells[5][11] = "b"
+		cells[5][12] = "b"
+		for k in mods:
+			var c: Vector2i = k
+			cells[c.y][c.x] = str(mods[k])
+		var rows: Array = []
+		for cz in 24:
+			rows.append("".join(cells[cz]))
+		return rows
+	var mk_fx := func(role: String, title: String,
+			author: String) -> Dictionary:
+		var mods: Dictionary = {}
+		if role != "top":
+			mods[Vector2i(11, 5)] = "."
+			mods[Vector2i(12, 5)] = "."
+		var d := {
+			"format_version": 2,
+			"title": title,
+			"author_name": author,
+			"theme_family": "city",
+			"floor_role": role,
+			"grid_size": 24,
+			"cell_size": 2.0,
+			"grid": mk_rows.call(mods),
+			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
+			"keys": [[3, 4], [20, 4]],
+			"placements": {
+				"props": [
+					{"type": "rock", "cell": [3, 20], "rot": 0.0},
+					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
+					{"type": "bones", "cell": [16, 4], "rot": 0.0},
+				],
+			},
+		}
+		if role == "ground":
+			d["exit"] = [16, 13]
+		return d
+	var fx_a: Dictionary = mk_fx.call("top", "Scatter Alpha", "Alice")
+	var fx_b: Dictionary = mk_fx.call("ground", "Scatter Beta", "Bob")
+	_assert(DL.validate(fx_a) == "" and DL.validate(fx_b) == "",
+		"313P5: the scatter fixtures validate through the shared ruleset")
+	var sha_a: String = DL.content_hash(fx_a)
+	var sha_b: String = DL.content_hash(fx_b)
+	var ent_a: Dictionary = PM.make_entry(9101, fx_a,
+		76561198000000901)
+	var ent_b: Dictionary = PM.make_entry(9201, fx_b,
+		76561198000000902)
+	var pool1: Dictionary = PM.build_next({}, [ent_a], [],
+		"2026-12-27T00:00:00Z")
+	var pool2: Dictionary = PM.build_next(pool1, [ent_b], [],
+		"2026-12-27T01:00:00Z")
+	var poolx: Dictionary = PM.build_next({}, [ent_b], [],
+		"2026-12-27T00:00:00Z")
+	var entries1: Array = pool1["entries"]
+	var entries2: Array = pool2["entries"]
+	var entriesx: Array = poolx["entries"]
+
+	# Building keys measured against the real derivation on this
+	# tree (village lots; the roll column is salt 4002's rand01).
+	const KEY_A := "-382,42"  # roll 0.0403, 2 floors
+	const KEY_C := "-381,33"  # roll 0.1361, 1 floor
+	const KEY_D := "-274,261"  # roll 0.1683, 1 floor
+	const KEY_E := "-171,-40"  # roll 0.2467, 2 floors
+	const KEY_F := "-381,45"  # roll 0.0282, 2 floors
+	const KEY_G := "-583,-524"  # roll 0.1058, 1 floor
+	const KEY_H := "-605,433"  # roll 0.1934, 1 floor
+	const KEY_FA := "-393,-211"  # roll 0.0339, 2 floors
+	const KEY_PLAIN := "-363,-22"  # playable, roll 0.8746 (no scatter)
+
+	# --- Venue: holder scene, saved statics, scratch pool pin ---
+	var holder := Node3D.new()
+	holder.name = "P5Holder"
+	root.add_child(holder)
+	var prev_scene := current_scene
+	current_scene = holder
+	var sv_ledger: Dictionary = (DungeonScript.scatter_ledger
+		as Dictionary).duplicate(true)
+	var sv_masks: Dictionary = (DungeonScript.floor_masks
+		as Dictionary).duplicate(true)
+	var sv_floor_key: String = DungeonScript.floor_key
+	var sv_floor_index: int = DungeonScript.floor_index
+	var sv_context: String = DungeonScript.act2_context
+	var sv_spawn_at: String = DungeonScript.act2_spawn_at
+	var sv_transition: Dictionary = (DungeonScript
+		.act2_last_transition as Dictionary).duplicate(true)
+	var sv_anchor_b: String = DungeonScript.act2_anchor_building
+	var sv_anchor_d: Vector3 = DungeonScript.act2_anchor_doorstep
+	var sv_saved: Dictionary = (DungeonScript.saved_player_state
+		as Dictionary).duplicate(true)
+	var sv_class: String = DungeonScript.act2_local_class
+	var sv_home: Dictionary = (DungeonScript.home_anchor
+		as Dictionary).duplicate(true)
+	var sv_cities: Array = (DungeonScript.act2_train_cities
+		as Array).duplicate()
+	var sv_pc_cache: String = PC.cache_path
+	var sv_pc_pin: String = PC.pin_path
+	var pc_cache: String = DL.USER_DIR + "/p5_pool_cache.json"
+	var pc_pin: String = DL.USER_DIR + "/p5_pool_pin.json"
+	DirAccess.make_dir_recursive_absolute(
+		ProjectSettings.globalize_path(DL.USER_DIR))
+	PC.cache_path = pc_cache
+	PC.pin_path = pc_pin
+	var executions: Array = []
+	nm.set("_transfer_execute_hook", func(path: String) -> void:
+		executions.append(path))
+	var run_transfers := func() -> void:
+		nm.call("_run_scene_transfer")
+		nm.call("_on_tree_scene_changed")
+	var pin_pool := func(data: Dictionary) -> void:
+		var f := FileAccess.open(pc_cache, FileAccess.WRITE)
+		f.store_string(PM.canonical_json(data))
+		f.close()
+		var pf := FileAccess.open(pc_pin, FileAccess.WRITE)
+		pf.store_string(JSON.stringify({
+			"sha256": PM.content_hash(data),
+			"pool_version": int(data["pool_version"])}))
+		pf.close()
+	var world_home := func() -> void:
+		DungeonScript.act2_context = "world"
+		DungeonScript.home_anchor = {}
+		DungeonScript.act2_train_cities = []
+		DungeonScript.floor_masks = {}
+		DungeonScript.scatter_ledger = {}
+		DungeonScript.floor_key = ""
+		DungeonScript.floor_index = 0
+		DL.clear_pending()
+	world_home.call()
+	var ledger_of := func(key: String) -> Dictionary:
+		var l: Dictionary = DungeonScript.scatter_ledger
+		var e: Variant = l.get(key, {})
+		return e if e is Dictionary else {}
+	# Hermetic entry: a prior aborted run of this very section
+	# (or a neighbouring one) may have left warm level caches
+	# or a pinned pool behind in user:// — the legs below are
+	# written against a cold cache and no pool.
+	for p in [pc_cache, pc_pin, SL.cache_path(9101, sha_a),
+			SL.cache_path(9201, sha_b)]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(
+				ProjectSettings.globalize_path(p))
+
+	# --- Leg 1: roll determinism, literal fixtures ---
+	_assert(absf(SL.roll01("1,0") - 0.18020194768906) < 0.000000001,
+		"313P5 roll: '1,0' rolls the pinned literal 0.18020194768906 (salt 4002 over the world hash family)")
+	_assert(absf(SL.roll01("0,0") - 0.37293249368668) < 0.000000001,
+		"313P5 roll: '0,0' rolls the pinned literal 0.37293249368668")
+	_assert(absf(SL.roll01("-33,21") - 0.24494183063507) < 0.000000001,
+		"313P5 roll: '-33,21' rolls the pinned literal 0.24494183063507 (negative coords)")
+	_assert(absf(SL.roll01("3,7") - 0.7750723361969) < 0.000000001,
+		"313P5 roll: '3,7' rolls the pinned literal 0.7750723361969")
+	_assert(SL.roll_scatters("1,0") and SL.roll_scatters("20,15")
+			and SL.roll_scatters("-33,21"),
+		"313P5 roll: sub-0.25 keys scatter")
+	_assert(not SL.roll_scatters("0,0") and not SL.roll_scatters("3,7")
+			and not SL.roll_scatters("-5,2"),
+		"313P5 roll: keys at or above 0.25 do not scatter")
+	_assert(SL.roll01("not-a-key") == -1.0
+			and not SL.roll_scatters("not-a-key"),
+		"313P5 roll: an unparseable key never scatters")
+	_assert(SL.roll01(KEY_A) == SL.roll01(KEY_A),
+		"313P5 roll: the roll is a pure function of the key (same key, same value, every instance)")
+
+	# --- Leg 2: eligibility, the pure form ---
+	_assert(SL.is_eligible(KEY_A, {}, {}, {}, {}),
+		"313P5 eligibility: a playable, shelled, undiscovered, roll-passing lot is eligible")
+	_assert(not SL.is_eligible(KEY_A, {KEY_A: {"file_id": 1}}, {}, {}, {}),
+		"313P5 eligibility: a ledger entry makes the building discovered (ineligible)")
+	_assert(not SL.is_eligible(KEY_A, {}, {KEY_A: 1}, {}, {}),
+		"313P5 eligibility: a floor_masks entry makes the building discovered (ineligible)")
+	_assert(not SL.is_eligible(KEY_A, {}, {},
+			{Vector2i(-382, 42): true}, {}),
+		"313P5 eligibility: a train-deleted lot has no shell (ineligible)")
+	_assert(not SL.is_eligible(KEY_A, {}, {}, {},
+			{"rect_x": -382 * 8, "rect_z": 42 * 8, "rect_w": 8,
+				"rect_h": 8}),
+		"313P5 eligibility: the home building is never eligible")
+	_assert(not SL.is_eligible(KEY_PLAIN, {}, {}, {}, {}),
+		"313P5 eligibility: a playable lot whose roll fails is ineligible")
+	_assert(not SL.is_eligible("1,0", {}, {}, {}, {}),
+		"313P5 eligibility: a roll-passing lot with no playable building is ineligible")
+
+	# --- Leg 3: designation + rendezvous properties ---
+	var des_a: Dictionary = SL.designate(entries1, KEY_A)
+	_assert(int(des_a.get("file_id", 0)) == 9101,
+		"313P5 designation: a one-entry pool designates its only item")
+	_assert(SL.designate([], KEY_A).is_empty(),
+		"313P5 designation: an empty pool designates nothing")
+	var stable := true
+	var flip_key := ""
+	for i in range(24):
+		var k := "%d,%d" % [i * 3 - 20, i * 7 - 50]
+		var w1: Dictionary = SL.designate(entries1, k)
+		var w2: Dictionary = SL.designate(entries2, k)
+		if w1.is_empty():
+			continue
+		var f1 := int(w1["file_id"])
+		var f2 := int(w2.get("file_id", 0))
+		if f2 != f1 and f2 != 9201:
+			stable = false
+		if f2 != f1 and flip_key == "":
+			flip_key = k
+	_assert(stable,
+		"313P5 designation: appending a pool entry changes a winner only TO the new entry, never reshuffles old winners among themselves")
+	_assert(flip_key != "",
+		"313P5 designation: the two-entry pool actually reassigns some key to the appended entry (the append-stability pin is not vacuous)")
+	var pool2t: Dictionary = PM.build_next(pool2, [],
+		[{"file_id": 9101, "reason": "test tombstone",
+			"replacement_file_id": 0}], "2026-12-27T02:00:00Z")
+	_assert(int(SL.designate(pool2t["entries"], KEY_A).get(
+			"file_id", 0)) == 9201,
+		"313P5 designation: tombstoning the winner moves its buildings to the next-highest entry deterministically")
+	var pool1t: Dictionary = PM.build_next(pool1, [],
+		[{"file_id": 9101, "reason": "test tombstone",
+			"replacement_file_id": 0}], "2026-12-27T02:00:00Z")
+	_assert(SL.designate(pool1t["entries"], KEY_A).is_empty(),
+		"313P5 designation: tombstoning the only entry leaves the building undesignated")
+
+	# --- Leg 4: the ledger rides the Act 2 record ---
+	var le: Dictionary = SL.make_ledger_entry(ent_a, 1)
+	_assert(int(le["pool_version"]) == 1 and int(le["file_id"]) == 9101
+			and str(le["content_sha256"]) == sha_a
+			and str(le["author"]) == "Alice"
+			and str(le["scope"]) == "building"
+			and str(le["outcome"]) == "",
+		"313P5 ledger: a designation entry carries pool version, file id, pinned hash, author snapshot, scope and a blank outcome")
+	DungeonScript.scatter_ledger = {KEY_A: le}
+	var rec: Dictionary = DungeonScript.act2_record()
+	_assert(rec.has("scatter_ledger"),
+		"313P5 ledger: the Act 2 record carries the scatter ledger")
+	DungeonScript.scatter_ledger = {}
+	DungeonScript.restore_act2_state({"act2": rec})
+	_assert(DL.canonical_json(DungeonScript.scatter_ledger)
+			== DL.canonical_json({KEY_A: le}),
+		"313P5 ledger: a designation survives the snapshot -> restore round-trip byte-identical")
+	var le2: Dictionary = le.duplicate(true)
+	le2["outcome"] = "fallback"
+	DungeonScript.scatter_ledger = {KEY_A: le2}
+	var rec2: Dictionary = DungeonScript.act2_record()
+	DungeonScript.scatter_ledger = {}
+	DungeonScript.restore_act2_state({"act2": rec2})
+	var back2: Dictionary = ledger_of.call(KEY_A)
+	_assert(int(back2.get("file_id", 0)) == 9101
+			and str(back2.get("content_sha256", "")) == sha_a
+			and int(back2.get("pool_version", 0)) == 1
+			and str(back2.get("outcome", "")) == "fallback",
+		"313P5 ledger: an outcome update round-trips with the pin untouched (never a re-roll)")
+	DungeonScript.scatter_ledger = {KEY_A: le,
+		"broken": {"file_id": "NaN"},
+		"alsono": {"file_id": 5, "content_sha256": "short"}}
+	DungeonScript.restore_act2_state({"act2":
+		DungeonScript.act2_record()})
+	_assert(DungeonScript.scatter_ledger.size() == 1
+			and DungeonScript.scatter_ledger.has(KEY_A),
+		"313P5 ledger: corrupt entries are dropped at restore, well-formed ones kept")
+	DungeonScript.reset_act2_state()
+	_assert(DungeonScript.scatter_ledger.is_empty(),
+		"313P5 ledger: reset_act2_state clears the ledger with the rest of the Act 2 state")
+	world_home.call()
+
+	# --- Leg 5: the Amendment 3 merge rule, pure form ---
+	var entered: Dictionary = {KEY_A: le}
+	_assert(DL.canonical_json(SL.locked_entry(entered, KEY_A))
+			== DL.canonical_json(le),
+		"313P5 merge rule: an entered building's ledger entry is the lock — the newest manifest never recomputes it")
+	_assert(SL.locked_entry(entered, KEY_C).is_empty(),
+		"313P5 merge rule: an unentered building has no lock")
+	var w_new: Dictionary = SL.designate(entries2, flip_key)
+	_assert(int(w_new.get("file_id", 0)) == 9201,
+		"313P5 merge rule: an unentered building's computed winner follows the newest manifest")
+
+	# --- Leg 6.1: manifest-only refresh + Finding A posture ---
+	var fake_pool = FakeScatterUGC313.new()
+	fake_pool.auto_complete_downloads = true
+	var client: Object = nm.call("scatter_pool_client")
+	client.call("set_surface", fake_pool)
+	fake_pool.query_items_by_tag = {}
+	var refresh_rc: String = client.call("refresh")
+	_assert(str(client.get("state")) == "failed",
+		"313P5 manifest: with no manifest item on the Workshop the refresh lands in the not-found state (Finding A: fresh pools are invisible to tag queries for ~30-40 minutes)")
+	nm.call("scatter_world_entered")
+	if FileAccess.file_exists(pc_cache):
+		DirAccess.remove_absolute(
+			ProjectSettings.globalize_path(pc_cache))
+	if FileAccess.file_exists(pc_pin):
+		DirAccess.remove_absolute(
+			ProjectSettings.globalize_path(pc_pin))
+	var ex_before := executions.size()
+	nm.call("scatter_request_entry", KEY_FA, 0, true)
+	_assert(DungeonScript.floor_key == KEY_FA
+			and not DungeonScript.scatter_ledger.has(KEY_FA),
+		"313P5 manifest: with no pool manifest yet, an eligible building takes today's normal entry — retry-later, never an empty pool, never an error state")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 manifest: the no-manifest entry executes exactly one normal transfer")
+	DungeonScript.floor_key = ""
+	var man_dir: String = DL.USER_DIR + "/P5_Manifest_Install/424242"
+	DirAccess.make_dir_recursive_absolute(man_dir)
+	var mf := FileAccess.open(man_dir + "/manifest.json",
+		FileAccess.WRITE)
+	mf.store_string(PM.canonical_json(pool1))
+	mf.close()
+	fake_pool.install_dirs[424242] = OS.get_user_data_dir() + "/" \
+		+ man_dir.trim_prefix("user://")
+	fake_pool.query_items_by_tag = {
+		"hintergald-pool-manifest": [424242]}
+	fake_pool.query_titles[424242] = PM.title_for_version(1)
+	client.call("refresh")
+	_assert(bool(client.call("has_cache"))
+			and int(client.call("pinned_version")) == 1,
+		"313P5 manifest: once the manifest item appears, the refresh pins pool v1 (manifest-only — the pool itself is never fetched upfront)")
+	world_home.call()
+	pin_pool.call(pool1)
+
+	# --- Leg 6a: pending entry, cache-hit, designed (solo) ---
+	SL.cache_write(9101, sha_a, DL.canonical_json(fx_a))
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_A, 0, true)
+	var led_a: Dictionary = ledger_of.call(KEY_A)
+	_assert(int(led_a.get("file_id", 0)) == 9101
+			and str(led_a.get("content_sha256", "")) == sha_a
+			and int(led_a.get("pool_version", 0)) == 1
+			and str(led_a.get("author", "")) == "Alice"
+			and str(led_a.get("scope", "")) == "building",
+		"313P5 pending: the server designates at first entry attempt and writes the ledger entry (pool version, file id, pinned hash, author snapshot, scope)")
+	_assert(str(led_a.get("outcome", "")) == "fetched",
+		"313P5 pending: a cache-hit barrier completes and records outcome=fetched")
+	_assert(DL.has_pending()
+			and DL.content_hash(DL.pending_data()) == sha_a,
+		"313P5 pending: the designed floor is staged through the P1 seam from the local verified copy")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1
+			and str(executions[executions.size() - 1])
+				.ends_with("dungeon.tscn"),
+		"313P5 pending: the all-ready barrier broadcasts exactly one final entry into the dungeon scene")
+	DL.clear_pending()
+
+	# --- Leg 6k: the merge rule at the machine level ---
+	var led_before: Dictionary = ledger_of.call(KEY_A).duplicate(true)
+	pin_pool.call(pool2)
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_A, 0, true)
+	var loc6k: Dictionary = nm.get("_scatter_local")
+	_assert(int((loc6k.get("descriptor", {}) as Dictionary).get(
+			"file_id", 0)) == 9101,
+		"313P5 merge rule: after the manifest advances to v2, the entered building's pending entry still carries the v1 lock's descriptor (never recomputed)")
+	var led_after: Dictionary = ledger_of.call(KEY_A)
+	led_before["outcome"] = str(led_after.get("outcome", ""))
+	_assert(DL.canonical_json(led_after) == DL.canonical_json(led_before),
+		"313P5 merge rule: the entered building's ledger entry is byte-identical across a manifest update (outcome updates aside)")
+	run_transfers.call()
+	DL.clear_pending()
+	pin_pool.call(pool1)
+
+	# --- Leg 6b: pending entry through a real download ---
+	var fake_dl = FakeScatterUGC313.new()
+	nm.call("scatter_set_surface", fake_dl)
+	var cold_a: String = SL.cache_path(9101, sha_a)
+	if FileAccess.file_exists(cold_a):
+		DirAccess.remove_absolute(
+			ProjectSettings.globalize_path(cold_a))
+	var inst_a: String = DL.USER_DIR + "/P5_Install/9101"
+	DirAccess.make_dir_recursive_absolute(inst_a)
+	var iaf := FileAccess.open(inst_a + "/level.json", FileAccess.WRITE)
+	iaf.store_string(DL.canonical_json(fx_a))
+	iaf.close()
+	fake_dl.install_dirs[9101] = OS.get_user_data_dir() + "/" \
+		+ inst_a.trim_prefix("user://")
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_G, 0, true)
+	_assert(fake_dl.count_calls("download_item") == 1,
+		"313P5 pending: a cache miss starts exactly one Workshop download for the pinned file id")
+	var scr: Object = nm.call("scatter_screen")
+	_assert(bool(scr.get("visible"))
+			and str(scr.get("title_text")) == "Scatter Alpha"
+			and str(scr.get("credit_text")) == "Designed by Alice",
+		"313P5 download screen: mid-fetch it shows the level title and the 'Designed by X' credit from the descriptor, before entry")
+	fake_dl.complete_download(1, 9101)
+	_assert(FileAccess.file_exists(cold_a)
+			and FileAccess.get_file_as_string(cold_a)
+				== DL.canonical_json(fx_a),
+		"313P5 pending: downloaded bytes land in the cache under user://designed_levels/<file_id>_<hash>.json, byte-exact")
+	_assert(str(ledger_of.call(KEY_G).get("outcome", "")) == "fetched"
+			and DL.has_pending(),
+		"313P5 pending: a verified download readies the peer and the barrier completes the designed entry")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 pending: the download path ends in exactly one final entry")
+	DL.clear_pending()
+
+	# --- Leg 6c: hash mismatch -> host fallback -> tombstone ---
+	var corrupt: Dictionary = fx_a.duplicate(true)
+	corrupt["title"] = "Scatter Alpha (author update)"
+	var inst_bad: String = DL.USER_DIR + "/P5_Install_Bad/9101"
+	DirAccess.make_dir_recursive_absolute(inst_bad)
+	var ibf := FileAccess.open(inst_bad + "/level.json",
+		FileAccess.WRITE)
+	ibf.store_string(DL.canonical_json(corrupt))
+	ibf.close()
+	fake_dl.install_dirs[9101] = OS.get_user_data_dir() + "/" \
+		+ inst_bad.trim_prefix("user://")
+	if FileAccess.file_exists(cold_a):
+		DirAccess.remove_absolute(
+			ProjectSettings.globalize_path(cold_a))
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_C, 0, true)
+	fake_dl.complete_download(1, 9101)
+	var led_c: Dictionary = ledger_of.call(KEY_C)
+	_assert(str(led_c.get("outcome", "")) == "tombstoned",
+		"313P5 mismatch: bytes whose hash differs from the pin resolve as tombstone-for-this-lock (outcome=tombstoned) when the host cannot supply the pinned bytes either")
+	_assert(int(led_c.get("file_id", 0)) == 9101
+			and str(led_c.get("content_sha256", "")) == sha_a,
+		"313P5 mismatch: the ledger pin is unchanged — the new version is never played under the old lock")
+	_assert(not DL.has_pending(),
+		"313P5 mismatch: mismatched bytes never stage a designed floor")
+	var notice_c: Dictionary = nm.call("scatter_take_notice", KEY_C)
+	_assert(str(notice_c.get("line", "")).begins_with(
+			"Designed level unavailable"),
+		"313P5 mismatch: the fallback is spoken, never silent (the honest line, not a credit)")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 mismatch: the party still enters — on the generated floor")
+
+	# --- Leg 6d: download failure -> host lacks -> fallback ---
+	pin_pool.call(poolx)
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_D, 0, true)
+	fake_dl.complete_download(8, 9201)
+	_assert(str(ledger_of.call(KEY_D).get("outcome", ""))
+			== "fallback",
+		"313P5 pending: a failed download with no host copy resolves party-wide to the generated floor (outcome=fallback, designation kept)")
+	_assert(not DL.has_pending(),
+		"313P5 pending: the failed-fetch entry builds no designed floor")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 pending: the fallback entry still executes exactly one transfer")
+
+	# --- Leg 6d2: the host-bytes receipt (Warlord pattern) ---
+	# Solo, the host IS this peer, so the receipt handler is driven
+	# with a fabricated waiting local leg + server pending (the
+	# roster fabrication is venue; the handler, barrier and
+	# finalize under test are the real ones).
+	DungeonScript.scatter_ledger[KEY_E] = SL.make_ledger_entry(
+		ent_a, 1)
+	var fab_pending := func() -> void:
+		nm.set("_scatter_pending", {
+			"key": KEY_E, "floor_idx": 0, "entry": true,
+			"initiator": 1,
+			"descriptor": SL.descriptor_for(
+				ledger_of.call(KEY_E)),
+			"expected": [1], "ready": {},
+			"states": {1: "fetching"}, "mismatch": false,
+			"started_msec": 0})
+		nm.set("_scatter_local", {
+			"key": KEY_E, "floor_idx": 0,
+			"descriptor": SL.descriptor_for(
+				ledger_of.call(KEY_E)),
+			"phase": "host_wait", "fetch_started_msec": 0,
+			"host_requested": true, "peer_states": {}})
+	fab_pending.call()
+	ex_before = executions.size()
+	nm.call("scatter_host_bytes", DL.canonical_json(fx_a))
+	_assert(str(ledger_of.call(KEY_E).get("outcome", ""))
+			== "fetched" and DL.has_pending()
+			and DL.content_hash(DL.pending_data()) == sha_a,
+		"313P5 host bytes: exact pinned bytes from the host verify (parse -> version -> hash -> validate) and complete the designed entry")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 host bytes: the saved entry executes exactly one transfer")
+	DL.clear_pending()
+	DungeonScript.scatter_ledger[KEY_E] = SL.make_ledger_entry(
+		ent_a, 1)
+	fab_pending.call()
+	ex_before = executions.size()
+	nm.call("scatter_host_bytes", DL.canonical_json(corrupt))
+	_assert(str(ledger_of.call(KEY_E).get("outcome", ""))
+			== "tombstoned" and not DL.has_pending(),
+		"313P5 host bytes: host bytes that fail the pinned hash are refused without ack — the entry resolves tombstoned, never silently played")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 host bytes: the refused-bytes entry still lands the party on the generated floor")
+
+	# --- Leg 6e: initiator cancel before anyone commits -> abort ---
+	pin_pool.call(pool1)
+	DungeonScript.floor_key = ""
+	if FileAccess.file_exists(cold_a):
+		DirAccess.remove_absolute(
+			ProjectSettings.globalize_path(cold_a))
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_F, 0, true)
+	_assert(not (nm.get("_scatter_pending") as Dictionary).is_empty(),
+		"313P5 pending: a scattered door opens the pending entry instead of loading the floor immediately")
+	nm.call("scatter_cancel_local")
+	_assert((nm.get("_scatter_pending") as Dictionary).is_empty()
+			and DungeonScript.floor_key == "",
+		"313P5 cancel: the initiator cancelling before anyone commits stays on the street (section 9.6) — no transfer, no floor")
+	_assert(executions.size() == ex_before,
+		"313P5 cancel: the abort executes no scene transfer")
+	var led_f: Dictionary = ledger_of.call(KEY_F)
+	_assert(int(led_f.get("file_id", 0)) == 9101
+			and str(led_f.get("outcome", "")) == "fallback",
+		"313P5 cancel: the designation stands with only the outcome updated — a cancelled fetch never re-rolls")
+
+	# --- Leg 6f: cancel after a peer committed -> generated ---
+	nm.call("scatter_request_entry", KEY_F, 0, true)
+	var pend6f: Dictionary = (nm.get("_scatter_pending")
+		as Dictionary).duplicate(true)
+	pend6f["expected"] = [1, 77]
+	pend6f["ready"] = {77: true}
+	pend6f["states"] = {1: "fetching", 77: "ready"}
+	nm.set("_scatter_pending", pend6f)
+	ex_before = executions.size()
+	nm.call("scatter_cancel_local")
+	_assert(str(ledger_of.call(KEY_F).get("outcome", ""))
+			== "fallback" and not DL.has_pending(),
+		"313P5 cancel: a cancel after another peer committed takes the whole party to the generated floor (one outcome, section 9.6)")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 cancel: the committed-cancel entry executes exactly one generated transfer")
+
+	# --- Leg 6g: disconnect mid-pending re-evaluates the barrier ---
+	# The local leg hangs on a cold-cache download; the roster
+	# fabrication adds peer 77, the REAL note handler readies the
+	# local peer, and the cache is warmed so the finalize's stash
+	# can stage the design when the barrier completes.
+	nm.call("scatter_request_entry", KEY_D, 0, true)
+	var pend6g: Dictionary = (nm.get("_scatter_pending")
+		as Dictionary).duplicate(true)
+	_assert(not pend6g.is_empty(),
+		"313P5 disconnect: the retry opens a fresh pending entry (a fallback outcome retries the fetch, section 6.4)")
+	pend6g["expected"] = [1, 77]
+	pend6g["states"] = {1: "fetching", 77: "fetching"}
+	nm.set("_scatter_pending", pend6g)
+	nm.call("_scatter_server_note_ready", 1)
+	_assert((nm.get("_scatter_pending") as Dictionary).get(
+			"ready", {}).has(1),
+		"313P5 disconnect: the barrier is genuinely waiting on the second peer before the disconnect")
+	SL.cache_write(9201, sha_b, DL.canonical_json(fx_b))
+	ex_before = executions.size()
+	nm.call("scatter_on_peer_disconnected", 77)
+	_assert(str(ledger_of.call(KEY_D).get("outcome", ""))
+			== "fetched" and DL.has_pending()
+			and DL.content_hash(DL.pending_data()) == sha_b,
+		"313P5 disconnect: with the departed peer out of the barrier, the remaining ready peers complete the designed entry")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 disconnect: the re-evaluated barrier broadcasts exactly one final entry")
+	DL.clear_pending()
+
+	# --- Leg 7: offline, the designed floor builds from cache ---
+	var fake_off = FakeScatterUGC313.new()
+	fake_off.is_available = false
+	nm.call("scatter_set_surface", fake_off)
+	pin_pool.call(pool1)
+	SL.cache_write(9101, sha_a, DL.canonical_json(fx_a))
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_H, 0, true)
+	_assert(str(ledger_of.call(KEY_H).get("outcome", ""))
+			== "fetched" and DL.has_pending()
+			and DL.content_hash(DL.pending_data()) == sha_a,
+		"313P5 offline: with Steam unreachable, a designated floor whose pinned bytes are cached still builds designed (section 6.4)")
+	_assert(fake_off.count_calls("download_item") == 0,
+		"313P5 offline: the cache-hit path never touches the download surface")
+	_assert(DL.build_layout(DL.pending_data()) != null,
+		"313P5 offline: the staged design builds a real layout through the P1 loader seam with no fetch")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 offline: the offline designed entry executes exactly one transfer")
+	DL.clear_pending()
+	nm.call("scatter_set_surface", fake_dl)
+
+	# --- Leg 6h: the barrier timeout fires the 9.6 outcome ---
+	if FileAccess.file_exists(cold_a):
+		DirAccess.remove_absolute(
+			ProjectSettings.globalize_path(cold_a))
+	nm.call("scatter_request_entry", KEY_F, 0, true)
+	var pend6h: Dictionary = nm.get("_scatter_pending")
+	ex_before = executions.size()
+	nm.call("_scatter_tick",
+		int(pend6h.get("started_msec", 0)) + 60001)
+	_assert(str(ledger_of.call(KEY_F).get("outcome", ""))
+			== "fallback" and not DL.has_pending(),
+		"313P5 timeout: a pending entry that outlives the barrier timeout resolves party-wide to the generated floor (section 9.6)")
+	var notice_h: Dictionary = nm.call("scatter_take_notice", KEY_F)
+	_assert(str(notice_h.get("line", "")).contains("timed out"),
+		"313P5 timeout: the timeout speaks its reason on the fallback line")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 timeout: the timed-out entry still lands the party (never a hang)")
+
+	# --- Leg 6i: a non-scattered building keeps today's path ---
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_PLAIN, 0, true)
+	_assert(DungeonScript.floor_key == KEY_PLAIN
+			and not DungeonScript.scatter_ledger.has(KEY_PLAIN)
+			and (nm.get("_scatter_pending") as Dictionary).is_empty(),
+		"313P5 pending: a building that fails the roll gets the normal entry broadcast — no designation, no pending entry")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 pending: the normal entry executes exactly one transfer")
+	DungeonScript.floor_key = ""
+
+	# --- Leg 6j: a tombstoned lock resolves at once ---
+	var tomb_entry: Dictionary = SL.make_ledger_entry(ent_a, 1)
+	tomb_entry["outcome"] = "tombstoned"
+	DungeonScript.scatter_ledger["-999,999"] = tomb_entry
+	var dl_calls_before := fake_dl.count_calls("download_item")
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", "-999,999", 0, true)
+	_assert(fake_dl.count_calls("download_item") == dl_calls_before
+			and str(ledger_of.call("-999,999").get("outcome", ""))
+				== "tombstoned",
+		"313P5 tombstone: a tombstoned lock never fetches — it resolves straight to the generated floor with the outcome standing")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1,
+		"313P5 tombstone: the tombstoned entry still lands the party")
+	DungeonScript.floor_key = ""
+	DungeonScript.scatter_ledger.erase("-999,999")
+
+	# --- Leg 10: in-building hops ride the lock via load_floor ---
+	SL.cache_write(9101, sha_a, DL.canonical_json(fx_a))
+	DL.clear_pending()
+	nm.call("load_floor", KEY_A, 1, false)
+	_assert(DL.has_pending()
+			and DL.content_hash(DL.pending_data()) == sha_a,
+		"313P5 stash: load_floor stages the designed payload for a fetched lock from the verified cache (stairs/elevator hops stay designed)")
+	run_transfers.call()
+	nm.call("_on_tree_scene_changed")
+	DL.clear_pending()
+	nm.call("load_floor", KEY_F, 0, false)
+	_assert(not DL.has_pending(),
+		"313P5 stash: a fallback-outcome lock stages nothing — the generated floor builds (the retry goes through the pending flow, not a cache shortcut)")
+	run_transfers.call()
+	nm.call("_on_tree_scene_changed")
+	DungeonScript.floor_key = ""
+
+	# --- Leg 8: the download screen surface ---
+	var scr2: Object = load(
+		"res://scenes/ui/scatter_download.tscn").instantiate()
+	root.add_child(scr2)
+	scr2.call("show_fetch", SL.descriptor_for(le), "")
+	_assert(str(scr2.get("title_text")) == "Scatter Alpha"
+			and str(scr2.get("credit_text")) == "Designed by Alice"
+			and str(scr2.get("cancel_text")).contains(
+				"generated floor")
+			and str(scr2.get("note_text")).contains("background"),
+		"313P5 download screen: title, credit, and the cancel button's honest semantics (party-wide generated floor; the download may still finish in the background and populate the cache)")
+	scr2.call("show_message",
+		"Designed level unavailable — generated floor")
+	_assert(str(scr2.get("status_text")).begins_with(
+			"Designed level unavailable")
+			and not bool(scr2.get("cancel_visible")),
+		"313P5 download screen: the resolution mode speaks the fallback line and swaps Cancel for Close")
+	scr2.call("close_screen")
+	_assert(not bool(scr2.get("visible")),
+		"313P5 download screen: close hides the layer")
+	root.remove_child(scr2)
+	scr2.free()
+
+	# --- Leg 9: credit composition + the door panel wiring ---
+	var credit: Dictionary = SL.credit_for(le, {})
+	_assert(str(credit.get("title", "")) == "Scatter Alpha"
+			and str(credit.get("author", "")) == "Alice",
+		"313P5 credit: the credit comes from the ledger's manifest snapshot")
+	_assert(str(SL.credit_panel_line(le)) == "Designed level: "
+			+ "Scatter Alpha — Designed by Alice",
+		"313P5 credit: the door panel's pre-entry line composes title + 'Designed by X'")
+	_assert(SL.sanitize_credit("  Evil\nName\t ", 24) == "EvilName"
+			and SL.sanitize_credit("A".repeat(40), 24).length() == 24,
+		"313P5 credit: credits are capped and sanitized per section 1.5 (no newlines, no control whitespace)")
+	var tsrc := FileAccess.get_file_as_string(
+		"res://scripts/world/transfer_trigger.gd")
+	_assert(tsrc.contains("scatter_door_entry")
+			and tsrc.contains("credit_panel_line"),
+		"313P5 credit: the street door routes through the pending-entry machine and its panel carries the pre-entry credit")
+	var dsrc := FileAccess.get_file_as_string(
+		"res://scripts/dungeon/dungeon.gd")
+	_assert(dsrc.contains("scatter_take_notice")
+			and dsrc.contains("Designed by"),
+		"313P5 credit: the dungeon entry announce carries the designed title + 'Designed by X', and the fallback line on a fallback visit")
+
+	# --- Cleanup: every stamped static home, scratch removed ---
+	nm.set("_transfer_execute_hook", Callable())
+	nm.set("_transfer_in_flight", false)
+	nm.set("_transfer_claimed_by", "")
+	nm.set("_transfer_pending_path", "")
+	nm.set("_scatter_pending", {})
+	nm.set("_scatter_local", {})
+	nm.set("_scatter_notice", {})
+	var scr_main: Object = nm.call("scatter_screen")
+	if scr_main != null:
+		scr_main.call("close_screen")
+	client.call("set_surface", null)
+	nm.call("scatter_set_surface", null)
+	PC.cache_path = sv_pc_cache
+	PC.pin_path = sv_pc_pin
+	for p in [pc_cache, pc_pin, cold_a, SL.cache_path(9201, sha_b)]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(
+				ProjectSettings.globalize_path(p))
+	DungeonScript.scatter_ledger = sv_ledger
+	DungeonScript.floor_masks = sv_masks
+	DungeonScript.floor_key = sv_floor_key
+	DungeonScript.floor_index = sv_floor_index
+	DungeonScript.act2_context = sv_context
+	DungeonScript.act2_spawn_at = sv_spawn_at
+	DungeonScript.act2_last_transition = sv_transition
+	DungeonScript.act2_anchor_building = sv_anchor_b
+	DungeonScript.act2_anchor_doorstep = sv_anchor_d
+	DungeonScript.saved_player_state = sv_saved
+	DungeonScript.act2_local_class = sv_class
+	DungeonScript.home_anchor = sv_home
+	DungeonScript.act2_train_cities = sv_cities
+	DL.clear_pending()
+	current_scene = prev_scene
+	root.remove_child(holder)
+	holder.free()
+	print("[Playtest] Scatter runtime (313 P5) done.")

@@ -308,6 +308,18 @@ static var floor_masks: Dictionary = {}
 ## buildings_cleared (the increment fires EXACTLY ONCE).
 static var floor_counted: Array = []
 
+## Issue #313 P5: the scatter ledger (spec section 3.3):
+## building key -> {pool_version, file_id, content_sha256,
+## title, author, scope, outcome}. Written by the server at
+## first designation (NetworkManager's pending-entry flow) and
+## NEVER recomputed afterwards (Amendment 3's merge rule: an
+## entered building keeps its entry exactly; unentered
+## buildings simply follow the newest manifest's math). The
+## only field that ever changes is outcome (fetched /
+## fallback / tombstoned). Rides the Act 2 record like
+## floor_masks; ScatterLock owns the entry's shape and math.
+static var scatter_ledger: Dictionary = {}
+
 ## Issue #209: the building clear-time ATTEMPT — one
 ## continuous visit (street entry -> every floor cleared ->
 ## never left), timed server-side. Server-only state beside
@@ -476,7 +488,8 @@ static func act2_record() -> Dictionary:
 		"floor_key": floor_key,
 		"floor_index": floor_index,
 		"floor_masks": floor_masks.duplicate(true),
-		"floor_counted": floor_counted.duplicate()}
+		"floor_counted": floor_counted.duplicate(),
+		"scatter_ledger": scatter_ledger.duplicate(true)}
 	# Issue #237: in the world context the record ALSO
 	# carries each player's street position, sampled live
 	# at build time on this peer (see _sample_act2_positions
@@ -798,6 +811,29 @@ static func restore_act2_state(run: Dictionary) -> void:
 	floor_masks = (a.get("floor_masks", {})
 		as Dictionary).duplicate(true)
 	floor_counted = (a.get("floor_counted", []) as Array).duplicate()
+	# Issue #313 P5: the scatter ledger, validated per entry
+	# (the house discipline): an entry is a Dictionary with a
+	# positive file_id, a 64-hex content hash, and string
+	# title/author/scope/outcome. A corrupt entry is dropped
+	# here and can never reach the designation math; absent
+	# key = pre-P5 save = no designations.
+	scatter_ledger = {}
+	var raw_ledger: Variant = a.get("scatter_ledger", {})
+	if raw_ledger is Dictionary:
+		for k in raw_ledger:
+			var e: Variant = raw_ledger[k]
+			if not (e is Dictionary):
+				continue
+			var ed: Dictionary = e
+			var sha := str(ed.get("content_sha256", ""))
+			if int(ed.get("file_id", 0)) <= 0 or sha.length() != 64 \
+					or not sha.is_valid_hex_number() \
+					or not (ed.get("title", "") is String) \
+					or not (ed.get("author", "") is String) \
+					or not (ed.get("scope", "") is String) \
+					or not (ed.get("outcome", "") is String):
+				continue
+			scatter_ledger[str(k)] = ed.duplicate(true)
 	world_time = float(run.get("world_time", 0.0))
 	seed_home_ledger()
 
@@ -820,6 +856,7 @@ static func reset_act2_state() -> void:
 	floor_index = 0
 	floor_masks = {}
 	floor_counted = []
+	scatter_ledger = {}
 	world_time = 0.0
 
 ## The ONE loop-index read (amended spec section 1): 0 while the
@@ -1192,6 +1229,12 @@ var _layout: LevelLayout
 ## _ready from DesignedLevel's pending seam when the design
 ## validates and its role matches this floor's position.
 var _designed_data: Dictionary = {}
+## Issue #313 P5: the fallback line NetworkManager's
+## pending-entry machine left for this floor (a scattered
+## building whose designed visit fell back to generated) —
+## read once in _ready via scatter_take_notice, shown at
+## entry instead of a credit (spec section 6.5).
+var _scatter_fallback_notice := ""
 ## Issue #138 Phase 1: the static arena output of the build (terrain /
 ## floor, walls, obstacles, props, torches, door apron) lives under this
 ## ONE container so the bake tool can capture exactly the static set as
@@ -1387,6 +1430,13 @@ func _ready() -> void:
 						floor_index,
 						perr if perr != "" else "role mismatch"])
 			DesignedLevel.clear_pending()
+		# Issue #313 P5: a fallback visit to a scattered
+		# building left its honest line with NetworkManager;
+		# take it for the entry announce below.
+		var snotice: Dictionary = NetworkManager \
+			.scatter_take_notice(floor_key)
+		if not snotice.is_empty():
+			_scatter_fallback_notice = str(snotice.get("line", ""))
 	else:
 		theme = load("res://data/levels/theme_%s.tres" % next_theme_id) as LevelTheme
 		if theme == null:
@@ -2128,12 +2178,32 @@ func _do_spawn(peer_id: int, class_id: String, pos: Vector3, steam_id: int = 0) 
 			# the destination's name alone at its arrival — no second
 			# banner here.
 			arrived_by_elevator = false
+		elif not _designed_data.is_empty():
+			# Issue #313 P5 (spec section 6.5): a designed floor's
+			# entry announce carries the DESIGN's title; the
+			# "Designed by X" sub-line rides the toast below.
+			_local_hud.announce(str(ScatterLock.credit_for(
+				Dungeon.scatter_ledger.get(floor_key, {}),
+				_designed_data)["title"]),
+				Dungeon.arrival_tint(theme.theme_id))
 		else:
 			# Issue #201 (fork 4): a direct entry (run start,
 			# continue) announces the level's display name alone —
 			# no verb around it.
 			_local_hud.announce(theme.display_name,
 				Dungeon.arrival_tint(theme.theme_id))
+		# Issue #313 P5 (spec section 6.5): the credit sub-line
+		# (or, on a fallback visit, the honest line) rides the
+		# toast on EVERY arrival path, the cab's included.
+		if not _designed_data.is_empty():
+			var dcredit := ScatterLock.credit_for(
+				Dungeon.scatter_ledger.get(floor_key, {}),
+				_designed_data)
+			if str(dcredit["author"]) != "":
+				_local_hud.toast("Designed by %s"
+					% str(dcredit["author"]))
+		elif _scatter_fallback_notice != "":
+			_local_hud.toast(_scatter_fallback_notice)
 	if multiplayer.is_server():
 		# Bounty Board (issue #7): fresh progress for the new level, before
 		# the forfeit snapshot so entry state includes it. Team goals: the

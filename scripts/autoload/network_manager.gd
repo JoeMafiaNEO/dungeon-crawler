@@ -453,6 +453,10 @@ func _process(delta: float) -> void:
 	# the family (see TRANSFER_FAILSAFE_MSEC).
 	if _transfer_in_flight:
 		_update_transfer_failsafe(Time.get_ticks_msec())
+	# Issue #313 P5: the scatter pending-entry machine's
+	# timeouts (the barrier's 60 s and the fetch's escalation
+	# to the host-bytes path) tick here.
+	_scatter_tick(Time.get_ticks_msec())
 	# Issue #244 T3: the train's arrival beat is the
 	# server's, whichever scene the server's player is in.
 	_train_tick()
@@ -1222,7 +1226,705 @@ func load_floor(building_key: String, floor_idx: int,
 			# Issue #291: a fresh visit starts with no boss
 			# clock (the attempt lifecycle).
 			Dungeon.boss_timer_clear()
+	# Issue #313 P5: a fetched scatter lock stages its
+	# designed payload from the verified cache, so in-building
+	# hops (stairs, the cab, a wipe respawn) build the designed
+	# floor too. A non-fetched lock stages nothing — the
+	# generated floor builds, and the fetch retry goes through
+	# the pending-entry flow, never a cache shortcut.
+	_scatter_stash_for_floor(building_key)
 	_queue_scene_transfer()
+
+
+# =====================================================================
+# Issue #313 P5: the scatter runtime (spec sections 3 + 6 +
+# Amendment 3's ledger half). ScatterLock owns the pure math
+# (eligibility, the roll, designation, the cache, the credit
+# lines); this autoload owns the stateful machine:
+#
+# - section 6.1: at world entry the pool manifest refreshes
+#   via PoolClient (manifest-only, never the pool; Finding A:
+#   a not-yet-visible manifest is retry-later, never an empty
+#   pool and never an error);
+# - section 6.2: the pending-entry state machine. A street
+#   door on a scattered building asks the server to open a
+#   pending entry instead of loading the floor at once. The
+#   server designates on first attempt (the ledger write),
+#   broadcasts the pending entry + descriptor, and every peer
+#   readies from its hash-verified cache, a Workshop download,
+#   or the host's exact pinned bytes (the Warlord pattern).
+#   The barrier: all peers ready -> the designed entry; any
+#   fallback vote or cancel -> the party-wide generated entry;
+#   the 60 s barrier timeout -> the same generated entry
+#   (section 9.6's recommendation, followed: party-wide
+#   generated on timeout/cancel-vote; stay-on-street only when
+#   the initiator cancels before anyone commits). A disconnect
+#   re-evaluates the barrier without the departed peer. Solo
+#   runs through the same machine with a one-peer barrier.
+# - section 6.4: fallback is a visit OUTCOME recorded in the
+#   ledger, never a re-roll — the next entry retries the fetch.
+#
+# The final entries ride the transfer latch like every other
+# scene move: the finalize handlers call load_floor locally on
+# each peer (the designed payload is already staged through
+# the P1 seam by then, or deliberately not staged).
+# =====================================================================
+
+const ScatterLock := preload("res://scripts/dungeon/scatter_lock.gd")
+const PoolClient := preload("res://scripts/dungeon/pool_client.gd")
+
+## The barrier timeout (spec section 6.2 proposes 60 s;
+## section 9.6's outcome governs what fires when it lapses).
+const SCATTER_PENDING_TIMEOUT_MSEC := 60000
+## A peer's own download gets this long before it escalates
+## to the host-bytes path.
+const SCATTER_FETCH_TIMEOUT_MSEC := 30000
+
+var _pool_client: Node = null
+var _scatter_surface: Object = null
+var _scatter_screen: CanvasLayer = null
+var _scatter_manifest_hooked := false
+# Server-side pending entry: {key, floor_idx, entry, initiator,
+# descriptor, expected: Array[int], ready: Dictionary,
+# states: Dictionary, mismatch: bool, started_msec: int}.
+var _scatter_pending: Dictionary = {}
+# This peer's local leg: {key, floor_idx, descriptor, phase
+# ("fetching" | "host_wait" | "ready" | "done"), ...}.
+var _scatter_local: Dictionary = {}
+# The fallback line waiting for the dungeon scene to pick up
+# at entry: {key, line}.
+var _scatter_notice: Dictionary = {}
+
+
+## The one PoolClient this peer consults (created lazily; the
+## suite injects its surface through the client's own seam).
+func scatter_pool_client() -> Object:
+	if _pool_client == null:
+		_pool_client = PoolClient.new()
+		_pool_client.name = "PoolClient"
+		add_child(_pool_client)
+	return _pool_client
+
+
+## Test/venue seam: the UGC surface the scatter fetch rides
+## (the P3 production surface by default).
+func scatter_set_surface(s: Object) -> void:
+	if _scatter_surface != null \
+			and _scatter_surface.has_signal("item_downloaded") \
+			and _scatter_surface.is_connected("item_downloaded",
+				_on_scatter_item_downloaded):
+		_scatter_surface.disconnect("item_downloaded",
+			_on_scatter_item_downloaded)
+	_scatter_surface = s
+	if _scatter_surface != null \
+			and _scatter_surface.has_signal("item_downloaded"):
+		_scatter_surface.connect("item_downloaded",
+			_on_scatter_item_downloaded)
+
+
+func _scatter_get_surface() -> Object:
+	if _scatter_surface == null:
+		var adapter = LevelPublisher.SteamUGCSurface.new()
+		adapter.name = "ScatterUGCSurface"
+		add_child(adapter)
+		scatter_set_surface(adapter)
+	return _scatter_surface
+
+
+func _scatter_surface_available() -> bool:
+	var s := _scatter_get_surface()
+	return s != null and bool(s.call("available"))
+
+
+## The download screen (created lazily, one per peer).
+func scatter_screen() -> CanvasLayer:
+	if _scatter_screen == null:
+		_scatter_screen = load(
+			"res://scenes/ui/scatter_download.tscn").instantiate()
+		_scatter_screen.name = "ScatterDownload"
+		add_child(_scatter_screen)
+		_scatter_screen.connect("cancel_pressed",
+			scatter_cancel_local)
+	return _scatter_screen
+
+
+## Section 6.1: at world entry, refresh the manifest if stale
+## — never the pool. No designated floor, no fetch: nothing
+## else happens here.
+func scatter_world_entered() -> void:
+	var client := scatter_pool_client()
+	if not _scatter_manifest_hooked:
+		_scatter_manifest_hooked = true
+		client.connect("manifest_state_changed",
+			_on_scatter_manifest_state)
+	client.call("refresh")
+
+
+func _on_scatter_manifest_state(state: String,
+		message: String) -> void:
+	# Finding A: a fresh pool's manifest item is invisible to
+	# tag queries for ~30-40 minutes. Not found YET is a
+	# retry-later posture, never an empty pool, never an error.
+	if state == "failed" and message.contains(
+			"no pool manifest item found"):
+		print("[Scatter] Pool manifest not visible yet — "
+			+ "retrying at the next world entry (fresh pools "
+			+ "take ~30-40 min to appear in Workshop queries).")
+
+
+# --- The door / request entry points ---
+
+## The street door's entry (TransferTrigger routes here):
+## floor 0, entry=true, through the pending-entry machine.
+func scatter_door_entry(building_key: String) -> void:
+	scatter_request_entry(building_key, 0, true)
+
+
+## Ask for an entry. The server resolves directly; a client
+## asks the server (the train-family request pattern). The
+## server decides: not scattered -> today's normal broadcast;
+## scattered -> the pending-entry flow.
+func scatter_request_entry(building_key: String, floor_idx: int,
+		entry_flag: bool) -> void:
+	if multiplayer.is_server():
+		_scatter_server_resolve(multiplayer.get_unique_id(),
+			building_key, floor_idx, entry_flag)
+	else:
+		rpc_id(server_peer_id, "scatter_entry_request",
+			building_key, floor_idx, entry_flag)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func scatter_entry_request(building_key: String, floor_idx: int,
+		entry_flag: bool) -> void:
+	if not multiplayer.is_server():
+		return
+	_scatter_server_resolve(
+		multiplayer.get_remote_sender_id(), building_key,
+		floor_idx, entry_flag)
+
+
+## Server: resolve one entry request.
+func _scatter_server_resolve(peer: int, key: String,
+		floor_idx: int, entry_flag: bool) -> void:
+	if not _scatter_pending.is_empty():
+		push_warning("[Scatter] Entry request for %s while a "
+			% key + "pending entry is open — ignoring.")
+		return
+	var existing: Dictionary = ScatterLock.locked_entry(
+		Dungeon.scatter_ledger, key)
+	if not existing.is_empty():
+		# Amendment 3: the entered building's lock governs —
+		# never recomputed against a newer manifest.
+		if str(existing.get("outcome", "")) == "tombstoned":
+			_scatter_server_finalize_generated(key, floor_idx,
+				entry_flag, "tombstoned", "")
+			return
+		_scatter_server_open(peer, key, floor_idx, entry_flag,
+			ScatterLock.descriptor_for(existing))
+		return
+	if not ScatterLock.is_eligible_now(key):
+		# Not scattered: today's path, unchanged.
+		rpc("load_floor", key, floor_idx, entry_flag)
+		return
+	var client := scatter_pool_client()
+	if not bool(client.call("has_cache")):
+		# Finding A posture: no verified manifest yet — the
+		# building simply takes the normal entry; designation
+		# waits for a later visit with a pinned pool.
+		print("[Scatter] No pinned pool manifest yet — %s "
+			% key + "takes the normal entry (retry-later).")
+		rpc("load_floor", key, floor_idx, entry_flag)
+		return
+	var winner: Dictionary = ScatterLock.designate(
+		client.call("entries"), key)
+	if winner.is_empty():
+		rpc("load_floor", key, floor_idx, entry_flag)
+		return
+	var entry := ScatterLock.make_ledger_entry(winner,
+		int(client.call("pinned_version")))
+	_scatter_write_ledger(key, entry)
+	_scatter_server_open(peer, key, floor_idx, entry_flag,
+		ScatterLock.descriptor_for(entry))
+
+
+## Server: open the pending entry and broadcast it.
+func _scatter_server_open(initiator: int, key: String,
+		floor_idx: int, entry_flag: bool,
+		descriptor: Dictionary) -> void:
+	var expected: Array = [multiplayer.get_unique_id()]
+	for p in multiplayer.get_peers():
+		expected.append(int(p))
+	var states: Dictionary = {}
+	for p in expected:
+		states[p] = "fetching"
+	_scatter_pending = {
+		"key": key, "floor_idx": floor_idx, "entry": entry_flag,
+		"initiator": initiator, "descriptor": descriptor,
+		"expected": expected, "ready": {}, "states": states,
+		"mismatch": false,
+		"started_msec": Time.get_ticks_msec()}
+	rpc("scatter_pending_open", key, floor_idx, entry_flag,
+		descriptor)
+	_scatter_broadcast_states()
+
+
+# --- The local leg (every peer) ---
+
+## The pending entry opens on this peer: cache first (the
+## offline path — no surface touched on a hit), then the
+## Workshop download behind the download screen, then the
+## host-bytes path when Steam cannot serve the fetch.
+@rpc("any_peer", "call_local")
+func scatter_pending_open(key: String, floor_idx: int,
+		entry_flag: bool, descriptor: Dictionary) -> void:
+	_scatter_local = {
+		"key": key, "floor_idx": floor_idx, "entry": entry_flag,
+		"descriptor": descriptor, "phase": "fetching",
+		"fetch_started_msec": Time.get_ticks_msec(),
+		"host_requested": false, "saw_mismatch": false,
+		"peer_states": {}}
+	var fid := int(descriptor.get("file_id", 0))
+	var sha := str(descriptor.get("content_sha256", ""))
+	var hit := ScatterLock.cache_read(fid, sha)
+	if bool(hit.get("ok", false)):
+		_scatter_report_ready()
+		return
+	if _scatter_surface_available():
+		scatter_screen().call("show_fetch", descriptor, "")
+		_scatter_get_surface().call("download_item", fid)
+	else:
+		# Offline/no-Steam with no cache: the host may still
+		# hold the pinned bytes; if it does not, the vote is
+		# the offline fallback — spoken, never silent.
+		_scatter_request_host_bytes("Steam is unreachable — "
+			+ "asking the host for the level…")
+
+
+func _scatter_close_local() -> void:
+	if not _scatter_local.is_empty():
+		_scatter_local["phase"] = "done"
+	if _scatter_screen != null:
+		_scatter_screen.call("close_screen")
+
+
+func _scatter_report_ready() -> void:
+	_scatter_local["phase"] = "ready"
+	if multiplayer.is_server():
+		_scatter_server_note_ready(multiplayer.get_unique_id())
+	else:
+		rpc_id(server_peer_id, "scatter_peer_ready")
+
+
+func _scatter_report_fallback(reason: String) -> void:
+	_scatter_local["phase"] = "done"
+	if multiplayer.is_server():
+		_scatter_server_note_fallback(
+			multiplayer.get_unique_id(), reason)
+	else:
+		rpc_id(server_peer_id, "scatter_fallback_vote", reason)
+
+
+## The screen's Cancel button (and the suite) land here: a
+## cancel is a vote like any other — the SERVER decides what
+## it means (section 9.6: abort only before anyone commits).
+func scatter_cancel_local() -> void:
+	if _scatter_local.is_empty():
+		return
+	if multiplayer.is_server():
+		_scatter_server_note_cancel(multiplayer.get_unique_id())
+	else:
+		rpc_id(server_peer_id, "scatter_cancel_vote")
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func scatter_peer_ready() -> void:
+	if multiplayer.is_server():
+		_scatter_server_note_ready(
+			multiplayer.get_remote_sender_id())
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func scatter_fallback_vote(reason: String) -> void:
+	if multiplayer.is_server():
+		_scatter_server_note_fallback(
+			multiplayer.get_remote_sender_id(), reason)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func scatter_cancel_vote() -> void:
+	if multiplayer.is_server():
+		_scatter_server_note_cancel(
+			multiplayer.get_remote_sender_id())
+
+
+# --- The server barrier ---
+
+func _scatter_server_note_ready(peer: int) -> void:
+	if _scatter_pending.is_empty():
+		return
+	var expected: Array = _scatter_pending["expected"]
+	if not expected.has(peer):
+		return
+	(_scatter_pending["ready"] as Dictionary)[peer] = true
+	(_scatter_pending["states"] as Dictionary)[peer] = "ready"
+	_scatter_broadcast_states()
+	_scatter_barrier_check()
+
+
+func _scatter_server_note_fallback(peer: int,
+		reason: String) -> void:
+	if _scatter_pending.is_empty():
+		return
+	if reason == "hash_mismatch":
+		_scatter_pending["mismatch"] = true
+	var outcome := ScatterLock.OUTCOME_FALLBACK
+	if bool(_scatter_pending.get("mismatch", false)):
+		outcome = ScatterLock.OUTCOME_TOMBSTONED
+	_scatter_server_finalize_generated(
+		str(_scatter_pending["key"]),
+		int(_scatter_pending["floor_idx"]),
+		bool(_scatter_pending["entry"]), reason, outcome)
+
+
+func _scatter_server_note_cancel(peer: int) -> void:
+	if _scatter_pending.is_empty():
+		return
+	# Section 9.6: the initiator cancelling before anyone has
+	# committed (readied) aborts back to the street; after a
+	# commit, a cancel is a party-wide generated entry.
+	if peer == int(_scatter_pending.get("initiator", -1)) \
+			and (_scatter_pending.get("ready", {})
+				as Dictionary).is_empty():
+		var key := str(_scatter_pending.get("key", ""))
+		_scatter_pending = {}
+		_scatter_write_outcome(key,
+			ScatterLock.OUTCOME_FALLBACK)
+		rpc("scatter_pending_aborted", key,
+			ScatterLock.fallback_line("cancelled"))
+		return
+	_scatter_server_finalize_generated(
+		str(_scatter_pending.get("key", "")),
+		int(_scatter_pending.get("floor_idx", 0)),
+		bool(_scatter_pending.get("entry", false)), "cancelled",
+		ScatterLock.OUTCOME_FALLBACK)
+
+
+func _scatter_barrier_check() -> void:
+	if _scatter_pending.is_empty():
+		return
+	var expected: Array = _scatter_pending["expected"]
+	var ready: Dictionary = _scatter_pending["ready"]
+	for p in expected:
+		if not ready.has(p):
+			return
+	_scatter_server_finalize_designed()
+
+
+func _scatter_server_finalize_designed() -> void:
+	var key := str(_scatter_pending.get("key", ""))
+	var floor_idx := int(_scatter_pending.get("floor_idx", 0))
+	var entry_flag := bool(_scatter_pending.get("entry", false))
+	_scatter_pending = {}
+	_scatter_write_outcome(key, ScatterLock.OUTCOME_FETCHED)
+	rpc("scatter_enter_designed", key, floor_idx, entry_flag)
+
+
+## Robust to no open pending (the continue path's tombstoned
+## lock resolves without ever opening one).
+func _scatter_server_finalize_generated(key: String,
+		floor_idx: int, entry_flag: bool, reason: String,
+		outcome: String) -> void:
+	if not _scatter_pending.is_empty() \
+			and str(_scatter_pending.get("key", "")) == key:
+		_scatter_pending = {}
+	if outcome != "":
+		_scatter_write_outcome(key, outcome)
+	rpc("scatter_enter_generated", key, floor_idx, entry_flag,
+		reason)
+
+
+@rpc("any_peer", "call_local")
+func scatter_enter_designed(key: String, floor_idx: int,
+		entry_flag: bool) -> void:
+	_scatter_close_local()
+	load_floor(key, floor_idx, entry_flag)
+
+
+@rpc("any_peer", "call_local")
+func scatter_enter_generated(key: String, floor_idx: int,
+		entry_flag: bool, reason: String) -> void:
+	_scatter_close_local()
+	_scatter_notice = {"key": key,
+		"line": ScatterLock.fallback_line(reason)}
+	load_floor(key, floor_idx, entry_flag)
+
+
+@rpc("any_peer", "call_local")
+func scatter_pending_aborted(key: String, line: String) -> void:
+	_scatter_close_local()
+	if _scatter_screen != null and _scatter_screen.visible:
+		_scatter_screen.call("show_message", line)
+
+
+## The dungeon scene picks the fallback line up at entry
+## (Dungeon._ready): the honest line at the arrival toast,
+## never a credit, never silent.
+func scatter_take_notice(key: String) -> Dictionary:
+	if str(_scatter_notice.get("key", "")) != key:
+		return {}
+	var out: Dictionary = _scatter_notice
+	_scatter_notice = {}
+	return out
+
+
+# --- Per-peer status ---
+
+func _scatter_broadcast_states() -> void:
+	if _scatter_pending.is_empty():
+		return
+	rpc("scatter_peer_status", _scatter_pending["states"])
+
+
+@rpc("any_peer", "call_local")
+func scatter_peer_status(states: Dictionary) -> void:
+	if _scatter_local.is_empty():
+		return
+	_scatter_local["peer_states"] = states
+	if _scatter_screen != null and _scatter_screen.visible:
+		var lines: Array = []
+		var ids: Array = states.keys()
+		ids.sort()
+		for p in ids:
+			var who := "You" if int(p) == multiplayer \
+				.get_unique_id() else member_name(int(p))
+			lines.append("%s — %s" % [who,
+				"ready" if str(states[p]) == "ready"
+				else "fetching…"])
+		_scatter_screen.call("set_peers", "\n".join(lines))
+
+
+# --- The download + the host-bytes fallback ---
+
+func _on_scatter_item_downloaded(result: int,
+		file_id: int) -> void:
+	if _scatter_local.is_empty() \
+			or str(_scatter_local.get("phase", "")) != "fetching":
+		return
+	var descriptor: Dictionary = _scatter_local["descriptor"]
+	if file_id != int(descriptor.get("file_id", 0)):
+		return
+	if result != 1:
+		_scatter_request_host_bytes("The download failed — "
+			+ "asking the host for the level…")
+		return
+	var folder := str(_scatter_get_surface().call(
+		"install_folder", file_id))
+	var path := folder + "/" + ScatterLock.LEVEL_FILENAME
+	if folder == "" or not FileAccess.file_exists(path):
+		_scatter_request_host_bytes("The download delivered "
+			+ "no files — asking the host for the level…")
+		return
+	var text := FileAccess.get_file_as_string(path)
+	var verdict := ScatterLock.verify_download(text,
+		str(descriptor.get("content_sha256", "")))
+	if bool(verdict.get("ok", false)):
+		ScatterLock.cache_write(file_id,
+			str(descriptor.get("content_sha256", "")), text)
+		if _scatter_screen != null:
+			_scatter_screen.call("set_status",
+				"Ready — waiting for the party…")
+		_scatter_report_ready()
+		return
+	if bool(verdict.get("mismatch", false)):
+		_scatter_local["saw_mismatch"] = true
+	_scatter_request_host_bytes("The downloaded level did not "
+		+ "match its pin — asking the host for the level…")
+
+
+## Ask the host for the exact pinned bytes (the Warlord
+## pattern). The host answers from its own verified cache or
+## says it does not have them.
+func _scatter_request_host_bytes(status: String) -> void:
+	if _scatter_local.is_empty():
+		return
+	_scatter_local["phase"] = "host_wait"
+	_scatter_local["host_requested"] = true
+	if _scatter_screen != null and _scatter_screen.visible:
+		_scatter_screen.call("set_status", status)
+	if multiplayer.is_server():
+		# The host IS this peer: its cache is this peer's
+		# cache, which just missed — the vote is honest. A
+		# mismatch this peer already saw still names itself:
+		# the pinned bytes exist nowhere reachable, which is
+		# the tombstone-for-this-lock outcome.
+		if bool(_scatter_local.get("saw_mismatch", false)):
+			_scatter_report_fallback("hash_mismatch")
+		else:
+			_scatter_report_fallback("offline" if status
+				.begins_with("Steam is unreachable")
+				else "host_lacks")
+	else:
+		rpc_id(server_peer_id, "scatter_host_bytes_request")
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func scatter_host_bytes_request() -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if _scatter_pending.is_empty():
+		return
+	var descriptor: Dictionary = _scatter_pending["descriptor"]
+	var hit := ScatterLock.cache_read(
+		int(descriptor.get("file_id", 0)),
+		str(descriptor.get("content_sha256", "")))
+	if bool(hit.get("ok", false)):
+		var text := FileAccess.get_file_as_string(
+			ScatterLock.cache_path(
+				int(descriptor.get("file_id", 0)),
+				str(descriptor.get("content_sha256", ""))))
+		rpc_id(sender, "scatter_host_bytes", text)
+	else:
+		rpc_id(sender, "scatter_host_bytes_missing")
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func scatter_host_bytes(text: String) -> void:
+	if _scatter_local.is_empty() \
+			or str(_scatter_local.get("phase", "")) != "host_wait":
+		return
+	var descriptor: Dictionary = _scatter_local["descriptor"]
+	var verdict := ScatterLock.verify_download(text,
+		str(descriptor.get("content_sha256", "")))
+	if bool(verdict.get("ok", false)):
+		ScatterLock.cache_write(
+			int(descriptor.get("file_id", 0)),
+			str(descriptor.get("content_sha256", "")), text)
+		_scatter_report_ready()
+	elif bool(verdict.get("mismatch", false)) \
+			or bool(_scatter_local.get("saw_mismatch", false)):
+		_scatter_report_fallback("hash_mismatch")
+	else:
+		_scatter_report_fallback("host_bytes_invalid")
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func scatter_host_bytes_missing() -> void:
+	if _scatter_local.is_empty() \
+			or str(_scatter_local.get("phase", "")) != "host_wait":
+		return
+	if bool(_scatter_local.get("saw_mismatch", false)):
+		_scatter_report_fallback("hash_mismatch")
+	else:
+		_scatter_report_fallback("host_lacks")
+
+
+# --- Disconnects + timeouts ---
+
+## Server: a departed peer leaves the barrier (the Warlord
+## ack-guard precedent) — the barrier re-evaluates without
+## them, and completes when only ready peers remain.
+func scatter_on_peer_disconnected(id: int) -> void:
+	if _scatter_pending.is_empty():
+		return
+	var expected: Array = _scatter_pending["expected"]
+	if not expected.has(id):
+		return
+	expected.erase(id)
+	(_scatter_pending["states"] as Dictionary).erase(id)
+	(_scatter_pending["ready"] as Dictionary).erase(id)
+	if expected.is_empty():
+		print("[Scatter] Every peer left the pending entry "
+			+ "for %s — clearing it." % str(
+				_scatter_pending["key"]))
+		_scatter_pending = {}
+		return
+	_scatter_broadcast_states()
+	_scatter_barrier_check()
+
+
+## The machine's clocks. The server's barrier timeout is
+## checked FIRST (its finalize closes the local leg, so a
+## stale local fetch clock can never pre-empt the spoken
+## timeout outcome).
+func _scatter_tick(now_msec: int) -> void:
+	if multiplayer.is_server() and not _scatter_pending.is_empty():
+		if now_msec - int(_scatter_pending["started_msec"]) \
+				>= SCATTER_PENDING_TIMEOUT_MSEC:
+			_scatter_server_finalize_generated(
+				str(_scatter_pending["key"]),
+				int(_scatter_pending["floor_idx"]),
+				bool(_scatter_pending["entry"]), "timeout",
+				ScatterLock.OUTCOME_FALLBACK)
+			return
+	if _scatter_local.is_empty():
+		return
+	if str(_scatter_local.get("phase", "")) == "fetching" \
+			and now_msec - int(_scatter_local.get(
+				"fetch_started_msec", now_msec)) \
+				>= SCATTER_FETCH_TIMEOUT_MSEC:
+		_scatter_request_host_bytes("The download timed out — "
+			+ "asking the host for the level…")
+
+
+# --- The ledger write/sync + the load_floor stash ---
+
+## Server: write (or outcome-update) a ledger entry, sync it
+## on the sync_floor_cleared server-origin pattern, and stamp
+## the Act 2 clock so the run file carries it.
+func _scatter_write_ledger(key: String, entry: Dictionary) -> void:
+	if not multiplayer.is_server():
+		return
+	Dungeon.scatter_ledger[key] = entry.duplicate(true)
+	rpc("sync_scatter_ledger", key, entry)
+	Dungeon.save_act2_clock()
+
+
+func _scatter_write_outcome(key: String, outcome: String) -> void:
+	if not multiplayer.is_server():
+		return
+	var entry: Dictionary = ScatterLock.locked_entry(
+		Dungeon.scatter_ledger, key)
+	if entry.is_empty():
+		return
+	if str(entry.get("outcome", "")) == outcome:
+		return
+	entry["outcome"] = outcome
+	_scatter_write_ledger(key, entry)
+
+
+@rpc("any_peer", "call_local")
+func sync_scatter_ledger(key: String, entry: Dictionary) -> void:
+	# Server-origin only (the sync_floor_cleared discipline).
+	if multiplayer.get_remote_sender_id() not in [0, 1]:
+		return
+	if int(entry.get("file_id", 0)) <= 0:
+		return
+	Dungeon.scatter_ledger[key] = entry.duplicate(true)
+
+
+## load_floor's stash (called from the handler itself): a
+## fetched lock stages its designed payload from the verified
+## cache, so every transfer into the building — street entry,
+## stairs, the cab, a continue — builds the designed floor
+## through the P1 seam. Any other outcome stages nothing.
+func _scatter_stash_for_floor(building_key: String) -> void:
+	var entry: Dictionary = ScatterLock.locked_entry(
+		Dungeon.scatter_ledger, building_key)
+	if entry.is_empty():
+		return
+	if str(entry.get("outcome", "")) != ScatterLock.OUTCOME_FETCHED:
+		return
+	var hit := ScatterLock.cache_read(
+		int(entry.get("file_id", 0)),
+		str(entry.get("content_sha256", "")))
+	if bool(hit.get("ok", false)):
+		DesignedLevel.set_pending(hit["data"])
+	else:
+		push_warning("[Scatter] Fetched lock for %s but the "
+			% building_key + "verified cache copy is gone — "
+			+ "the generated floor builds instead.")
 
 
 ## Issue #205: the party transfer OUT of a building, back to
@@ -2027,6 +2729,9 @@ func _on_peer_disconnected(id: int) -> void:
 		# Issue #312 P2: a departure can complete or clear an
 		# open ASCEND vote (departed-voter cleanup).
 		ascend_on_peer_disconnected(id)
+		# Issue #313 P5: a departure mid-pending re-evaluates
+		# the scatter barrier without the departed peer.
+		scatter_on_peer_disconnected(id)
 		for n in get_tree().get_nodes_in_group("fishing_director"):
 			if n.has_method("force_end_peer"):
 				n.call("force_end_peer", id)
@@ -2569,9 +3274,30 @@ func start_continued_run() -> void:
 		# so unrestored statics wrote a hollow record over the
 		# file's real one (and record_for missed the anchor).
 		# Restored first, the stamp is value-preserving.
+		var ckey := str(a2.get("floor_key", ""))
+		var cfloor := int(a2.get("floor_index", 0))
+		# Issue #313 P5: a run saved inside a SCATTERED
+		# building (the restored record carries a ledger entry
+		# for it) resumes through the pending-entry machine —
+		# the same descriptor/cache/host-fallback handling as
+		# a street entry (spec section 6.2, late join/continue).
+		# The restore runs with the scene change deferred: the
+		# machine's final entry drives load_floor, which owns
+		# the transfer from here.
+		var cledger: Dictionary = a2.get("scatter_ledger", {})
+		if cledger.has(ckey):
+			_continue_load_level(true)
+			var centry: Dictionary = cledger[ckey]
+			if str(centry.get("outcome", "")) == "tombstoned":
+				_scatter_server_finalize_generated(ckey, cfloor,
+					false, "tombstoned", "")
+			else:
+				_scatter_server_resolve(
+					multiplayer.get_unique_id(), ckey, cfloor,
+					false)
+			return
 		_continue_load_level()
-		rpc("load_floor", str(a2.get("floor_key", "")),
-			int(a2.get("floor_index", 0)), false)
+		rpc("load_floor", ckey, cfloor, false)
 		return
 	# Jesse 2026-10-11: station saves resume AT the station.
 	if bool(run.get("at_station", false)):
@@ -2611,7 +3337,10 @@ static func host_continue_plan(run: Dictionary, chosen_class: String,
 
 
 ## Load the saved level for a continued multiplayer run.
-func _continue_load_level() -> void:
+## defer_scene_change (issue #313 P5): restore everything but
+## leave the scene where it is — the scatter pending-entry
+## machine's final entry drives the transfer instead.
+func _continue_load_level(defer_scene_change: bool = false) -> void:
 	var run := _continued_run
 	_continued_run = {}
 	# Find the host's roster entry for their saved state — behind a
@@ -2644,6 +3373,8 @@ func _continue_load_level() -> void:
 	# Issue #201: in the run's vehicle (axis restored just above).
 	# Issue #204: an Act 2 run resumes in the world scene, at
 	# its last transition point — never mid-street.
+	if defer_scene_change:
+		return
 	if Dungeon.act2_context == "world":
 		get_tree().change_scene_to_file(Dungeon.WORLD_SCENE)
 	elif bool(run.get("at_station", false)):

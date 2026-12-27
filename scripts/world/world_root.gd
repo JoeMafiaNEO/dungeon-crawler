@@ -392,6 +392,10 @@ func _begin() -> void:
 	if _started:
 		return
 	_started = true
+	# Issue #313 P5 (spec section 6.1): world entry is the
+	# scatter-relevant moment — refresh the pool manifest if
+	# stale (manifest-only; no designated floor, no fetch).
+	NetworkManager.scatter_world_entered()
 	_pull_t = -1.0 # Issue #309: the pull landed; stop retrying.
 	_presence_t = 0.0
 	CrashLog.begin_op("world entry")

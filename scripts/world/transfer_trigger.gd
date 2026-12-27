@@ -52,7 +52,12 @@ func activate(_player: Node) -> void:
 		return
 	if Dungeon.floor_active():
 		return # the party is already inside a building
-	NetworkManager.rpc("load_floor", building_key, 0, true)
+	# Issue #313 P5: the door asks the scatter pending-entry
+	# machine for the entry — a scattered building opens the
+	# pending entry (designation, descriptor, the fetch
+	# barrier); anything else resolves to today's immediate
+	# load_floor broadcast inside the machine.
+	NetworkManager.scatter_door_entry(building_key)
 
 
 func _header_text() -> String:
@@ -92,6 +97,17 @@ func _toggle_panel() -> void:
 	title.text = _header_text()
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	box.add_child(title)
+	# Issue #313 P5 (spec section 6.5): a designated building's
+	# panel carries the designed credit BEFORE entry — the
+	# ledger's manifest snapshot, via the shared composer.
+	var sentry: Dictionary = ScatterLock.locked_entry(
+		Dungeon.scatter_ledger, building_key)
+	if not sentry.is_empty():
+		var credit := Label.new()
+		credit.text = ScatterLock.credit_panel_line(sentry)
+		credit.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		credit.add_theme_font_size_override("font_size", 13)
+		box.add_child(credit)
 	_rows_box = VBoxContainer.new()
 	_rows_box.add_theme_constant_override("separation", 2)
 	box.add_child(_rows_box)
