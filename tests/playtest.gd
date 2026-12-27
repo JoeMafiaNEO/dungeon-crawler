@@ -385,6 +385,7 @@ func _run() -> void:
 	_test_level_pool_claims_313p4b()
 	_test_level_pool_finding_b_313fb()
 	_test_level_publisher_claim_tags_313pct()
+	_test_transfer_reentry_guard_272th()
 	_print_results()
 	quit()
 
@@ -56487,3 +56488,223 @@ func _test_level_publisher_claim_tags_313pct() -> void:
 	root.remove_child(pub)
 	pub.queue_free()
 	print("[Playtest] Level publisher claim tags (313 PCT) done.")
+
+
+func _test_transfer_reentry_guard_272th() -> void:
+	print("[Playtest] Transfer re-entry guard (issue #272 TH)...")
+	var nm: Node = root.get_node("NetworkManager")
+	# Dungeon / Station are static-state classes, not
+	# autoloads — the suite's established access is the
+	# loaded script resource (runtime load, after the
+	# autoloads register; no startup-chain reference).
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var StationScript = load("res://scripts/station/station.gd")
+	# The -s harness venue (the standing lesson): handlers
+	# that capture per-peer state read get_tree()
+	# .current_scene; a plain holder stands in for the live
+	# scene (its Player lookup misses, so capture skips).
+	var prev_scene: Node = current_scene
+	var holder := Node3D.new()
+	root.add_child(holder)
+	current_scene = holder
+	# Save every static the family handlers stamp.
+	var sv_floor_key: String = DungeonScript.floor_key
+	var sv_floor_index: int = DungeonScript.floor_index
+	var sv_context: String = DungeonScript.act2_context
+	var sv_spawn_at: String = DungeonScript.act2_spawn_at
+	var sv_transition: Dictionary = \
+		DungeonScript.act2_last_transition.duplicate(true)
+	var sv_anchor_b: String = DungeonScript.act2_anchor_building
+	var sv_anchor_d: Vector3 = DungeonScript.act2_anchor_doorstep
+	var sv_saved: Dictionary = \
+		DungeonScript.saved_player_state.duplicate(true)
+	var sv_class: String = DungeonScript.act2_local_class
+	var sv_station_level: int = StationScript.next_level_number
+	# The guard's test seam (present only on the fixed
+	# tree): executions record what the deferred executor
+	# would load, so the section counts real executions
+	# without swapping the harness's scene. Every read of
+	# the new surface is guarded — on the un-fixed tree the
+	# behavioral asserts below carry the red.
+	var executions: Array = []
+	var have_guard: bool = nm.get("_transfer_execute_hook") != null
+	if have_guard:
+		nm.set("_transfer_execute_hook",
+			func(p: String) -> void: executions.append(p))
+	# Venue hygiene: an earlier section can leave the
+	# latch claimed (its transfer's scene never arrives
+	# inside the harness — in game the arrival releases
+	# it, and the failsafe bounds a lost one). The guard
+	# is transient state: start from home, the same
+	# discipline the statics above get per leg. The
+	# cleanup below leaves it home again.
+	if have_guard:
+		nm.set("_transfer_in_flight", false)
+		nm.set("_transfer_claimed_by", "")
+		nm.set("_transfer_pending_path", "")
+		nm.set("_transfer_last_ignored", "")
+		nm.set("_transfer_claim_msec", 0)
+	# Leg A: load_floor fired twice back-to-back — the
+	# Dec 26 double-click shape, driven at the handler
+	# itself. Exactly one transfer may execute; the second
+	# invocation is ignored BEFORE its capture/stamp/save
+	# work, so the first call's stamps stand.
+	DungeonScript.floor_key = ""
+	DungeonScript.floor_index = 0
+	DungeonScript.act2_context = "world"
+	nm.call("load_floor", "9999,9999", 0, false)
+	nm.call("load_floor", "8888,8888", 1, false)
+	_assert(DungeonScript.floor_key == "9999,9999",
+		"272TH: the second load_floor never stamps (first key stands)")
+	_assert(DungeonScript.floor_index == 0,
+		"272TH: the second load_floor never stamps (first floor stands)")
+	_assert(str(nm.get("_transfer_last_ignored")) == "load_floor",
+		"272TH: the guard records the ignored call by name")
+	_assert(str(nm.get("_transfer_claimed_by")) == "load_floor",
+		"272TH: the latch is held by the first load_floor")
+	_assert(nm.get("_transfer_in_flight") == true,
+		"272TH: the latch is in flight after the pair")
+	_assert(str(nm.get("_transfer_pending_path"))
+			== "res://scenes/dungeon/dungeon.tscn",
+		"272TH: the queued destination is the first call's dungeon")
+	if nm.has_method("_run_scene_transfer"):
+		nm.call("_run_scene_transfer")
+	_assert(executions == ["res://scenes/dungeon/dungeon.tscn"],
+		"272TH: exactly one transfer executes for the pair (got %s)"
+			% str(executions))
+	# Arrival releases the latch; a later legitimate
+	# transfer succeeds.
+	if nm.has_method("_on_tree_scene_changed"):
+		nm.call("_on_tree_scene_changed")
+	_assert(nm.get("_transfer_in_flight") != true,
+		"272TH: arrival releases the latch")
+	nm.call("load_floor", "7777,7777", 2, false)
+	_assert(DungeonScript.floor_key == "7777,7777",
+		"272TH: a later legitimate transfer runs after release")
+	if nm.has_method("_run_scene_transfer"):
+		nm.call("_run_scene_transfer")
+	_assert(executions.size() == 2,
+		"272TH: the later transfer executes (2 total)")
+	if nm.has_method("_on_tree_scene_changed"):
+		nm.call("_on_tree_scene_changed")
+	# Leg B: the exit pair, reverse order — while
+	# load_world_from_floor holds the latch, a load_floor
+	# re-entry is turned away and the exit's stamps stand.
+	DungeonScript.floor_key = "9999,9999"
+	DungeonScript.act2_context = "building"
+	nm.call("load_world_from_floor")
+	nm.call("load_floor", "6666,6666", 0, false)
+	_assert(DungeonScript.floor_key == "",
+		"272TH: load_floor cannot reopen a floor while the exit is in flight")
+	_assert(DungeonScript.act2_context == "world",
+		"272TH: the exit's stamps stand against the ignored entry")
+	_assert(str(nm.get("_transfer_claimed_by"))
+			== "load_world_from_floor",
+		"272TH: the latch is held by load_world_from_floor")
+	_assert(str(nm.get("_transfer_last_ignored")) == "load_floor",
+		"272TH: the ignored re-entry is the load_floor")
+	_assert(str(nm.get("_transfer_pending_path"))
+			== "res://scenes/world/world.tscn",
+		"272TH: the queued destination is the world scene")
+	if nm.has_method("_run_scene_transfer"):
+		nm.call("_run_scene_transfer")
+	_assert(executions.size() == 3
+			and str(executions[2]) == "res://scenes/world/world.tscn",
+		"272TH: the exit executes exactly once")
+	if nm.has_method("_on_tree_scene_changed"):
+		nm.call("_on_tree_scene_changed")
+	# Leg C: cross-family — load_world arriving while a
+	# floor transfer holds the latch is ignored too (the
+	# latch is family-wide, not per-handler).
+	nm.call("load_floor", "9999,9999", 0, false)
+	nm.call("load_world")
+	_assert(str(nm.get("_transfer_last_ignored")) == "load_world",
+		"272TH: the latch is family-wide — load_world is ignored during a floor transfer")
+	_assert(str(nm.get("_transfer_pending_path"))
+			== "res://scenes/dungeon/dungeon.tscn",
+		"272TH: the first transfer's destination still stands")
+	if nm.has_method("_run_scene_transfer"):
+		nm.call("_run_scene_transfer")
+	_assert(executions.size() == 4,
+		"272TH: the cross-family pair executes exactly one transfer")
+	if nm.has_method("_on_tree_scene_changed"):
+		nm.call("_on_tree_scene_changed")
+	# Leg D: the failsafe — a claimed transfer whose scene
+	# never arrives releases past its bound, driven
+	# directly (no real seconds slept). load_station is
+	# the claiming call; its stamp lands, its scene never
+	# executes.
+	nm.call("load_station", 3)
+	_assert(nm.get("_transfer_in_flight") == true,
+		"272TH: load_station claims the latch")
+	_assert(StationScript.next_level_number == 3,
+		"272TH: load_station's stamp lands on the claiming call")
+	_assert(str(nm.get("_transfer_pending_path"))
+			== "res://scenes/station/elevator_cab.tscn",
+		"272TH: the station destination is queued")
+	var bound: int = 0
+	var cmap: Dictionary = nm.get_script() \
+		.get_script_constant_map()
+	if cmap.has("TRANSFER_FAILSAFE_MSEC"):
+		bound = int(cmap["TRANSFER_FAILSAFE_MSEC"])
+	_assert(bound > 0,
+		"272TH: the failsafe bound is a named constant")
+	var claim_raw: Variant = nm.get("_transfer_claim_msec")
+	var claim_msec: int = int(claim_raw) if claim_raw != null else 0
+	if nm.has_method("_update_transfer_failsafe"):
+		nm.call("_update_transfer_failsafe",
+			claim_msec + bound - 1)
+	_assert(nm.get("_transfer_in_flight") == true,
+		"272TH: the failsafe does not release before its bound")
+	if nm.has_method("_update_transfer_failsafe"):
+		nm.call("_update_transfer_failsafe",
+			claim_msec + bound + 1)
+	_assert(nm.get("_transfer_in_flight") != true,
+		"272TH: the failsafe releases a transfer that never arrives")
+	_assert(executions.size() == 4,
+		"272TH: the wedged transfer never executed a scene change")
+	# Leg E: source pins — every family handler enters
+	# through the guard, queues its change deferred, and
+	# performs no direct scene change; the release is
+	# wired to SceneTree.scene_changed.
+	var nsrc := FileAccess.get_file_as_string(
+		"res://scripts/autoload/network_manager.gd")
+	for fname in ["load_warlord_match", "load_dungeon",
+			"load_world", "load_floor", "load_world_from_floor",
+			"load_station", "train_board_granted",
+			"client_ascend_execute"]:
+		var body := _bughunt_body(nsrc, fname)
+		_assert(not body.contains("change_scene_to_file"),
+			"272TH: %s performs no direct scene change" % fname)
+		_assert(body.contains("_begin_transfer")
+				or body.contains("_transfer_blocked"),
+			"272TH: %s enters through the re-entry guard" % fname)
+		_assert(body.contains("_queue_scene_transfer"),
+			"272TH: %s queues its scene change deferred" % fname)
+	_assert(nsrc.contains("scene_changed.connect"),
+		"272TH: the guard's release is wired to SceneTree.scene_changed")
+	# Cleanup: disarm the seam first (a late deferred
+	# flush at exit can then never reach a real scene
+	# change — and the release emptied the pending path,
+	# so the flush is a no-op regardless), force the
+	# guard home, and restore every stamped static.
+	if have_guard:
+		nm.set("_transfer_execute_hook", Callable())
+		nm.set("_transfer_in_flight", false)
+		nm.set("_transfer_claimed_by", "")
+		nm.set("_transfer_pending_path", "")
+		nm.set("_transfer_last_ignored", "")
+	DungeonScript.floor_key = sv_floor_key
+	DungeonScript.floor_index = sv_floor_index
+	DungeonScript.act2_context = sv_context
+	DungeonScript.act2_spawn_at = sv_spawn_at
+	DungeonScript.act2_last_transition = sv_transition
+	DungeonScript.act2_anchor_building = sv_anchor_b
+	DungeonScript.act2_anchor_doorstep = sv_anchor_d
+	DungeonScript.saved_player_state = sv_saved
+	DungeonScript.act2_local_class = sv_class
+	StationScript.next_level_number = sv_station_level
+	current_scene = prev_scene
+	root.remove_child(holder)
+	holder.free()
+	print("[Playtest] Transfer re-entry guard (272 TH) done.")

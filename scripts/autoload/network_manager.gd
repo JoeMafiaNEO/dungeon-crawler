@@ -415,6 +415,10 @@ func _ready() -> void:
 	# guest whose host vanished got no signal at all (the Oct 14 log
 	# contained zero disconnect-handling lines).
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
+	# Issue #272 (transfer hardening): the re-entry guard
+	# releases on scene arrival, whichever transfer queued
+	# it (see the guard block at the transfer family below).
+	get_tree().scene_changed.connect(_on_tree_scene_changed)
 	if transport == Transport.LAN:
 		# LAN mode: bypass Steam lobby signals.
 		return
@@ -444,6 +448,11 @@ func _process(delta: float) -> void:
 				_note_session_lost()
 	else:
 		_session_poll_t = 0.0
+	# Issue #272: the transfer guard's bounded failsafe —
+	# a claimed transfer that never lands must not wedge
+	# the family (see TRANSFER_FAILSAFE_MSEC).
+	if _transfer_in_flight:
+		_update_transfer_failsafe(Time.get_ticks_msec())
 	# Issue #244 T3: the train's arrival beat is the
 	# server's, whichever scene the server's player is in.
 	_train_tick()
@@ -910,17 +919,165 @@ func _validate_warlord_map(map_json: String, map_hash: String) -> Dictionary:
 	return {"ok": true, "map": map_data, "error": ""}
 
 
+# --- Issue #272 (transfer hardening): the scene-transfer
+# re-entry guard ---------------------------------------------
+# Two host CTDs (Dec 12 exit-to-street; Dec 26 elevator —
+# "I may have double clicked the elevator button") share
+# one shape: a transfer RPC handler ran TWICE in quick
+# succession — capture, stamps, server saves and the scene
+# change all executed twice, because nothing latched the
+# first swap. The guard is ONE latch for the whole
+# NetworkManager transfer family (load_warlord_match,
+# load_dungeon, load_world, load_floor,
+# load_world_from_floor, load_station, train_board_granted,
+# client_ascend_execute): the first invocation claims it;
+# any further family invocation while it is held is ignored
+# BEFORE any capture/stamp/save work, with a named log
+# line — never silently. The scene change itself is
+# deferred (the standing callback rule) through
+# _run_scene_transfer. The latch releases when the new
+# scene arrives (SceneTree.scene_changed); a bounded
+# failsafe force-releases it if no arrival ever comes, so
+# a failed or aborted load cannot wedge transfers. The
+# latch is per-peer local state: every peer guards its
+# own swap (host double-click and client shapes alike),
+# and it is claimed by the handler's own run — in
+# solo/offline the caller IS the server instance, so the
+# claim sits inside the handler, never before the rpc.
+# Local menu flows (play_solo / play_daily / continue_run /
+# _continue_load_level) are NOT family members: they are
+# not RPC handlers, and start_continued_run deliberately
+# pairs a local load with an rpc broadcast of the family
+# handlers — latching the local side would fight the
+# family's own claim. (The pairing still collapses to one
+# engine swap: a direct change_scene_to_file and the
+# deferred executor's call land in the same pending
+# change, verified at the bench for this twin.)
+
+## How long a claimed transfer may stay unlanded before
+## the failsafe releases the latch. Generous against real
+## load times (a heavy floor builds in seconds); the bound
+## exists only so a lost load cannot wedge the family.
+const TRANSFER_FAILSAFE_MSEC := 30000
+
+var _transfer_in_flight := false
+## The handler that claimed the latch (for the log lines).
+var _transfer_claimed_by := ""
+## The destination the claimed transfer queued.
+var _transfer_pending_path := ""
+var _transfer_claim_msec := 0
+## The most recent family invocation the guard ignored
+## ("" = none yet). The guard's own record; the suite
+## reads it to prove which call was turned away.
+var _transfer_last_ignored := ""
+## Test seam (the _ascend_execute_hook pattern): when
+## set, the deferred executor routes through the hook
+## instead of change_scene_to_file, so the suite can
+## count executions without swapping the harness's scene.
+var _transfer_execute_hook := Callable()
+
+
+## Entry check for every family handler: true when this
+## invocation must be ignored (a transfer is already in
+## flight). The ignored call is logged by name — a double
+## click is a benign event, but it is never silent.
+func _transfer_blocked(handler: String) -> bool:
+	if not _transfer_in_flight:
+		return false
+	_transfer_last_ignored = handler
+	push_warning("[Net] Transfer already in flight (%s -> %s) — ignoring %s (re-entry guard)" % [
+		_transfer_claimed_by, _transfer_pending_path, handler])
+	return true
+
+
+## Claim the latch at a handler's commit point: the first
+## statement after which a scene transfer is inevitable —
+## past every refusal path, so a refused load never holds
+## the latch. Handlers without refusal paths check +
+## claim together via _begin_transfer.
+func _claim_transfer(handler: String, path: String) -> void:
+	_transfer_in_flight = true
+	_transfer_claimed_by = handler
+	_transfer_pending_path = path
+	_transfer_claim_msec = Time.get_ticks_msec()
+
+
+## Check + claim in one call, for handlers whose transfer
+## is unconditional once entered. Returns false when the
+## invocation was ignored (the caller returns at once,
+## before any capture/stamp/save work).
+func _begin_transfer(handler: String, path: String) -> bool:
+	if _transfer_blocked(handler):
+		return false
+	_claim_transfer(handler, path)
+	return true
+
+
+## Queue the claimed transfer's scene change, deferred
+## (the standing callback rule: no change_scene_to_file
+## from inside an RPC handler).
+func _queue_scene_transfer() -> void:
+	call_deferred("_run_scene_transfer")
+
+
+## The deferred executor: performs the claimed transfer's
+## scene change, once.
+func _run_scene_transfer() -> void:
+	var path := _transfer_pending_path
+	if path == "":
+		return
+	if _transfer_execute_hook.is_valid():
+		_transfer_execute_hook.call(path)
+		return
+	get_tree().change_scene_to_file(path)
+
+
+## SceneTree.scene_changed: the new scene has arrived —
+## the transfer is complete, release the latch.
+func _on_tree_scene_changed() -> void:
+	if _transfer_in_flight:
+		_release_transfer()
+
+
+func _release_transfer() -> void:
+	_transfer_in_flight = false
+	_transfer_claimed_by = ""
+	_transfer_pending_path = ""
+
+
+## The bounded failsafe, ticked from _process: a claimed
+## transfer whose scene never arrives (the deferred
+## change errored, the load aborted) force-releases past
+## the bound, with its own log line. A deferred
+## change_scene_to_file failure returns an Error the
+## deferred call cannot surface back to the handler —
+## this bound is what covers it.
+func _update_transfer_failsafe(now_msec: int) -> void:
+	if not _transfer_in_flight:
+		return
+	if now_msec - _transfer_claim_msec \
+			>= TRANSFER_FAILSAFE_MSEC:
+		push_warning("[Net] Transfer guard failsafe: %s -> %s never arrived within %d ms — releasing the latch" % [
+			_transfer_claimed_by, _transfer_pending_path,
+			TRANSFER_FAILSAFE_MSEC])
+		_release_transfer()
+
+
 ## Host broadcasts the match load with the map + its hash; every
 ## peer validates before changing scene. ANY failure refuses LOUDLY
 ## (the baked_version_mismatch pattern) and the peer never loads
 ## an unverifiable map.
 @rpc("any_peer", "call_local")
 func load_warlord_match(map_json: String, map_hash: String, faction_count: int, ai_fill: bool, slots_serialized: String = "") -> void:
+	if _transfer_blocked("load_warlord_match"):
+		return
 	var res := _validate_warlord_map(map_json, map_hash)
 	if not bool(res.get("ok", false)):
 		push_error("[Net] %s" % str(res.get("error", "?")))
 		warlord_map_rejected.emit(str(res.get("error", "?")))
 		return
+	_claim_transfer("load_warlord_match",
+		"res://scenes/rts/warlord_match.tscn")
 	warlord_map_json = map_json
 	warlord_map_hash = map_hash
 	warlord_map = res["map"]
@@ -933,7 +1090,7 @@ func load_warlord_match(map_json: String, map_hash: String, faction_count: int, 
 		warlord_faction_count = faction_count
 		warlord_ai_fill = ai_fill
 	active_run_mode = "warlord"
-	get_tree().change_scene_to_file("res://scenes/rts/warlord_match.tscn")
+	_queue_scene_transfer()
 
 
 ## Host -> one joining client: the picked map's canonical JSON +
@@ -964,6 +1121,8 @@ func warlord_map_ack() -> void:
 
 @rpc("any_peer", "call_local")
 func load_dungeon(theme_id: String, level_seed: int, level_number: int, baked_hash: String = "", act1_step_next: int = -2) -> void:
+	if _transfer_blocked("load_dungeon"):
+		return
 	# Issue #138 Phase 2: MP content-hash handshake (spec section 8).
 	# A peer whose shipped baked scene differs from the host's (or
 	# who ships none) refuses the load LOUDLY instead of desyncing
@@ -975,6 +1134,8 @@ func load_dungeon(theme_id: String, level_seed: int, level_number: int, baked_ha
 			push_error("[Net] %s host=%s local=%s" % [msg, baked_hash, mine])
 			baked_version_mismatch.emit(msg)
 			return
+	_claim_transfer("load_dungeon",
+		"res://scenes/dungeon/dungeon.tscn")
 	Dungeon.saved_player_state = {}
 	Dungeon.next_theme_id = theme_id
 	Dungeon.next_seed = level_seed
@@ -987,7 +1148,7 @@ func load_dungeon(theme_id: String, level_seed: int, level_number: int, baked_ha
 		Dungeon.act1_step = act1_step_next
 	else:
 		Dungeon.act1_step = Dungeon.derive_act1_step(theme_id, level_number)
-	get_tree().change_scene_to_file("res://scenes/dungeon/dungeon.tscn")
+	_queue_scene_transfer()
 
 
 ## Jesse 2026-10-11: clients load the station for continued station saves.
@@ -997,7 +1158,9 @@ func load_dungeon(theme_id: String, level_seed: int, level_number: int, baked_ha
 ## continued Act 2 run.
 @rpc("any_peer", "call_local")
 func load_world() -> void:
-	get_tree().change_scene_to_file(Dungeon.WORLD_SCENE)
+	if not _begin_transfer("load_world", Dungeon.WORLD_SCENE):
+		return
+	_queue_scene_transfer()
 
 
 ## This peer's own progression state, captured from whichever
@@ -1027,6 +1190,9 @@ func _capture_own_state() -> void:
 @rpc("any_peer", "call_local")
 func load_floor(building_key: String, floor_idx: int,
 		entry: bool = false) -> void:
+	if not _begin_transfer("load_floor",
+			"res://scenes/dungeon/dungeon.tscn"):
+		return
 	_capture_own_state()
 	Dungeon.floor_key = building_key
 	Dungeon.floor_index = floor_idx
@@ -1056,14 +1222,16 @@ func load_floor(building_key: String, floor_idx: int,
 			# Issue #291: a fresh visit starts with no boss
 			# clock (the attempt lifecycle).
 			Dungeon.boss_timer_clear()
-	get_tree().change_scene_to_file(
-		"res://scenes/dungeon/dungeon.tscn")
+	_queue_scene_transfer()
 
 
 ## Issue #205: the party transfer OUT of a building, back to
 ## the street at the anchor building's doorstep.
 @rpc("any_peer", "call_local")
 func load_world_from_floor() -> void:
+	if not _begin_transfer("load_world_from_floor",
+			Dungeon.WORLD_SCENE):
+		return
 	_capture_own_state()
 	Dungeon.floor_key = ""
 	Dungeon.floor_index = 0
@@ -1076,14 +1244,16 @@ func load_world_from_floor() -> void:
 		Dungeon.attempt_clear()
 		# Issue #291: the boss clock abandons with it.
 		Dungeon.boss_timer_clear()
-	get_tree().change_scene_to_file(Dungeon.WORLD_SCENE)
+	_queue_scene_transfer()
 
 
 @rpc("any_peer", "call_local")
 func load_station(level_number: int) -> void:
+	if not _begin_transfer("load_station",
+			"res://scenes/station/elevator_cab.tscn"):
+		return
 	Station.next_level_number = level_number
-	get_tree().change_scene_to_file(
-		"res://scenes/station/elevator_cab.tscn")
+	_queue_scene_transfer()
 
 
 # --- Issue #244 Phase T3: the Act 2 train ----------------
@@ -1283,12 +1453,14 @@ func train_board_granted(classes: Dictionary,
 	var sender := multiplayer.get_remote_sender_id()
 	if sender != 0 and sender != NetworkManager.server_peer_id:
 		return
+	if not _begin_transfer("train_board_granted", TRAIN_SCENE):
+		return
 	TrainInterior.passenger_classes = classes
 	TrainInterior.passenger_steam_ids = steams
 	TrainInterior.ride_theme_id = "village"
 	TrainInterior.doors_locked = false
 	TrainInterior.world_ride = true
-	get_tree().call_deferred("change_scene_to_file", TRAIN_SCENE)
+	_queue_scene_transfer()
 
 
 ## Departure (F6): the course confirmation, validated on
@@ -2203,16 +2375,19 @@ func client_ascend_execute() -> void:
 	if _ascend_execute_hook.is_valid():
 		_ascend_execute_hook.call()
 		return
+	if _transfer_blocked("client_ascend_execute"):
+		return
 	var res: Dictionary = SaveManager.ascend_execute(
 		active_run_mode, active_run_slot)
 	if not bool(res.get("ok", false)):
 		ascend_refusal_spoken.emit(str(res.get("reason",
 			"ASCEND is not available here.")))
 		return
+	_claim_transfer("client_ascend_execute",
+		"res://scenes/dungeon/dungeon.tscn")
 	ascend_execution_done.emit()
 	ascend_reset_statics()
-	get_tree().change_scene_to_file(
-		"res://scenes/dungeon/dungeon.tscn")
+	_queue_scene_transfer()
 func play_daily() -> void:
 	leave_lobby()
 	is_host = true
