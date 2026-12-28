@@ -1493,6 +1493,27 @@ func _scatter_server_resolve(peer: int, key: String,
 			_scatter_server_finalize_generated(key, floor_idx,
 				entry_flag, "tombstoned", "")
 			return
+		# Issue #313 P6 (§9.9 cache policy, the spec's
+		# recommendation implemented as the design default):
+		# a MANIFEST tombstone kills the lock at entry. The
+		# pinned pool's tombstone list is consulted BEFORE
+		# the pending entry opens, so a cached copy of a
+		# tombstoned level stops being served — the lock
+		# dies here, to the spoken fallback, never to a
+		# silent reshuffle, and the death is recorded on
+		# the lock. (A fetch-time hash mismatch is a
+		# different signal and keeps its own
+		# tombstone-for-this-lock outcome in the barrier.)
+		var lock_fid := int(existing.get("file_id", 0))
+		var pclient := scatter_pool_client()
+		var tombs: Array = pclient.call("tombstones")
+		for t in tombs:
+			if t is Dictionary and int(t.get("file_id", 0)) \
+					== lock_fid:
+				_scatter_server_finalize_generated(key,
+					floor_idx, entry_flag, "tombstoned",
+					ScatterLock.OUTCOME_TOMBSTONED)
+				return
 		_scatter_server_open(peer, key, floor_idx, entry_flag,
 			ScatterLock.descriptor_for(existing))
 		return

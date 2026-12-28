@@ -79,6 +79,35 @@ const MANIFEST_FILENAME := "manifest.json"
 ## cache does not refetch" checkable on proven surface.
 const TITLE_PREFIX := "HinterGald Level Pool (manifest v"
 
+## The tombstone reason classes (§7): the three ways an
+## entry dies — it fails re-validation, it is banned/deleted
+## on the Workshop, or its author asks for its removal.
+## validate_manifest accepts any non-empty reason_class
+## string (a manifest carrying a class this build does not
+## know still validates — the class is a label, not a gate),
+## but the MARKING side (PoolHarvest.record_mark, P6) only
+## ever writes one of these three, so every tombstone the
+## pipeline itself produces carries a §7 class.
+const TOMBSTONE_REASON_REVALIDATION := "revalidation"
+const TOMBSTONE_REASON_BANNED := "banned"
+const TOMBSTONE_REASON_AUTHOR_REQUEST := "author request"
+const TOMBSTONE_REASONS := [TOMBSTONE_REASON_REVALIDATION,
+	TOMBSTONE_REASON_BANNED, TOMBSTONE_REASON_AUTHOR_REQUEST]
+
+
+## Whether a string is one of the §7 tombstone reason
+## classes — the marking flow's gate (the format itself
+## stays permissive; see the constants above).
+static func is_tombstone_reason(s: String) -> bool:
+	return s in TOMBSTONE_REASONS
+
+
+## One tombstone record for the manifest's tombstones[]
+## ({file_id, reason_class}, §7).
+static func make_tombstone(file_id: int,
+		reason_class: String) -> Dictionary:
+	return {"file_id": file_id, "reason_class": reason_class}
+
 # splitmix64 constants, signed-decimal form (the DeepTree
 # discipline: hex literals above INT64_MAX are clamped by
 # the parser, and >> on negative ints is arithmetic, so the

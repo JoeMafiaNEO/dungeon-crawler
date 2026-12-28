@@ -387,6 +387,7 @@ func _run() -> void:
 	_test_level_publisher_claim_tags_313pct()
 	_test_transfer_reentry_guard_272th()
 	_test_scatter_runtime_313p5()
+	_test_level_pool_tombstones_313p6()
 	_test_findings_cleanup()
 	_print_results()
 	quit()
@@ -55140,6 +55141,7 @@ class FakePoolUGC313:
 	var next_create_result := 1
 	var next_create_file_id := 7999
 	var next_update_result := 1
+	var next_query_result := 1
 	var query_items_by_tag: Dictionary = {}
 	var query_page_size := 2
 	var download_results: Dictionary = {}
@@ -55216,7 +55218,8 @@ class FakePoolUGC313:
 				mini(start + query_page_size, items.size()))
 		h["slice"] = slice
 		_handles[handle] = h
-		query_completed.emit(handle, 1, slice.size(), items.size())
+		query_completed.emit(handle, next_query_result,
+			slice.size(), items.size())
 
 	func query_result(handle: int, index: int) -> Dictionary:
 		var h: Dictionary = _handles.get(handle, {})
@@ -57594,6 +57597,690 @@ func _test_scatter_runtime_313p5() -> void:
 	root.remove_child(holder)
 	holder.free()
 	print("[Playtest] Scatter runtime (313 P5) done.")
+
+
+# Issue #313 P6 — the tombstone marking flow (§7) + pool-ops
+# hardening (§8 P6): the §7 reason classes; the operator
+# mark (panel -> pending-marks file -> the next harvest's
+# build_next -> the client's pin); harvest re-validation of
+# the pooled set (current bytes re-validated; failures and
+# gone/banned items tombstone, a mere download failure does
+# not); failure alerting (a failed run publishes nothing,
+# keeps the marks, and the panel shows HARVEST FAILED); the
+# §9.9 cache policy at the real entry-resolution site (a
+# manifest tombstone kills an existing lock even with a
+# warm cache — the spoken fallback, never a silent
+# reshuffle); and the 1,000-entry perf sanity. Fixtures are
+# hand-authored through the P1 format builder, as in P4/P5.
+func _test_level_pool_tombstones_313p6() -> void:
+	print("[Playtest] Level pool tombstones + pool-ops (issue #313 P6)...")
+	var PM = load("res://scripts/dungeon/pool_manifest.gd")
+	var Harv = load("res://scripts/systems/pool_harvest.gd")
+	var PC = load("res://scripts/dungeon/pool_client.gd")
+	var SL = load("res://scripts/dungeon/scatter_lock.gd")
+	var DL = load("res://scripts/dungeon/designed_level.gd")
+	var DungeonScript = load("res://scripts/dungeon/dungeon.gd")
+	var nm: Node = root.get_node("NetworkManager")
+	var have_surface: bool = PM != null and Harv != null \
+		and PC != null and SL != null \
+		and PM.has_method("is_tombstone_reason") \
+		and PM.has_method("make_tombstone") \
+		and Harv.has_method("record_mark") \
+		and Harv.has_method("pending_marks")
+	if not have_surface:
+		_assert(false, "313P6: the tombstone marking surface exists (PoolManifest reason classes + PoolHarvest.record_mark / pending_marks) — absent on the unmodified tree")
+		_assert(false, "313P6: reason classes + append-only tombstone carry (surface missing)")
+		_assert(false, "313P6: operator mark refusals + pending-marks store (surface missing)")
+		_assert(false, "313P6: mark -> harvest publish -> client pin (surface missing)")
+		_assert(false, "313P6: harvest re-validation tombstones the pooled set (surface missing)")
+		_assert(false, "313P6: failure alerting — a failed run publishes nothing (surface missing)")
+		_assert(false, "313P6: §9.9 — a manifest tombstone kills a warm-cache lock at entry resolution (surface missing)")
+		_assert(false, "313P6: the pool dev panel marking surface (surface missing)")
+		_assert(false, "313P6: 1,000-entry manifest + designation sanity (surface missing)")
+		print("[Playtest] Level pool tombstones + pool-ops (313 P6) done.")
+		return
+
+	# --- Fixtures: the P1 builder shape, tombstone clothes ---
+	var mk_rows := func(mods: Dictionary) -> Array:
+		var cells: Array = []
+		for cz in 24:
+			var r: Array = []
+			for cx in 24:
+				r.append("#" if (cx == 0 or cz == 0 or cx == 23
+					or cz == 23) else ".")
+			cells.append(r)
+		for x in range(9, 15):
+			cells[3][x] = "#"
+			cells[7][x] = "#"
+		for z in range(3, 8):
+			cells[z][9] = "#"
+			cells[z][14] = "#"
+		cells[7][12] = "."
+		for x in range(4, 9):
+			cells[11][x] = "#"
+		for z in range(10, 13):
+			cells[z][19] = "#"
+		cells[5][5] = "P"
+		cells[6][18] = "R"
+		cells[14][6] = "C"
+		cells[15][17] = "P"
+		for zx in range(4, 7):
+			cells[3][zx] = "m"
+			cells[4][zx] = "m"
+		cells[5][4] = "m"
+		cells[5][6] = "m"
+		cells[5][11] = "b"
+		cells[5][12] = "b"
+		for k in mods:
+			var c: Vector2i = k
+			cells[c.y][c.x] = str(mods[k])
+		var rows: Array = []
+		for cz in 24:
+			rows.append("".join(cells[cz]))
+		return rows
+	var mk_fx := func(role: String, title: String,
+			author: String) -> Dictionary:
+		var mods: Dictionary = {}
+		if role != "top":
+			mods[Vector2i(11, 5)] = "."
+			mods[Vector2i(12, 5)] = "."
+		var d := {
+			"format_version": 2,
+			"title": title,
+			"author_name": author,
+			"theme_family": "city",
+			"floor_role": role,
+			"grid_size": 24,
+			"cell_size": 2.0,
+			"grid": mk_rows.call(mods),
+			"spawn_zone": {"x": 10, "z": 18, "w": 4, "h": 3},
+			"keys": [[3, 4], [20, 4]],
+			"placements": {
+				"props": [
+					{"type": "rock", "cell": [3, 20], "rot": 0.0},
+					{"type": "crystal", "cell": [20, 19], "rot": 0.0},
+					{"type": "bones", "cell": [16, 4], "rot": 0.0},
+				],
+			},
+		}
+		if role == "ground":
+			d["exit"] = [16, 13]
+		return d
+	var set_cell := func(d: Dictionary, x: int, z: int,
+			ch: String) -> void:
+		var rows: Array = (d["grid"] as Array).duplicate()
+		var row := str(rows[z])
+		rows[z] = row.substr(0, x) + ch + row.substr(x + 1)
+		d["grid"] = rows
+	var fx_a: Dictionary = mk_fx.call("top", "Tombstone Alpha",
+		"Alice")
+	var fx_b: Dictionary = mk_fx.call("ground", "Tombstone Beta",
+		"Bob")
+	var fx_c: Dictionary = mk_fx.call("top", "Tombstone Gamma",
+		"Gail")
+	var fx_broken: Dictionary = fx_a.duplicate(true)
+	set_cell.call(fx_broken, 5, 0, ".")
+	_assert(DL.validate(fx_a) == "" and DL.validate(fx_b) == ""
+			and DL.validate(fx_c) == ""
+			and DL.validate(fx_broken) != "",
+		"313P6: the tombstone fixtures validate (and the broken one refuses) through the shared ruleset")
+	var ent := func(fid: int, fx: Dictionary,
+			owner: int) -> Dictionary:
+		return PM.make_entry(fid, fx, owner)
+
+	# Scratch statics: the marks file + the harvest staging
+	# live under a section-owned dir; the suite's statics are
+	# restored at the end.
+	var sv_marks_path: String = Harv.pending_marks_path
+	var sv_staging: String = Harv.staging_dir
+	var sv_manifest_id: int = Harv.manifest_file_id
+	var stage_root: String = DL.USER_DIR + "/P6_Stage"
+	Harv.staging_dir = stage_root + "/pool"
+	Harv.pending_marks_path = stage_root + "/pending_tombstones.json"
+	Harv.manifest_file_id = 0
+	Harv.clear_pending_marks()
+	var install_root: String = DL.USER_DIR + "/P6_Install"
+	var put_bytes := func(fake: Object, file_id: int,
+			text: String) -> void:
+		var dir: String = install_root + "/" + str(file_id)
+		DirAccess.make_dir_recursive_absolute(dir)
+		var f := FileAccess.open(dir + "/level.json",
+			FileAccess.WRITE)
+		f.store_string(text)
+		f.close()
+		fake.install_dirs[file_id] = OS.get_user_data_dir() + "/" \
+			+ dir.trim_prefix("user://")
+	var cand := func(fid: int, up: int, down: int,
+			owner: int) -> Dictionary:
+		return {"file_id": fid, "title": "Item %d" % fid,
+			"votes_up": up, "votes_down": down,
+			"steam_id_owner": owner}
+
+	# --- Leg A: the §7 reason classes + append-only carry ---
+	_assert(PM.is_tombstone_reason("revalidation")
+			and PM.is_tombstone_reason("banned")
+			and PM.is_tombstone_reason("author request")
+			and not PM.is_tombstone_reason("")
+			and not PM.is_tombstone_reason("spam"),
+		"313P6: the marking side writes exactly the §7 reason classes (revalidation / banned / author request)")
+	_assert(PM.make_tombstone(8101, "banned")
+			== {"file_id": 8101, "reason_class": "banned"},
+		"313P6: a tombstone record is {file_id, reason_class} (§7)")
+	var pool_ab: Dictionary = PM.build_next({},
+		[ent.call(8101, fx_a, 111), ent.call(8102, fx_b, 222)],
+		[], "2026-12-27T00:00:00Z")
+	var pool_t1: Dictionary = PM.build_next(pool_ab, [],
+		[PM.make_tombstone(8101, "banned")],
+		"2026-12-27T01:00:00Z")
+	_assert((pool_t1["entries"] as Array).size() == 1
+			and (pool_t1["tombstones"] as Array).size() == 1
+			and PM.validate_manifest(pool_t1) == "",
+		"313P6: a tombstone removes its entry in the version that records it, and the manifest validates")
+	_assert(DL.canonical_json((pool_t1["entries"] as Array)[0])
+			== DL.canonical_json((pool_ab["entries"] as Array)[1]),
+		"313P6: marking never mutates an entry — the survivor carries byte-identical (append-only, §7)")
+	var pool_t2: Dictionary = PM.build_next(pool_t1, [],
+		[PM.make_tombstone(8102, "revalidation")],
+		"2026-12-27T02:00:00Z")
+	_assert((pool_t2["entries"] as Array).is_empty()
+			and (pool_t2["tombstones"] as Array).size() == 2
+			and int(((pool_t2["tombstones"] as Array)[0]
+				as Dictionary)["file_id"]) == 8101
+			and int(((pool_t2["tombstones"] as Array)[1]
+				as Dictionary)["file_id"]) == 8102,
+		"313P6: tombstones accumulate across versions, in order, and are never un-recorded")
+
+	# --- Leg B: the operator mark — refusals, then success ---
+	var prev_m: Dictionary = PM.build_next({},
+		[ent.call(8201, fx_a, 111), ent.call(8202, fx_b, 222)],
+		[], "2026-12-27T00:00:00Z")
+	_assert(Harv.record_mark(prev_m, 8201, "").contains(
+			"reason_class"),
+		"313P6: a mark without a reason_class refuses (named)")
+	_assert(Harv.record_mark(prev_m, 8201, "spam").contains(
+			"unknown reason_class"),
+		"313P6: a mark with a class outside the §7 set refuses (named)")
+	_assert(Harv.record_mark(prev_m, 424242, "banned").contains(
+			"not in pool"),
+		"313P6: marking a non-pooled id refuses (named)")
+	_assert(Harv.record_mark({}, 8201, "banned").contains(
+			"no pool manifest"),
+		"313P6: marking against no manifest refuses (named)")
+	_assert(Harv.record_mark(prev_m, 8201,
+			"author request") == "",
+		"313P6: a well-formed mark records")
+	var marks_now: Array = Harv.pending_marks()
+	_assert(marks_now.size() == 1
+			and int((marks_now[0] as Dictionary).get(
+				"file_id", 0)) == 8201
+			and str((marks_now[0] as Dictionary).get(
+				"reason_class", "")) == "author request",
+		"313P6: the recorded mark waits in the pending-marks file for the next run")
+	_assert(Harv.record_mark(prev_m, 8201, "banned").contains(
+			"already carries a pending"),
+		"313P6: a second mark for the same id refuses while one is pending (named)")
+	var prev_m_t: Dictionary = PM.build_next(prev_m, [],
+		[PM.make_tombstone(8202, "banned")],
+		"2026-12-27T01:00:00Z")
+	_assert(Harv.record_mark(prev_m_t, 8202, "banned").contains(
+			"already tombstoned"),
+		"313P6: marking an already-tombstoned id refuses (named)")
+
+	# --- Leg C: mark -> harvest publish -> the client's pin ---
+	var fake_c = FakePoolUGC313.new()
+	put_bytes.call(fake_c, 8201, DL.canonical_json(fx_a))
+	put_bytes.call(fake_c, 8202, DL.canonical_json(fx_b))
+	fake_c.query_items_by_tag["hintergald-level"] = [
+		cand.call(8201, 12, 1, 111), cand.call(8202, 8, 0, 222)]
+	var harv_c = Harv.new()
+	root.add_child(harv_c)
+	harv_c.set_surface(fake_c)
+	_assert(harv_c.run_harvest(prev_m,
+			{"manifest_file_id": 8999}) == ""
+			and harv_c.state == "done",
+		"313P6: the harvest run carrying the mark completes")
+	var rep_c: Dictionary = harv_c.last_report
+	var man_c: Dictionary = rep_c.get("manifest", {})
+	var tombs_c: Array = rep_c.get("tombstones", [])
+	_assert(bool(rep_c.get("changed", false))
+			and int(man_c.get("pool_version", 0)) == 2
+			and tombs_c.size() == 1
+			and int((tombs_c[0] as Dictionary).get(
+				"file_id", 0)) == 8201
+			and str((tombs_c[0] as Dictionary).get(
+				"reason_class", "")) == "author request",
+		"313P6: a tombstone-only change publishes the next pool version carrying the operator's mark")
+	_assert((man_c["entries"] as Array).size() == 1
+			and DL.canonical_json((man_c["entries"] as Array)[0])
+				== DL.canonical_json(
+					(prev_m["entries"] as Array)[1]),
+		"313P6: the published v2 keeps the surviving entry byte-identical and drops only the marked one")
+	var log_c := "\n".join(PackedStringArray(rep_c.get("log", [])))
+	_assert(log_c.contains("TOMBSTONE 8201 (author request): "
+			+ "operator mark"),
+		"313P6: the mark's tombstone lands in the run log with its class + provenance")
+	_assert(Harv.pending_marks().is_empty()
+			and fake_c.count_calls("submit_item_update") == 1,
+		"313P6: the confirmed publish clears the pending marks (exactly one manifest update)")
+	# The client pins v2 and honors the tombstone.
+	var sv_pc_cache: String = PC.cache_path
+	var sv_pc_pin: String = PC.pin_path
+	var pc_cache: String = DL.USER_DIR + "/p6_pool_cache.json"
+	var pc_pin: String = DL.USER_DIR + "/p6_pool_pin.json"
+	PC.cache_path = pc_cache
+	PC.pin_path = pc_pin
+	for p in [pc_cache, pc_pin]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(p)
+	var content_call := fake_c.find_call("set_item_content")
+	if content_call.size() == 3:
+		fake_c.install_dirs[8999] = str(content_call[2])
+	fake_c.query_items_by_tag[PM.MANIFEST_TAG] = [
+		{"file_id": 8999, "title": PM.title_for_version(2)}]
+	var client_c = PC.new()
+	root.add_child(client_c)
+	client_c.set_surface(fake_c)
+	client_c.refresh()
+	_assert(int(client_c.pinned_version()) == 2
+			and (client_c.entries() as Array).size() == 1
+			and int(((client_c.entries() as Array)[0]
+				as Dictionary).get("file_id", 0)) == 8202,
+		"313P6: the client refresh pins v2 — the tombstoned item is out of the assignable pool")
+	var tombs_client: Array = client_c.tombstones()
+	_assert(tombs_client.size() == 1
+			and int((tombs_client[0] as Dictionary).get(
+				"file_id", 0)) == 8201,
+		"313P6: the client's pinned manifest carries the tombstone (the entry-resolution input, §9.9)")
+	var never_8201 := true
+	for i in range(24):
+		var k := "%d,%d" % [i * 3 - 20, i * 7 - 50]
+		if client_c.assign_for_key(k) == 8201:
+			never_8201 = false
+	_assert(never_8201,
+		"313P6: rendezvous over the pinned v2 never assigns the tombstoned item")
+	root.remove_child(client_c)
+	client_c.queue_free()
+	root.remove_child(harv_c)
+	harv_c.queue_free()
+
+	# --- Leg D: re-validation of the pooled set (§7) ---
+	# 8301: author updated the item — new bytes, still valid.
+	# 8302: the item's current bytes now fail validation.
+	# 8303: the item's content is gone from the Workshop.
+	# 8304: the query row reports the item banned.
+	# 8305: the re-download itself fails at Steam.
+	var prev_r: Dictionary = PM.build_next({},
+		[ent.call(8301, fx_a, 111), ent.call(8302, fx_b, 222),
+			ent.call(8303, fx_c, 333), ent.call(8304, fx_a, 444),
+			ent.call(8305, fx_b, 555)],
+		[], "2026-12-27T00:00:00Z")
+	var fake_d = FakePoolUGC313.new()
+	put_bytes.call(fake_d, 8301, DL.canonical_json(fx_b))
+	put_bytes.call(fake_d, 8302, DL.canonical_json(fx_broken))
+	put_bytes.call(fake_d, 8304, DL.canonical_json(fx_a))
+	put_bytes.call(fake_d, 8305, DL.canonical_json(fx_b))
+	fake_d.install_dirs[8303] = ""
+	fake_d.download_results[8305] = 9
+	var cand_8304: Dictionary = cand.call(8304, 10, 0, 444)
+	cand_8304["banned"] = true
+	fake_d.query_items_by_tag["hintergald-level"] = [
+		cand.call(8301, 12, 1, 111), cand.call(8302, 8, 0, 222),
+		cand.call(8303, 9, 0, 333), cand_8304,
+		cand.call(8305, 7, 0, 555)]
+	var harv_d = Harv.new()
+	root.add_child(harv_d)
+	harv_d.set_surface(fake_d)
+	_assert(harv_d.run_harvest(prev_r,
+			{"manifest_file_id": 8998}) == ""
+			and harv_d.state == "done",
+		"313P6: the re-validation run completes")
+	var rep_d: Dictionary = harv_d.last_report
+	var man_d: Dictionary = rep_d.get("manifest", {})
+	var tomb_map := {}
+	for t in (rep_d.get("tombstones", []) as Array):
+		tomb_map[int((t as Dictionary).get("file_id", 0))] = \
+			str((t as Dictionary).get("reason_class", ""))
+	_assert(str(tomb_map.get(8302, "")) == "revalidation"
+			and str(tomb_map.get(8303, "")) == "banned"
+			and str(tomb_map.get(8304, "")) == "banned"
+			and tomb_map.size() == 3,
+		"313P6: re-validation tombstones exactly the failed / gone / banned pooled items, each with its §7 class")
+	var man_d_ids: Array = []
+	for e in (man_d.get("entries", []) as Array):
+		man_d_ids.append(int((e as Dictionary).get("file_id", 0)))
+	_assert(man_d_ids == [8301, 8305],
+		"313P6: the author-updated item and the download-failed item keep their entries (neither is a tombstone)")
+	_assert(DL.canonical_json((man_d["entries"] as Array)[0])
+				== DL.canonical_json(
+					(prev_r["entries"] as Array)[0])
+			and str(((man_d["entries"] as Array)[0]
+				as Dictionary).get("content_sha256", ""))
+				== DL.content_hash(fx_a),
+		"313P6: an author update never moves the pin — the surviving entry keeps the harvested hash byte-identical (§7)")
+	var log_d := "\n".join(PackedStringArray(rep_d.get("log", [])))
+	_assert(log_d.contains("TOMBSTONE 8302 (revalidation)")
+			and log_d.contains("border must be solid"),
+		"313P6: the re-validation tombstone logs the validator's named refusal")
+	_assert(log_d.contains("TOMBSTONE 8303 (banned)")
+			and log_d.contains("TOMBSTONE 8304 (banned)")
+			and log_d.contains("REVALIDATE-OK 8301")
+			and log_d.contains("REVALIDATE-SKIP 8305"),
+		"313P6: every re-validation decision lands in the run log with its reason (gone / banned / still-valid / unverified-absence)")
+	_assert(fake_d.count_downloads(8304) == 0
+			and fake_d.count_downloads(8301) == 1,
+		"313P6: a banned-flagged pooled item tombstones without a download; a pooled item is downloaded exactly once (the re-validation), never as a candidate")
+	root.remove_child(harv_d)
+	harv_d.queue_free()
+
+	# --- Leg E: failure alerting (§8 P6) ---
+	var prev_f: Dictionary = PM.build_next({},
+		[ent.call(8401, fx_a, 111)], [],
+		"2026-12-27T00:00:00Z")
+	var fake_e = FakePoolUGC313.new()
+	put_bytes.call(fake_e, 8401, DL.canonical_json(fx_a))
+	fake_e.query_items_by_tag["hintergald-level"] = [
+		cand.call(8401, 12, 1, 111)]
+	var harv_e = Harv.new()
+	root.add_child(harv_e)
+	harv_e.set_surface(fake_e)
+	_assert(Harv.record_mark(prev_f, 8401,
+			"author request") == "",
+		"313P6: the failure-leg mark records")
+	fake_e.next_query_result = 9
+	_assert(harv_e.run_harvest(prev_f,
+			{"manifest_file_id": 8997}) == ""
+			and harv_e.state == "failed"
+			and not bool(harv_e.last_report.get("ok", true))
+			and str(harv_e.last_report.get("error", ""))
+				.contains("Steam result 9"),
+		"313P6: a query failure fails the run loudly (state + named error), it does not half-publish")
+	_assert(fake_e.count_calls("submit_item_update") == 0
+			and int((harv_e.last_report.get("manifest", {})
+				as Dictionary).get("pool_version", 0)) == 1
+			and Harv.pending_marks().size() == 1,
+		"313P6: the failed run published nothing, its report still names the standing pool, and the operator mark survives for the next run")
+	fake_e.next_query_result = 1
+	fake_e.next_update_result = 9
+	_assert(harv_e.run_harvest(prev_f,
+			{"manifest_file_id": 8997}) == ""
+			and harv_e.state == "failed"
+			and str(harv_e.last_report.get("error", ""))
+				.contains("manifest update failed")
+			and Harv.pending_marks().size() == 1,
+		"313P6: a publish-leg failure also fails loudly and keeps the mark (the tombstone is not lost with the run)")
+	var rep_e_fail: Dictionary = harv_e.last_report.duplicate(true)
+	fake_e.next_update_result = 1
+	_assert(harv_e.run_harvest(prev_f,
+			{"manifest_file_id": 8997}) == ""
+			and harv_e.state == "done"
+			and int((harv_e.last_report.get("manifest", {})
+				as Dictionary).get("pool_version", 0)) == 2
+			and Harv.pending_marks().is_empty(),
+		"313P6: the retry publishes the carried tombstone as pool v2 and clears the marks")
+	root.remove_child(harv_e)
+	harv_e.queue_free()
+
+	# --- Leg F: §9.9 at the entry-resolution site ---
+	# A played lock (outcome=fetched) with a WARM cache: under
+	# pool v1 the entry serves the design from cache; once the
+	# pinned pool advances to v2 with the item tombstoned, the
+	# same resolve must kill the lock to the spoken fallback —
+	# no fetch, nothing staged, the generated entry still lands.
+	var holder := Node3D.new()
+	holder.name = "P6Holder"
+	root.add_child(holder)
+	var prev_scene := current_scene
+	current_scene = holder
+	var sv_ledger: Dictionary = (DungeonScript.scatter_ledger
+		as Dictionary).duplicate(true)
+	var sv_masks: Dictionary = (DungeonScript.floor_masks
+		as Dictionary).duplicate(true)
+	var sv_floor_key: String = DungeonScript.floor_key
+	var sv_floor_index: int = DungeonScript.floor_index
+	var sv_context: String = DungeonScript.act2_context
+	var sv_spawn_at: String = DungeonScript.act2_spawn_at
+	var sv_transition: Dictionary = (DungeonScript
+		.act2_last_transition as Dictionary).duplicate(true)
+	var sv_anchor_b: String = DungeonScript.act2_anchor_building
+	var sv_anchor_d: Vector3 = DungeonScript.act2_anchor_doorstep
+	var sv_saved: Dictionary = (DungeonScript.saved_player_state
+		as Dictionary).duplicate(true)
+	var sv_class: String = DungeonScript.act2_local_class
+	var sv_home: Dictionary = (DungeonScript.home_anchor
+		as Dictionary).duplicate(true)
+	var sv_cities: Array = (DungeonScript.act2_train_cities
+		as Array).duplicate()
+	var executions: Array = []
+	nm.set("_transfer_execute_hook", func(path: String) -> void:
+		executions.append(path))
+	var run_transfers := func() -> void:
+		nm.call("_run_scene_transfer")
+		nm.call("_on_tree_scene_changed")
+	var pin_pool := func(data: Dictionary) -> void:
+		var f := FileAccess.open(pc_cache, FileAccess.WRITE)
+		f.store_string(PM.canonical_json(data))
+		f.close()
+		var pf := FileAccess.open(pc_pin, FileAccess.WRITE)
+		pf.store_string(JSON.stringify({
+			"sha256": PM.content_hash(data),
+			"pool_version": int(data["pool_version"])}))
+		pf.close()
+	var world_home := func() -> void:
+		DungeonScript.act2_context = "world"
+		DungeonScript.home_anchor = {}
+		DungeonScript.act2_train_cities = []
+		DungeonScript.floor_masks = {}
+		DungeonScript.scatter_ledger = {}
+		DungeonScript.floor_key = ""
+		DungeonScript.floor_index = 0
+		DL.clear_pending()
+	var ledger_of := func(key: String) -> Dictionary:
+		var l: Dictionary = DungeonScript.scatter_ledger
+		var e: Variant = l.get(key, {})
+		return e if e is Dictionary else {}
+	var fx_r1: Dictionary = mk_fx.call("top", "Runtime Alpha",
+		"Alice")
+	var fx_r2: Dictionary = mk_fx.call("ground", "Runtime Beta",
+		"Bob")
+	var sha_r1: String = DL.content_hash(fx_r1)
+	var ent_r1: Dictionary = PM.make_entry(8601, fx_r1,
+		76561198000008601)
+	var ent_r2: Dictionary = PM.make_entry(8602, fx_r2,
+		76561198000008602)
+	var pool_r1: Dictionary = PM.build_next({},
+		[ent_r1, ent_r2], [], "2026-12-27T00:00:00Z")
+	var pool_r2: Dictionary = PM.build_next(pool_r1, [],
+		[PM.make_tombstone(8601, "banned")],
+		"2026-12-27T01:00:00Z")
+	const KEY_R := "-382,42"
+	for p in [pc_cache, pc_pin, SL.cache_path(8601, sha_r1)]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(
+				ProjectSettings.globalize_path(p))
+	var fake_f = FakeScatterUGC313.new()
+	nm.call("scatter_set_surface", fake_f)
+	world_home.call()
+	pin_pool.call(pool_r1)
+	SL.cache_write(8601, sha_r1, DL.canonical_json(fx_r1))
+	DungeonScript.scatter_ledger = {
+		KEY_R: SL.make_ledger_entry(ent_r1, 1)}
+	var ex_before := executions.size()
+	nm.call("scatter_request_entry", KEY_R, 0, true)
+	_assert(str(ledger_of.call(KEY_R).get("outcome", ""))
+				== "fetched"
+			and DL.has_pending()
+			and DL.content_hash(DL.pending_data()) == sha_r1,
+		"313P6 §9.9 control: under pool v1 the played lock serves the design from the warm cache (outcome=fetched)")
+	run_transfers.call()
+	DL.clear_pending()
+	_assert(executions.size() == ex_before + 1,
+		"313P6 §9.9 control: the designed entry executes exactly one transfer")
+	# The pool advances: the item is tombstoned in v2. The
+	# cache file is still on disk — that is the point.
+	pin_pool.call(pool_r2)
+	var dl_before := fake_f.count_calls("download_item")
+	ex_before = executions.size()
+	nm.call("scatter_request_entry", KEY_R, 0, true)
+	_assert(str(ledger_of.call(KEY_R).get("outcome", ""))
+			== "tombstoned",
+		"313P6 §9.9: a manifest tombstone kills the lock at entry resolution — the death is recorded on the lock (outcome=tombstoned)")
+	_assert(not DL.has_pending()
+			and fake_f.count_calls("download_item") == dl_before,
+		"313P6 §9.9: the tombstoned lock never fetches and stages nothing — the warm cache stops being served")
+	var notice_r: Dictionary = nm.call("scatter_take_notice",
+		KEY_R)
+	_assert(str(notice_r.get("line", ""))
+			== SL.fallback_line("tombstoned")
+			and str(notice_r.get("line", "")).contains(
+				"generated floor"),
+		"313P6 §9.9: the resolution is spoken — the fallback line names the generated floor and the removal")
+	run_transfers.call()
+	_assert(executions.size() == ex_before + 1
+			and str(executions[executions.size() - 1])
+				.ends_with("dungeon.tscn"),
+		"313P6 §9.9: the tombstoned entry still lands the party (exactly one generated-floor transfer)")
+	DungeonScript.floor_key = ""
+	# Cleanup: the venue's stamped state goes home.
+	nm.set("_transfer_execute_hook", Callable())
+	nm.set("_transfer_in_flight", false)
+	nm.set("_transfer_claimed_by", "")
+	nm.set("_transfer_pending_path", "")
+	nm.set("_scatter_pending", {})
+	nm.set("_scatter_local", {})
+	nm.set("_scatter_notice", {})
+	var scr_main: Object = nm.call("scatter_screen")
+	if scr_main != null:
+		scr_main.call("close_screen")
+	nm.call("scatter_set_surface", null)
+	for p in [pc_cache, pc_pin, SL.cache_path(8601, sha_r1)]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(
+				ProjectSettings.globalize_path(p))
+	DungeonScript.scatter_ledger = sv_ledger
+	DungeonScript.floor_masks = sv_masks
+	DungeonScript.floor_key = sv_floor_key
+	DungeonScript.floor_index = sv_floor_index
+	DungeonScript.act2_context = sv_context
+	DungeonScript.act2_spawn_at = sv_spawn_at
+	DungeonScript.act2_last_transition = sv_transition
+	DungeonScript.act2_anchor_building = sv_anchor_b
+	DungeonScript.act2_anchor_doorstep = sv_anchor_d
+	DungeonScript.saved_player_state = sv_saved
+	DungeonScript.act2_local_class = sv_class
+	DungeonScript.home_anchor = sv_home
+	DungeonScript.act2_train_cities = sv_cities
+	DL.clear_pending()
+	current_scene = prev_scene
+	root.remove_child(holder)
+	holder.free()
+
+	# --- Leg G: the pool dev panel — marking + failure ---
+	var panel: Object = load(
+		"res://scenes/ui/pool_dev_panel.tscn").instantiate()
+	root.add_child(panel)
+	panel.call("present", {"ok": true, "changed": true,
+		"pool_version": 1,
+		"manifest": prev_m, "manifest_sha": PM.content_hash(prev_m),
+		"manifest_file_id": 8999,
+		"log": ["ACCEPT 8201 'Tombstone Alpha'"]}, null)
+	_assert(str((panel.get("_status_label") as Label).text)
+			.contains("published pool v1"),
+		"313P6: the panel's status line reports the published pool")
+	var mark_list: ItemList = panel.get("_mark_list")
+	var row_8202 := -1
+	for i in mark_list.item_count:
+		if int(mark_list.get_item_metadata(i)) == 8202:
+			row_8202 = i
+	_assert(row_8202 >= 0,
+		"313P6: the panel's marking picker lists the pooled entries")
+	if row_8202 >= 0:
+		mark_list.select(row_8202)
+		(panel.get("_reason_option") as OptionButton).selected \
+			= PM.TOMBSTONE_REASONS.find("banned")
+		_assert(str(panel.call("mark_selected")) == ""
+				and Harv.pending_marks().size() == 1
+				and int((Harv.pending_marks()[0]
+					as Dictionary).get("file_id", 0)) == 8202
+				and str((panel.get("_mark_result") as Label)
+					.text).contains("Marked #8202 (banned)"),
+			"313P6: the panel's Mark button records the operator mark with its reason class")
+	Harv.clear_pending_marks()
+	panel.call("present", rep_e_fail, null)
+	_assert(str((panel.get("_status_label") as Label).text)
+			.contains("HARVEST FAILED")
+			and str((panel.get("_status_label") as Label).text)
+				.contains("Nothing was published"),
+		"313P6: the panel renders a failed run as a visible HARVEST FAILED state naming that nothing published")
+	root.remove_child(panel)
+	panel.queue_free()
+
+	# --- Leg H: 1,000-entry sanity (§7 size, §8 perf) ---
+	var entries1000: Array = []
+	for i in range(1000):
+		entries1000.append({"file_id": 100001 + i,
+			"content_sha256": "b".repeat(64),
+			"title": "Perf %d" % i,
+			"author_steam_id": "76561198000000000",
+			"author_name": "Perf", "format_version": 2})
+	var man1000: Dictionary = PM.build_next({}, entries1000, [],
+		"2026-12-27T00:00:00Z")
+	var man_bytes: int = PM.canonical_json(man1000) \
+		.to_utf8_buffer().size()
+	_assert(man_bytes > 100000 and man_bytes < PM.MANIFEST_BYTE_CAP
+			and PM.validate_manifest(man1000) == "",
+		"313P6: a 1,000-entry manifest is %d bytes — inside the §7 estimate's order (~150-250 B/entry) and the byte cap, and it validates" % man_bytes)
+	var hash1000: int = PM.building_key_hash("-382,42")
+	var t0 := Time.get_ticks_msec()
+	var win1000: int = PM.assign(man1000["entries"], hash1000)
+	var assign_ms := Time.get_ticks_msec() - t0
+	_assert(win1000 > 0 and win1000 == PM.assign(
+				man1000["entries"], hash1000)
+			and int(SL.designate(man1000["entries"],
+				"-382,42").get("file_id", 0)) == win1000
+			and assign_ms < 2000,
+		"313P6: rendezvous designation over 1,000 entries is one bounded pass (%d ms measured) with a stable winner — computed once at designation, never per frame" % assign_ms)
+	var man1001: Dictionary = PM.build_next(man1000, [],
+		[PM.make_tombstone(100500, "banned")],
+		"2026-12-27T01:00:00Z")
+	_assert((man1001["entries"] as Array).size() == 999
+			and (man1001["tombstones"] as Array).size() == 1
+			and DL.canonical_json((man1001["entries"]
+					as Array)[0])
+				== DL.canonical_json((man1000["entries"]
+					as Array)[0])
+			and DL.canonical_json((man1001["entries"]
+					as Array)[499])
+				== DL.canonical_json((man1000["entries"]
+					as Array)[500]),
+		"313P6: at 1,000 entries a tombstone removes exactly its entry and every other entry carries byte-identical")
+
+	# --- Cleanup: scratch installs/staging, statics home ---
+	for fid in [8201, 8202, 8301, 8302, 8304, 8305, 8401]:
+		var d: String = install_root + "/" + str(fid)
+		var lp: String = d + "/level.json"
+		if FileAccess.file_exists(lp):
+			DirAccess.remove_absolute(lp)
+		if DirAccess.dir_exists_absolute(d):
+			DirAccess.remove_absolute(d)
+	if DirAccess.dir_exists_absolute(install_root):
+		DirAccess.remove_absolute(install_root)
+	Harv.clear_pending_marks()
+	var staged_mp: String = Harv.staging_dir + "/manifest.json"
+	if FileAccess.file_exists(staged_mp):
+		DirAccess.remove_absolute(staged_mp)
+	if DirAccess.dir_exists_absolute(Harv.staging_dir):
+		DirAccess.remove_absolute(Harv.staging_dir)
+	if DirAccess.dir_exists_absolute(stage_root):
+		DirAccess.remove_absolute(stage_root)
+	for p in [pc_cache, pc_pin]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(p)
+	PC.cache_path = sv_pc_cache
+	PC.pin_path = sv_pc_pin
+	Harv.pending_marks_path = sv_marks_path
+	Harv.staging_dir = sv_staging
+	Harv.manifest_file_id = sv_manifest_id
+	print("[Playtest] Level pool tombstones + pool-ops (313 P6) done.")
 
 
 func _test_findings_cleanup() -> void:
